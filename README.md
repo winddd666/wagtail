@@ -8,23 +8,23 @@ It connects your personal machines (laptops, workstations, servers) behind a sin
 
 - **Zero Third-Party Python Dependencies**: Pure Python 3.11+ standard library across the control plane, state kernel, MCP gateway, LLM client, and Telegram Bot. Minimal core agent/tool primitives (`tool_registry.py`, `scheduler.py`, `context.py`, `jobs.py`, etc.) are vendored directly from [`nano-agent`](https://github.com/winddd666/nano-agent).
 - **Multi-Machine Control Plane & Workers**:
-  - **Hub (`jarvis/control_plane.py`)**: Central HTTP control plane with per-machine tokens, task dispatch, job log streaming, and health heartbeats.
-  - **Python Worker (`jarvis/worker_py.py`)**: Concurrent 4-thread worker supporting Tier-1 read-only inspection (`rg` with hard timeout, directory listing, git status/diff, file read with sensitive-file blocklist) and Tier-2 named/long-running job management.
+  - **Hub (`wagtail/control_plane.py`)**: Central HTTP control plane with per-machine tokens, task dispatch, job log streaming, and health heartbeats.
+  - **Python Worker (`wagtail/worker_py.py`)**: Concurrent 4-thread worker supporting Tier-1 read-only inspection (`rg` with hard timeout, directory listing, git status/diff, file read with sensitive-file blocklist) and Tier-2 named/long-running job management.
   - **Rust Edge Worker (`edge_worker/`)**: Low-footprint Tier-0 native worker for heartbeat, command inspection, and resource-constrained hosts.
-- **SQLite WAL + FTS5 State & Memory Kernel (`jarvis/core_state.py`, `jarvis/core_tools.py`)**:
+- **SQLite WAL + FTS5 State & Memory Kernel (`wagtail/core_state.py`, `wagtail/core_tools.py`)**:
   - Unified tables for `rules`, `projects`, `logical_sessions`, `memories`, and `checkpoints`.
   - **Anti-Nagging Memory Policy**: Only tiny `always`-inject rules enter the default prompt; topic-isolated `pull_only` memories are retrieved on demand via FTS5.
-  - **Nightly Consolidator (`jarvis/consolidate.py`)**: Extracts durable memories from completed sessions, deduplicates/prunes stale items, and exports a human-readable Markdown mirror (`markdown-view/`).
-- **Remote MCP OAuth 2.1 Gateway (`jarvis/mcp_server.py`)**:
+  - **Nightly Consolidator (`wagtail/consolidate.py`)**: Extracts durable memories from completed sessions, deduplicates/prunes stale items, and exports a human-readable Markdown mirror (`markdown-view/`).
+- **Remote MCP OAuth 2.1 Gateway (`wagtail/mcp_server.py`)**:
   - Exposes 16 MCP tools (multi-machine inspection/dispatch + state/memory kernel) over Streamable HTTP with PKCE OAuth 2.1 and dynamic client registration for web/mobile/desktop MCP clients.
-- **Telegram Bot (`jarvis/telegram_bot.py`) & Dual-Tier LLM Client (`jarvis/llm.py`)**:
+- **Telegram Bot (`wagtail/telegram_bot.py`) & Dual-Tier LLM Client (`wagtail/llm.py`)**:
   - Owner-allowlisted Telegram interface with HTML card rendering, in-place progress updates, `/think` smart-tier escalation, Doom-Loop guard, and forced text-only synthesis on final tool step.
 
 ## Repository Layout
 
 ```text
 wagtail/
-├── jarvis/                     # Wagtail control plane, state kernel, MCP, Telegram bot & tests
+├── wagtail/                     # Wagtail control plane, state kernel, MCP, Telegram bot & tests
 │   ├── control_plane.py        # Multi-machine Hub server
 │   ├── worker_py.py            # Concurrent Python edge worker (Tier 1 & Tier 2)
 │   ├── core_state.py           # SQLite WAL + FTS5 state & memory kernel
@@ -51,20 +51,20 @@ wagtail/
 ### 1. Run the Full Test Suite
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s jarvis -p 'test_*.py' -v
+PYTHONPATH=. python3 -m unittest discover -s wagtail -p 'test_*.py' -v
 ```
 
 ### 2. Start the Hub + Local Python Worker
 
 ```bash
 # Start Hub on localhost:18780
-python3 -m jarvis.control_plane \
+python3 -m wagtail.control_plane \
   --host 127.0.0.1 \
   --port 18780 \
   --state-dir ./cluster
 
 # Start a Python Worker pointing to the Hub
-python3 -m jarvis.worker_py \
+python3 -m wagtail.worker_py \
   --hub-url http://127.0.0.1:18780 \
   --machine-id my-laptop \
   --token-file ./cluster/worker-my-laptop.token \
@@ -74,24 +74,24 @@ python3 -m jarvis.worker_py \
 ### 3. Start the Remote MCP Gateway
 
 ```bash
-python3 -m jarvis.mcp_server \
+python3 -m wagtail.mcp_server \
   --host 127.0.0.1 \
   --port 18781 \
   --public-url https://mcp.example.com \
   --hub-url http://127.0.0.1:18780 \
   --admin-token-file ./cluster/admin.token \
-  --state-db ./state/jarvis_core.db
+  --state-db ./state/wagtail_core.db
 ```
 
 ### 4. Start the Telegram Bot
 
 ```bash
-python3 -m jarvis.telegram_bot \
+python3 -m wagtail.telegram_bot \
   --bot-token-file ./state/telegram.token \
   --allow-users 123456789 \
   --hub-url http://127.0.0.1:18780 \
   --admin-token-file ./cluster/admin.token \
-  --state-db ./state/jarvis_core.db
+  --state-db ./state/wagtail_core.db
 ```
 
 See [`systemd/`](systemd/) for production deployment templates (Hub, MCP, Telegram Bot, Worker, and nightly Consolidation timer).

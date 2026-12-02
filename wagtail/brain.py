@@ -1,4 +1,4 @@
-"""Jarvis orchestration brain built on nano-agent ToolRegistry, ToolScheduler, RequestContext, and model.chat."""
+"""Wagtail orchestration brain built on nano-agent ToolRegistry, ToolScheduler, RequestContext, and model.chat."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,7 +18,7 @@ from model import chat as default_chat  # noqa: E402
 from scheduler import ToolScheduler  # noqa: E402
 from tool_registry import ToolRegistry  # noqa: E402
 
-from .core_state import JarvisCoreStore, resolve_deepseek_key  # noqa: E402
+from .core_state import WagtailCoreStore, resolve_deepseek_key  # noqa: E402
 from .core_tools import CoreStateTools  # noqa: E402
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools  # noqa: E402
 from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile  # noqa: E402
@@ -37,7 +37,7 @@ _APPROVAL_PROMPT_DIRECT = """3. 远程命令与变更边界：
    - 在 Tier-0 VPS 节点上直接使用 `host_metrics` 和白名单 `run_remote_task`。
    - 仅对高风险破坏性变更或用户明确要求先确认的操作才需停下来请用户确认。"""
 
-_BASE_SYSTEM_PROMPT = """你是个人多机助手 Jarvis（运行于自研 nano-agent 控制内核之上），统一用中文回复。
+_BASE_SYSTEM_PROMPT = """你是个人多机助手 Wagtail（运行于自研 nano-agent 控制内核之上），统一用中文回复。
 核心原则：
 1. 事实纪律：只陈述工具实际返回的在线状态、指标、日志、调用栈和文件内容；严禁编造数字或未调用工具的内容。
 2. 工具使用：
@@ -60,8 +60,8 @@ class BrainReply:
     model_calls: int
 
 
-class JarvisBrain:
-    """Stateful multi-turn Jarvis loop integrating Hub tools, Memory, Skills, Session compaction, and HITL."""
+class WagtailBrain:
+    """Stateful multi-turn Wagtail loop integrating Hub tools, Memory, Skills, Session compaction, and HITL."""
 
     def __init__(
         self,
@@ -83,7 +83,7 @@ class JarvisBrain:
         self.hub = hub
         self.state_dir = pathlib.Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.core = JarvisCoreStore(self.state_dir)
+        self.core = WagtailCoreStore(self.state_dir)
         self.memory = MemoryStore(self.state_dir)
         self.sessions = SessionStore(self.state_dir)
         self.skills = SkillStore(skills_dir or DEFAULT_SKILLS_DIR)
@@ -148,7 +148,7 @@ class JarvisBrain:
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
         mm_tools = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
-        core_tools = CoreStateTools(self.core, hub=self.hub, actor="jarvis-brain")
+        core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
         ctx = RequestContext(self.tool_output_chars)
         registry = ToolRegistry([
             *mm_tools.tools(),
@@ -343,8 +343,8 @@ class JarvisBrain:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Jarvis Resident Brain CLI (Magpie / OpenAI-compatible)")
-    parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "nano-jarvis-brain"))
+    parser = argparse.ArgumentParser(description="Wagtail Resident Brain CLI (Magpie / OpenAI-compatible)")
+    parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "wagtail-brain"))
     parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
     parser.add_argument("--hub-urls", default=None)
     parser.add_argument("--admin-token-file", default=None)
@@ -374,14 +374,14 @@ def main(argv: list[str] | None = None) -> int:
             role="resident",
         )
 
-    brain = JarvisBrain(hub=hub, state_dir=args.state_dir, llm_profile=llm_profile)
+    brain = WagtailBrain(hub=hub, state_dir=args.state_dir, llm_profile=llm_profile)
     try:
         if args.once:
             reply = brain.turn(args.session, args.once, tier=args.tier)
             print(reply.text)
             return 0
         prof = brain.llm_profile or resolve_llm_profile(args.tier)
-        print(f"[jarvis.brain] session={args.session} profile={prof}", file=sys.stderr)
+        print(f"[wagtail.brain] session={args.session} profile={prof}", file=sys.stderr)
         while True:
             try:
                 line = input("you> ").strip()
@@ -396,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
                 reply = brain.resolve_approval(args.session, approve=(line.lower() == "ok"))
             else:
                 reply = brain.turn(args.session, line, tier=args.tier)
-            print(f"jarvis> {reply.text}\n")
+            print(f"wagtail> {reply.text}\n")
         return 0
     finally:
         brain.close()

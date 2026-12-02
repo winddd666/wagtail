@@ -1,4 +1,4 @@
-"""Tests for JarvisCoreStore, CoreStateTools, consolidation, and JarvisBrain anti-nagging isolation."""
+"""Tests for WagtailCoreStore, CoreStateTools, consolidation, and WagtailBrain anti-nagging isolation."""
 
 from __future__ import annotations
 
@@ -13,18 +13,18 @@ ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from jarvis.brain import JarvisBrain
-from jarvis.consolidate import consolidate_store
-from jarvis.core_state import (
+from wagtail.brain import WagtailBrain
+from wagtail.consolidate import consolidate_store
+from wagtail.core_state import (
     ConflictError,
-    JarvisCoreStore,
+    WagtailCoreStore,
     MAX_ALWAYS_RULES,
     MAX_ALWAYS_RULE_CHARS,
     MAX_PROJECT_SUMMARY_CHARS,
     PolicyViolationError,
     SILENT_FRAMING,
 )
-from jarvis.core_tools import CoreStateTools
+from wagtail.core_tools import CoreStateTools
 
 
 class _DummyHub:
@@ -46,7 +46,7 @@ class _DummyHub:
 class CoreStateUnitTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.store = JarvisCoreStore(self.tmp.name)
+        self.store = WagtailCoreStore(self.tmp.name)
 
     def tearDown(self):
         self.store.close()
@@ -145,14 +145,14 @@ class CoreStateUnitTests(unittest.TestCase):
 
     def test_context_index_zero_prose_and_optimistic_lock(self):
         self.store.upsert_project(
-            "jarvis",
-            name="Nano Jarvis",
+            "wagtail",
+            name="Wagtail",
             summary_md="SECRET_PROSE_SHOULD_NOT_APPEAR_IN_INDEX",
             primary_machine="vps-dmit",
         )
         s = self.store.create_session(
             session_id="ls-kernel",
-            project_slug="jarvis",
+            project_slug="wagtail",
             title="State Kernel",
             summary_md="SESSION_PROSE_SHOULD_NOT_APPEAR_IN_INDEX",
             current_phase="phase-1",
@@ -160,7 +160,7 @@ class CoreStateUnitTests(unittest.TestCase):
         self.store.add_memory(
             kind="fact",
             scope="project",
-            scope_id="jarvis",
+            scope_id="wagtail",
             load_policy="pull_only",
             title="Port mapping",
             content="MEMORY_PROSE_SHOULD_NOT_APPEAR_IN_INDEX",
@@ -216,13 +216,13 @@ class CoreStateUnitTests(unittest.TestCase):
         self.assertIn("timed out", res_to["live_hub_probe"]["error"])
 
     def test_brain_prompt_excludes_legacy_memory_stuffing(self):
-        brain = JarvisBrain(hub=_DummyHub(), state_dir=self.tmp.name)
+        brain = WagtailBrain(hub=_DummyHub(), state_dir=self.tmp.name)
         try:
             # Write legacy facts.md + profile.md directly
             brain.memory.append_fact("USER_PRIVATE_RANDOM_FACT_DO_NOT_STUFF", category="personal")
             (pathlib.Path(self.tmp.name) / "profile.md").write_text("OLD_PROFILE_DUMP", encoding="utf-8")
 
-            # Write one allowed 'always' rule + one 'pull_only' fact into JarvisCoreStore
+            # Write one allowed 'always' rule + one 'pull_only' fact into WagtailCoreStore
             brain.core.add_memory(
                 memory_id="rule-silent",
                 kind="rule",
@@ -250,10 +250,10 @@ class CoreStateUnitTests(unittest.TestCase):
 
     def test_consolidation_skip_dedup_rollup_and_always_protection(self):
         export_dir = pathlib.Path(self.tmp.name) / "md-export"
-        self.store.upsert_project("jarvis", name="Jarvis")
+        self.store.upsert_project("wagtail", name="Wagtail")
         self.store.create_session(
             session_id="ls-done",
-            project_slug="jarvis",
+            project_slug="wagtail",
             title="Implement State Kernel",
             status="closed",
             summary_md="Built SQLite WAL store + 4 MCP tools.",
@@ -271,7 +271,7 @@ class CoreStateUnitTests(unittest.TestCase):
             memory_id="mem-dup-old",
             kind="fact",
             scope="project",
-            scope_id="jarvis",
+            scope_id="wagtail",
             load_policy="pull_only",
             title="MCP port",
             content="18781 behind Caddy",
@@ -281,7 +281,7 @@ class CoreStateUnitTests(unittest.TestCase):
             memory_id="mem-dup-new",
             kind="fact",
             scope="project",
-            scope_id="jarvis",
+            scope_id="wagtail",
             load_policy="pull_only",
             title="MCP port",
             content="18781 behind Caddy",
@@ -296,7 +296,7 @@ class CoreStateUnitTests(unittest.TestCase):
                 "content": json.dumps(
                     {
                         "project_summaries": [
-                            {"slug": "jarvis", "summary_md": "Jarvis runs on dmit-hk :18781 with SQLite state kernel."}
+                            {"slug": "wagtail", "summary_md": "Wagtail runs on dmit-hk :18781 with SQLite state kernel."}
                         ],
                         # Even if LLM maliciously asks to archive rule-keep, consolidator MUST ignore it!
                         "archive_ids": ["rule-keep"],
@@ -310,13 +310,13 @@ class CoreStateUnitTests(unittest.TestCase):
         self.assertEqual(llm_calls, 1)
         self.assertEqual(len(res1["duplicates_superseded"]), 1)
         self.assertEqual(res1["duplicates_superseded"][0]["old_id"], "mem-dup-old")
-        self.assertEqual(res1["updated_projects"], ["jarvis"])
+        self.assertEqual(res1["updated_projects"], ["wagtail"])
         self.assertEqual(res1["archived_ids"], [])
         self.assertIsNotNone(self.store.get_memory("rule-keep"))
         self.assertEqual(self.store.get_memory("rule-keep")["load_policy"], "always")
-        self.assertLessEqual(len(self.store.get_project("jarvis")["summary_md"]), MAX_PROJECT_SUMMARY_CHARS)
+        self.assertLessEqual(len(self.store.get_project("wagtail")["summary_md"]), MAX_PROJECT_SUMMARY_CHARS)
         self.assertTrue((export_dir / "index.md").is_file())
-        self.assertTrue((export_dir / "projects" / "jarvis.md").is_file())
+        self.assertTrue((export_dir / "projects" / "wagtail.md").is_file())
         self.assertTrue((export_dir / "sessions" / "ls-done.md").is_file())
 
         # Second run with no new events MUST skip with 0 LLM calls

@@ -20,7 +20,7 @@ import urllib.parse
 
 from tool_registry import ToolRegistry
 
-from .core_state import JarvisCoreStore
+from .core_state import WagtailCoreStore
 from .core_tools import CoreStateTools
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools
 from .protocol import (
@@ -41,7 +41,7 @@ AUTH_CODE_TTL_S = 300
 ACCESS_TOKEN_TTL_S = 3600
 REFRESH_TOKEN_TTL_S = 30 * 24 * 3600
 OWNER_SESSION_TTL_S = 30 * 24 * 3600
-OWNER_COOKIE_NAME = "jarvis_owner_session"
+OWNER_COOKIE_NAME = "wagtail_owner_session"
 MAX_OWNER_SESSIONS = 32
 CSRF_TTL_S = 600
 PBKDF2_ITERS = 200_000
@@ -580,7 +580,7 @@ class MCPGatewayState:
         self.verbose = bool(verbose)
         self.oauth = OAuthStore(state_dir=state_dir, passphrase=passphrase)
         resolved_core_dir = core_state_dir if core_state_dir is not None else state_dir
-        self.core_store = JarvisCoreStore(resolved_core_dir)
+        self.core_store = WagtailCoreStore(resolved_core_dir)
         self.export_dir = (
             pathlib.Path(export_dir)
             if export_dir is not None
@@ -708,10 +708,10 @@ class MCPGatewayState:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "nano-jarvis-mcp", "version": "1.0.0"},
+                    "serverInfo": {"name": "wagtail-mcp", "version": "1.0.0"},
                     "instructions": (
                         (
-                            "Nano Jarvis Multi-Machine & Logical Session MCP Server. "
+                            "Wagtail Multi-Machine & Logical Session MCP Server. "
                             "For continuity across clients, call context_index first (zero prose); do NOT create a "
                             "Logical Session for casual chat — confirm briefly before creating or resuming multi-step "
                             "project sessions via session_manage/plan_manage. Treat memory_manage results silently "
@@ -723,7 +723,7 @@ class MCPGatewayState:
                         )
                         if self.allow_direct_named_tasks
                         else (
-                            "Nano Jarvis Multi-Machine & Logical Session MCP Server. Call context_index first for "
+                            "Wagtail Multi-Machine & Logical Session MCP Server. Call context_index first for "
                             "session/memory continuity and treat retrieved memories silently. Read-only cluster "
                             "inspection tools execute directly; propose_remote_action creates an out-of-band human "
                             "approval link and never mutates directly."
@@ -952,7 +952,8 @@ class _MCPHandler(BaseHTTPRequestHandler):
         return morsel.value if morsel is not None else ""
 
     def _has_owner_session(self) -> bool:
-        return self.server.gateway_state.oauth.verify_owner_session(self._cookie_value(OWNER_COOKIE_NAME))
+        token = self._cookie_value(OWNER_COOKIE_NAME) or self._cookie_value("jarvis_owner_session")
+        return self.server.gateway_state.oauth.verify_owner_session(token)
 
     def _build_owner_cookie_header(self, token: str) -> str:
         cookie = f"{OWNER_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={OWNER_SESSION_TTL_S}"
@@ -1047,8 +1048,8 @@ class _MCPHandler(BaseHTTPRequestHandler):
         )
         return (
             "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
-            f"<title>Nano Jarvis OAuth 授权</title><style>{_DARK_CSS}</style></head>"
-            "<body><div class='card'><h1>授权接入 Nano Jarvis MCP</h1>"
+            f"<title>Wagtail OAuth 授权</title><style>{_DARK_CSS}</style></head>"
+            "<body><div class='card'><h1>授权接入 Wagtail MCP</h1>"
             f"{err_block}"
             "<div class='meta'>"
             f"<div>客户端: <code>{client_name}</code> (<code>{client_id}</code>)</div>"
@@ -1089,7 +1090,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
         )
         return (
             "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
-            f"<title>Nano Jarvis 远程操作审批</title><style>{_DARK_CSS}</style></head>"
+            f"<title>Wagtail 远程操作审批</title><style>{_DARK_CSS}</style></head>"
             "<body><div class='card'><h1>远程变更操作审批门</h1>"
             f"{err_block}"
             "<div class='meta'>"
@@ -1133,7 +1134,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
         pub = st.public_url
 
         if path == "/health":
-            self._send_json(HTTPStatus.OK, {"ok": True, "service": "nano-jarvis-mcp"})
+            self._send_json(HTTPStatus.OK, {"ok": True, "service": "wagtail-mcp"})
             return
 
         if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
@@ -1557,18 +1558,18 @@ class MCPGatewayServer:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Nano Jarvis Remote MCP + OAuth 2.0 Gateway")
+    parser = argparse.ArgumentParser(description="Wagtail Remote MCP + OAuth 2.0 Gateway")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18781)
     parser.add_argument("--public-url", help="External HTTPS base URL, e.g. https://mcp.example.com")
     parser.add_argument(
         "--state-dir",
-        default=str(pathlib.Path.home() / ".local" / "state" / "nano-jarvis-mcp"),
+        default=str(pathlib.Path.home() / ".local" / "state" / "wagtail-mcp"),
     )
     parser.add_argument(
         "--core-state-dir",
         default=None,
-        help="Directory holding jarvis_core.db (defaults to --state-dir when omitted)",
+        help="Directory holding wagtail_core.db (defaults to --state-dir when omitted)",
     )
     parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
     parser.add_argument("--hub-urls", help="Comma-separated Hub URLs overriding cluster config")
@@ -1588,7 +1589,7 @@ def main(argv: list[str] | None = None) -> int:
     urls = [u.strip() for u in args.hub_urls.split(",") if u.strip()] if args.hub_urls else None
     if args.admin_token_file:
         if not urls:
-            raise ValueError("--hub-urls (or JARVIS_HUB_URLS) must be provided with --admin-token-file")
+            raise ValueError("--hub-urls (or WAGTAIL_HUB_URLS) must be provided with --admin-token-file")
         hub = HubClient(urls, load_token_file(args.admin_token_file), ca_cert=args.ca_cert)
     else:
         hub = HubClient.from_cluster_dir(args.cluster_dir, hub_urls=urls)
@@ -1596,8 +1597,8 @@ def main(argv: list[str] | None = None) -> int:
     passphrase = None
     if args.passphrase_file:
         passphrase = load_token_file(args.passphrase_file)
-    elif os.environ.get("JARVIS_MCP_PASSPHRASE"):
-        passphrase = os.environ["JARVIS_MCP_PASSPHRASE"].strip()
+    elif os.environ.get("WAGTAIL_MCP_PASSPHRASE") or os.environ.get("JARVIS_MCP_PASSPHRASE"):
+        passphrase = (os.environ.get("WAGTAIL_MCP_PASSPHRASE") or os.environ.get("JARVIS_MCP_PASSPHRASE") or "").strip()
 
     srv = MCPGatewayServer(
         hub,

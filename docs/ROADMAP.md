@@ -14,7 +14,7 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 2. **`tmux` Active Session Perception**
    - Extend worker Tier-1 read-only tools with safe `tmux` inspection (`list-sessions`, `list-windows`, bounded `capture-pane`) to see live builds, long-running training/tests, or stalled terminal panes without invasive hooks.
 3. **Logical Session Sync & Auto-Matching**
-   - Automatically associate active git branches, working directories, and `tmux` panes with existing `logical_sessions` in `jarvis_core.db`.
+   - Automatically associate active git branches, working directories, and `tmux` panes with existing `logical_sessions` in `wagtail_core.db`.
    - Reduce manual `session_checkpoint` friction by generating structured draft checkpoints on context switch.
 
 ---
@@ -48,4 +48,4 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 2. **Memory Lifecycle & Confidence Decay**
    - Track evidence timestamps, verification count, and automatic staleness warnings during nightly consolidation so outdated facts are pruned rather than accumulated.
 3. **Bi-Directional Markdown Sync**
-   - Allow editing curated Markdown views (`markdown-view/`) and syncing reviewed changes back into `jarvis_core.db` cleanly.
+   - Allow editing curated Markdown views (`markdown-view/`) and syncing reviewed changes back into `wagtail_core.db` cleanly.

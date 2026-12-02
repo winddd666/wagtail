@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/wagtail
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 -m jarvis.control_plane \
+ExecStart=/usr/bin/python3 -m wagtail.control_plane \
   --host 127.0.0.1 \
   --port 18780 \
   --state-dir /opt/wagtail/cluster

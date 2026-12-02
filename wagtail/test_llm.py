@@ -1,4 +1,4 @@
-"""Unit tests for jarvis.llm (OpenAI-compatible client, profile resolution, and dual-tier routing)."""
+"""Unit tests for wagtail.llm (OpenAI-compatible client, profile resolution, and dual-tier routing)."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from jarvis.brain import JarvisBrain
-from jarvis.hub_tools import MultiMachineTools
-from jarvis.llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
+from wagtail.brain import WagtailBrain
+from wagtail.hub_tools import MultiMachineTools
+from wagtail.llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
 
 
 class _StubHub:
@@ -34,14 +34,14 @@ class LLMClientUnitTests(unittest.TestCase):
             env_file = pathlib.Path(tmp) / "llm.env"
             env_file.write_text(
                 "\n".join([
-                    "JARVIS_LLM_BASE_URL=http://127.0.0.1:3425/v1",
-                    "JARVIS_LLM_MODEL=qoder-team/qfmodel",
-                    "JARVIS_LLM_API_KEY=secret-resident-token",
-                    "JARVIS_SMART_LLM_MODEL=qoder-team/qmodel_latest",
+                    "WAGTAIL_LLM_BASE_URL=http://127.0.0.1:3425/v1",
+                    "WAGTAIL_LLM_MODEL=qoder-team/qfmodel",
+                    "WAGTAIL_LLM_API_KEY=secret-resident-token",
+                    "WAGTAIL_SMART_LLM_MODEL=qoder-team/qmodel_latest",
                 ]),
                 encoding="utf-8",
             )
-            saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(("JARVIS_LLM_", "JARVIS_SMART_LLM_"))}
+            saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(("WAGTAIL_LLM_", "WAGTAIL_SMART_LLM_", "JARVIS_LLM_", "JARVIS_SMART_LLM_"))}
             try:
                 res = resolve_llm_profile("resident", env_files=[env_file], probe_local_magpie=False)
                 smart = resolve_llm_profile("smart", env_files=[env_file], probe_local_magpie=False)
@@ -81,7 +81,7 @@ class LLMClientUnitTests(unittest.TestCase):
                                     {
                                         "id": "call_1",
                                         "type": "function",
-                                        "function": {"name": "context_index", "arguments": {"project_slug": "jarvis"}},
+                                        "function": {"name": "context_index", "arguments": {"project_slug": "wagtail"}},
                                     }
                                 ],
                             },
@@ -114,13 +114,13 @@ class LLMClientUnitTests(unittest.TestCase):
             self.assertEqual(msg["content"], "")
             self.assertNotIn("reasoning_content", msg)
             self.assertEqual(msg["tool_calls"][0]["function"]["name"], "context_index")
-            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"project_slug": "jarvis"})
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"project_slug": "wagtail"})
         finally:
             httpd.shutdown()
             httpd.server_close()
             t.join(timeout=2.0)
 
-    def test_jarvis_brain_dual_tier_routing(self):
+    def test_wagtail_brain_dual_tier_routing(self):
         calls = []
 
         def resident_fn(messages, tools=None):
@@ -132,7 +132,7 @@ class LLMClientUnitTests(unittest.TestCase):
             return {"role": "assistant", "content": "smart reply"}
 
         with tempfile.TemporaryDirectory() as tmp:
-            brain = JarvisBrain(
+            brain = WagtailBrain(
                 hub=_StubHub(),
                 state_dir=tmp,
                 chat_fn=resident_fn,
@@ -174,7 +174,7 @@ class LLMClientUnitTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            brain = JarvisBrain(hub=_StubHub(), state_dir=tmp, chat_fn=looping_model, max_calls=6)
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=looping_model, max_calls=6)
             try:
                 reply = brain.turn("doom-1", "check laptop")
                 self.assertTrue(seen_guard)
@@ -204,7 +204,7 @@ class LLMClientUnitTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            brain = JarvisBrain(hub=_StubHub(), state_dir=tmp, chat_fn=stubborn_model, max_calls=2)
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=stubborn_model, max_calls=2)
             try:
                 reply = brain.turn("synth-1", "check status")
                 self.assertIn("已汇总前两步结果", reply.text)

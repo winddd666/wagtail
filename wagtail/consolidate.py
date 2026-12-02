@@ -1,4 +1,4 @@
-"""Idempotent nightly memory consolidation and Project rollup for ``JarvisCoreStore``.
+"""Idempotent nightly memory consolidation and Project rollup for ``WagtailCoreStore``.
 
 Key guarantees:
 1. 0-cost skip when ``latest_event_id == last_consolidation_event_id`` (unless ``force=True``).
@@ -18,7 +18,7 @@ import re
 import sys
 
 from .core_state import (
-    JarvisCoreStore,
+    WagtailCoreStore,
     MAX_PROJECT_SUMMARY_CHARS,
     VALID_MEMORY_KINDS,
     VALID_MEMORY_SCOPES,
@@ -107,7 +107,7 @@ def _build_consolidation_prompt(projects: list[dict], sessions: list[dict], memo
         ],
     }
     system = (
-        "You are Jarvis's nightly state consolidator. Return STRICT JSON only (no prose outside JSON) with keys:\n"
+        "You are Wagtail's nightly state consolidator. Return STRICT JSON only (no prose outside JSON) with keys:\n"
         '1. "project_summaries": [{"slug": str, "summary_md": str}] — concise project overviews strictly <= '
         f"{MAX_PROJECT_SUMMARY_CHARS} chars folding closed/active session outcomes without losing concrete identifiers.\n"
         '2. "supersede": [{"old_id": str, "replacement": {"kind": "fact|preference|incident|checkpoint", '
@@ -123,7 +123,7 @@ def _build_consolidation_prompt(projects: list[dict], sessions: list[dict], memo
 
 
 def consolidate_store(
-    store: JarvisCoreStore,
+    store: WagtailCoreStore,
     *,
     chat_fn=None,
     profile: LLMProfile | None = None,
@@ -297,17 +297,17 @@ def consolidate_store(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Jarvis Core Nightly Consolidator")
+    parser = argparse.ArgumentParser(description="Wagtail Core Nightly Consolidator")
     parser.add_argument(
         "--state-dir",
-        default=os.environ.get("JARVIS_CORE_STATE_DIR", "/opt/nano-jarvis/state"),
+        default=os.environ.get("WAGTAIL_CORE_STATE_DIR") or os.environ.get("JARVIS_CORE_STATE_DIR") or "/opt/wagtail/state",
     )
     parser.add_argument("--export-dir", default=None)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
-    store = JarvisCoreStore(args.state_dir)
+    store = WagtailCoreStore(args.state_dir)
     try:
         res = consolidate_store(
             store,

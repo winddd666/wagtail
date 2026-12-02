@@ -1,11 +1,11 @@
-"""Pure-stdlib Telegram Bot frontend for JarvisBrain (long-polling + HITL inline buttons).
+"""Pure-stdlib Telegram Bot frontend for WagtailBrain (long-polling + HITL inline buttons).
 
 Features:
 - Strict owner ``allowed_user_ids`` allowlist (drops all non-owner messages/callbacks silently).
 - Secret-free logging (never prints bot token in URLs, logs, or error strings).
 - Dual-tier routing: daily turns use resident model (e.g. ``qoder-team/qfmodel``),
   ``/think <prompt>`` or ``/smart <prompt>`` escalates that turn to the smart tier.
-- Inline keyboard buttons (``✅ 批准`` / ``❌ 拒绝``) when ``JarvisBrain`` stages a
+- Inline keyboard buttons (``✅ 批准`` / ``❌ 拒绝``) when ``WagtailBrain`` stages a
   ``pending_approval`` remote mutation.
 - Automatic chunking for replies exceeding Telegram's 4096-character limit.
 """
@@ -25,7 +25,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-from .brain import JarvisBrain
+from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
 from .protocol import load_token_file
@@ -304,13 +304,13 @@ class TelegramAPI:
             pass
 
 
-class JarvisTelegramBot:
-    """Connects Telegram updates to ``JarvisBrain`` with strict owner allowlist & HITL buttons."""
+class WagtailTelegramBot:
+    """Connects Telegram updates to ``WagtailBrain`` with strict owner allowlist & HITL buttons."""
 
     def __init__(
         self,
         api: TelegramAPI,
-        brain: JarvisBrain,
+        brain: WagtailBrain,
         *,
         allowed_user_ids: set[int],
         session_prefix: str = "tg",
@@ -416,7 +416,7 @@ class JarvisTelegramBot:
         if text in ("/start", "/help"):
             self._send_reply(
                 chat_id,
-                "Jarvis 常驻大脑已就绪。\n"
+                "Wagtail 常驻大脑已就绪。\n"
                 "可用命令：\n"
                 "- 直接发消息：日常常驻模型（Qwen3.8-Flash）\n"
                 "- /think <问题>：单轮升级到聪明档模型\n"
@@ -529,14 +529,14 @@ class JarvisTelegramBot:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Jarvis Telegram Bot Frontend")
+    parser = argparse.ArgumentParser(description="Wagtail Telegram Bot Frontend")
     parser.add_argument("--bot-token-file", help="Path to file containing Telegram Bot token (0600)")
     parser.add_argument(
         "--allowed-user-ids",
-        default=os.environ.get("JARVIS_TG_ALLOWED_USER_IDS", ""),
+        default=os.environ.get("WAGTAIL_TG_ALLOWED_USER_IDS") or os.environ.get("JARVIS_TG_ALLOWED_USER_IDS", ""),
         help="Comma-separated Telegram owner numeric user IDs",
     )
-    parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "nano-jarvis-tg"))
+    parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "wagtail-tg"))
     parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
     parser.add_argument("--hub-urls", default=None)
     parser.add_argument("--admin-token-file", default=None)
@@ -554,13 +554,13 @@ def main(argv: list[str] | None = None) -> int:
     token = (
         load_token_file(args.bot_token_file)
         if args.bot_token_file
-        else os.environ.get("JARVIS_TG_BOT_TOKEN", "").strip()
+        else (os.environ.get("WAGTAIL_TG_BOT_TOKEN") or os.environ.get("JARVIS_TG_BOT_TOKEN", "")).strip()
     )
     if not token:
-        raise ValueError("Provide --bot-token-file or JARVIS_TG_BOT_TOKEN")
+        raise ValueError("Provide --bot-token-file or WAGTAIL_TG_BOT_TOKEN")
     allowed = {int(x.strip()) for x in args.allowed_user_ids.split(",") if x.strip()}
     if not allowed:
-        raise ValueError("Provide --allowed-user-ids or JARVIS_TG_ALLOWED_USER_IDS")
+        raise ValueError("Provide --allowed-user-ids or WAGTAIL_TG_ALLOWED_USER_IDS")
 
     urls = [u.strip() for u in args.hub_urls.split(",") if u.strip()] if args.hub_urls else None
     if args.admin_token_file:
@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
             role="resident",
         )
 
-    brain = JarvisBrain(
+    brain = WagtailBrain(
         hub=hub,
         state_dir=args.state_dir,
         llm_profile=llm_profile,
@@ -589,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
         max_calls=args.max_calls,
     )
     api = TelegramAPI(token)
-    bot = JarvisTelegramBot(api, brain, allowed_user_ids=allowed)
+    bot = WagtailTelegramBot(api, brain, allowed_user_ids=allowed)
     try:
         bot.run_forever()
         return 0

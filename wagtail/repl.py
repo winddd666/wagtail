@@ -1,19 +1,19 @@
-"""CLI / REPL entrypoint connecting JarvisBrain to the live multi-machine Hub."""
+"""CLI / REPL entrypoint connecting WagtailBrain to the live multi-machine Hub."""
 from __future__ import annotations
 
 import argparse
 import pathlib
 
-from .brain import JarvisBrain
+from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 
-DEFAULT_STATE_DIR = pathlib.Path.home() / ".local" / "state" / "nano-jarvis-brain"
+DEFAULT_STATE_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-brain"
 
 
 def _print_reply(reply) -> None:
     for item in reply.tool_trace:
         print(f"  [tool] {item['name']}({item['arguments']})")
-    print(f"\nJarvis: {reply.text}\n")
+    print(f"\nWagtail: {reply.text}\n")
     if reply.pending_approval:
         p = reply.pending_approval
         print(
@@ -23,7 +23,7 @@ def _print_reply(reply) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Nano Jarvis Multi-Machine REPL")
+    parser = argparse.ArgumentParser(description="Wagtail Multi-Machine REPL")
     parser.add_argument("--session", default="default")
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
     parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
@@ -33,13 +33,13 @@ def main(argv: list[str] | None = None) -> int:
 
     urls = [u.strip() for u in args.hub_urls.split(",") if u.strip()] if args.hub_urls else None
     hub = HubClient.from_cluster_dir(args.cluster_dir, hub_urls=urls)
-    brain = JarvisBrain(hub, args.state_dir)
+    brain = WagtailBrain(hub, args.state_dir)
 
     if args.once:
         _print_reply(brain.turn(args.session, args.once))
         return 0
 
-    print(f"Nano Jarvis REPL (session={args.session}, state={args.state_dir})")
+    print(f"Wagtail REPL (session={args.session}, state={args.state_dir})")
     print("命令：/quit 退出 | /memory 查看记忆 | /session 查看会话摘要 | ok / cancel 审批")
     while True:
         try:

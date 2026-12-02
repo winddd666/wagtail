@@ -1,4 +1,4 @@
-"""SQLite-backed Jarvis State & Memory Kernel (Phase 1).
+"""SQLite-backed Wagtail State & Memory Kernel (Phase 1).
 
 Implements five clean entities over stdlib ``sqlite3`` (WAL + FTS5 + CJK LIKE
 fallback):
@@ -59,26 +59,29 @@ def utc_now() -> str:
 
 
 def resolve_deepseek_key() -> str | None:
-    """Resolve DeepSeek API key from env, /opt/nano-jarvis/state/deepseek.env, or local user configs."""
+    """Resolve DeepSeek API key from env, /opt/wagtail/state/deepseek.env, or local user configs."""
     existing = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if existing:
         return existing
 
-    dmit_env = pathlib.Path("/opt/nano-jarvis/state/deepseek.env")
-    if dmit_env.is_file():
-        try:
-            for line in dmit_env.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                if k.strip() == "DEEPSEEK_API_KEY":
-                    tok = v.strip().strip("'\"")
-                    if tok:
-                        os.environ["DEEPSEEK_API_KEY"] = tok
-                        return tok
-        except OSError:
-            pass
+    for dmit_env in (
+        pathlib.Path("/opt/wagtail/state/deepseek.env"),
+        pathlib.Path("/opt/nano-jarvis/state/deepseek.env"),
+    ):
+        if dmit_env.is_file():
+            try:
+                for line in dmit_env.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k.strip() == "DEEPSEEK_API_KEY":
+                        tok = v.strip().strip("'\"")
+                        if tok:
+                            os.environ["DEEPSEEK_API_KEY"] = tok
+                            return tok
+            except OSError:
+                pass
 
     claude_cfg = pathlib.Path.home() / ".claude" / "settings.json"
     if claude_cfg.is_file():
@@ -155,8 +158,8 @@ def _like_terms(query: str) -> list[str]:
     return parts[:8]
 
 
-class JarvisCoreStore:
-    """Thread-safe SQLite store for Jarvis projects, logical sessions, and memories."""
+class WagtailCoreStore:
+    """Thread-safe SQLite store for Wagtail projects, logical sessions, and memories."""
 
     def __init__(self, state_dir: str | pathlib.Path | None = None):
         self._lock = threading.RLock()
@@ -171,7 +174,9 @@ class JarvisCoreStore:
                 os.chmod(self.state_dir, 0o700)
             except OSError:
                 pass
-            self.db_path = self.state_dir / "jarvis_core.db"
+            preferred_db = self.state_dir / "wagtail_core.db"
+            legacy_db = self.state_dir / "jarvis_core.db"
+            self.db_path = preferred_db if (preferred_db.exists() or not legacy_db.exists()) else legacy_db
             is_new = not self.db_path.exists()
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
             if is_new:
@@ -1236,7 +1241,7 @@ class JarvisCoreStore:
     def export_markdown(self, export_dir: str | pathlib.Path | None = None) -> pathlib.Path:
         """Render an inspectable Markdown snapshot of projects, sessions, and memories."""
         target = pathlib.Path(export_dir) if export_dir else (
-            (self.state_dir / "markdown-view") if self.state_dir else pathlib.Path("/tmp/jarvis-markdown-view")
+            (self.state_dir / "markdown-view") if self.state_dir else pathlib.Path("/tmp/wagtail-markdown-view")
         )
         projects_dir = target / "projects"
         sessions_dir = target / "sessions"
@@ -1249,7 +1254,7 @@ class JarvisCoreStore:
         memories = self.list_memories(include_archived=False, include_superseded=False, limit=500)
 
         index_lines = [
-            "# Jarvis State Snapshot",
+            "# Wagtail State Snapshot",
             "",
             f"- Exported at: `{utc_now()}`",
             f"- Projects: `{len(projects)}`",
@@ -1351,11 +1356,11 @@ class JarvisCoreStore:
 
 
 def _build_cli() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Jarvis Core State CLI")
+    parser = argparse.ArgumentParser(description="Wagtail Core State CLI")
     parser.add_argument(
         "--state-dir",
-        default=os.environ.get("JARVIS_CORE_STATE_DIR", "/opt/nano-jarvis/state"),
-        help="Directory holding jarvis_core.db (default: $JARVIS_CORE_STATE_DIR or /opt/nano-jarvis/state)",
+        default=os.environ.get("WAGTAIL_CORE_STATE_DIR") or os.environ.get("JARVIS_CORE_STATE_DIR") or "/opt/wagtail/state",
+        help="Directory holding wagtail_core.db (default: $WAGTAIL_CORE_STATE_DIR or /opt/wagtail/state)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1401,7 +1406,7 @@ def _build_cli() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_cli().parse_args(argv)
-    store = JarvisCoreStore(args.state_dir)
+    store = WagtailCoreStore(args.state_dir)
     try:
         if args.cmd == "index":
             out = store.context_index(project_slug=args.project, status=args.status)

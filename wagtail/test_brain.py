@@ -1,4 +1,4 @@
-"""Offline deterministic tests for JarvisBrain, Session compaction, Memory, Skills, and HITL."""
+"""Offline deterministic tests for WagtailBrain, Session compaction, Memory, Skills, and HITL."""
 from __future__ import annotations
 
 import json
@@ -13,10 +13,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from jarvis.brain import JarvisBrain
-from jarvis.control_plane import ControlPlaneServer, ControlPlaneState
-from jarvis.hub_tools import HubClient
-from jarvis.worker_py import PythonWorker
+from wagtail.brain import WagtailBrain
+from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
+from wagtail.hub_tools import HubClient
+from wagtail.worker_py import PythonWorker
 
 
 class _ScriptedChat:
@@ -103,7 +103,7 @@ class BrainIntegrationTests(unittest.TestCase):
                 "content": "已核查 beast-sim 在线，已加载 cluster-ops 规范并记录记忆。",
             },
         ])
-        brain = JarvisBrain(self.hub, self.brain_dir, chat_fn=chat)
+        brain = WagtailBrain(self.hub, self.brain_dir, chat_fn=chat)
         rep = brain.turn("s1", "检查集群、读笔记并记住配置")
 
         self.assertEqual(rep.model_calls, 3)
@@ -115,8 +115,8 @@ class BrainIntegrationTests(unittest.TestCase):
         self.assertIn("beast-sim", previews["list_workers"])
         self.assertIn("RTX 5060 Ti", previews["remote_read_file"])
         self.assertIn("五机集群巡检", previews["skill_load"])
-        # Verify memory persisted across fresh JarvisBrain instance
-        brain2 = JarvisBrain(self.hub, self.brain_dir, chat_fn=chat)
+        # Verify memory persisted across fresh WagtailBrain instance
+        brain2 = WagtailBrain(self.hub, self.brain_dir, chat_fn=chat)
         self.assertIn("beast-sim 挂载测试笔记目录", brain2.memory.load_prompt_block())
 
     def test_session_persistence_and_compaction_keeps_raw_events(self):
@@ -124,12 +124,12 @@ class BrainIntegrationTests(unittest.TestCase):
             last_user = [m["content"] for m in messages if m["role"] == "user"][-1]
             return {"role": "assistant", "content": f"收到：{last_user} " + ("x" * 100)}
 
-        brain = JarvisBrain(self.hub, self.brain_dir, chat_fn=_echo_chat)
+        brain = WagtailBrain(self.hub, self.brain_dir, chat_fn=_echo_chat)
         for i in range(8):
             brain.turn("s-compact", f"第{i}轮问题 " + ("y" * 200))
 
         # Re-open from disk and check state compacted while raw_events retained all turns
-        brain2 = JarvisBrain(self.hub, self.brain_dir, chat_fn=_echo_chat)
+        brain2 = WagtailBrain(self.hub, self.brain_dir, chat_fn=_echo_chat)
         st = brain2.sessions.load("s-compact")
         self.assertLessEqual(len(st["recent_turns"]), 12)
         self.assertTrue(st["summary"])
@@ -185,7 +185,7 @@ class BrainIntegrationTests(unittest.TestCase):
                 "content": "echo_ok 已实际执行完成，日志包含 TASK_RAN_OK。",
             },
         ])
-        brain = JarvisBrain(self.hub, self.brain_dir, chat_fn=chat)
+        brain = WagtailBrain(self.hub, self.brain_dir, chat_fn=chat)
         r1 = brain.turn("s-hitl", "请在 beast-sim 跑 echo_ok")
         self.assertIsNotNone(r1.pending_approval)
         self.assertEqual(r1.pending_approval["action"], "job_start")
@@ -220,7 +220,7 @@ class BrainIntegrationTests(unittest.TestCase):
             },
             lambda m, t: {"role": "assistant", "content": "请确认是否执行。"},
         ])
-        brain_rej = JarvisBrain(self.hub, self.brain_dir, chat_fn=chat_rej)
+        brain_rej = WagtailBrain(self.hub, self.brain_dir, chat_fn=chat_rej)
         r3 = brain_rej.turn("s-rej", "再跑一次")
         self.assertIsNotNone(r3.pending_approval)
         r4 = brain_rej.resolve_approval("s-rej", False)

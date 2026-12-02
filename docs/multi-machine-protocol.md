@@ -12,7 +12,7 @@ All workers connect **outbound** to the Control Plane over HTTP/1.1 Keep-Alive (
 | Tier | Implementation | Target Idle RSS | Capabilities |
 |---|---|---|---|
 | **Tier-0** | Static Rust micro-worker (`edge_worker`, `ureq` + `rustls`) | **2–5 MiB** | Outbound Keep-Alive poll, `/proc` host & self RSS metrics, bounded `RingBuffer` logs, strict `observe_only` / `named_tasks` execution, graceful signal cancel |
-| **Tier-1** | Stdlib Python worker (`jarvis/worker_py.py`) | ~12–20 MiB | All Tier-0 capabilities + `nano-agent` `JobManager` (`SIGUSR2` live Python leaf call-stack & CPU activity sampling, `SIGINT` graceful unwind) + scoped `read_file` |
+| **Tier-1** | Stdlib Python worker (`wagtail/worker_py.py`) | ~12–20 MiB | All Tier-0 capabilities + `nano-agent` `JobManager` (`SIGUSR2` live Python leaf call-stack & CPU activity sampling, `SIGINT` graceful unwind) + scoped `read_file` |
 | **Tier-2** | Tier-1 Python worker (`--tier tier2`) | ~12–20 MiB | Tier-1 + on-demand `nvidia-smi` GPU utilization / VRAM / temperature telemetry |
 
 ---

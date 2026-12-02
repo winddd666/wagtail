@@ -6,7 +6,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=%h/projects/wagtail
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 -m jarvis.worker_py \
+ExecStart=/usr/bin/python3 -m wagtail.worker_py \
   --hub-url https://hub.example.com \
   --machine-id my-workstation \
   --token-file %h/.config/wagtail/worker.token \

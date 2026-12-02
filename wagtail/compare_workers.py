@@ -14,8 +14,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from jarvis.control_plane import ControlPlaneServer, ControlPlaneState
-from jarvis.protocol import write_token_file
+from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
+from wagtail.protocol import write_token_file
 
 RUST_BIN = ROOT / "edge_worker" / "target" / "release" / "nano-edge-worker"
 
@@ -103,7 +103,7 @@ def main() -> int:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         p_py = subprocess.Popen(
-            [sys.executable, "-m", "jarvis.worker_py", "--server", srv.base_url, "--worker-id", "bench-py",
+            [sys.executable, "-m", "wagtail.worker_py", "--server", srv.base_url, "--worker-id", "bench-py",
              "--token-file", str(tok_py), "--config", str(cfg_py), "--allow-insecure-loopback"],
             cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )

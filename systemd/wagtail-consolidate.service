@@ -7,6 +7,6 @@ Type=oneshot
 WorkingDirectory=/opt/wagtail
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/opt/wagtail/state/llm.env
-ExecStart=/usr/bin/python3 -m jarvis.consolidate \
-  --state-db /opt/wagtail/state/jarvis_core.db \
+ExecStart=/usr/bin/python3 -m wagtail.consolidate \
+  --state-db /opt/wagtail/state/wagtail_core.db \
   --export-dir /opt/wagtail/state/markdown-view

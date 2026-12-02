@@ -19,10 +19,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from jarvis.control_plane import ControlPlaneServer, ControlPlaneState
-from jarvis.protocol import MAX_BODY_BYTES, validate_server_url, write_token_file
-from jarvis.ring_buffer import RingBuffer
-from jarvis.worker_py import PythonWorker
+from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
+from wagtail.protocol import MAX_BODY_BYTES, validate_server_url, write_token_file
+from wagtail.ring_buffer import RingBuffer
+from wagtail.worker_py import PythonWorker
 
 RUST_BIN = ROOT / "edge_worker" / "target" / "release" / "nano-edge-worker"
 
@@ -169,7 +169,7 @@ class PythonWorkerIntegrationTests(unittest.TestCase):
         self.tmp_path = pathlib.Path(self.tmp.name)
         self.allowed_dir = self.tmp_path / "notes"
         self.allowed_dir.mkdir()
-        (self.allowed_dir / "hello.md").write_text("# Hello Jarvis\nsecret-free note\n", encoding="utf-8")
+        (self.allowed_dir / "hello.md").write_text("# Hello Wagtail\nsecret-free note\n", encoding="utf-8")
         (self.tmp_path / "outside.txt").write_text("do not read\n", encoding="utf-8")
         (self.allowed_dir / "link.txt").symlink_to(self.tmp_path / "outside.txt")
 
@@ -239,7 +239,7 @@ class PythonWorkerIntegrationTests(unittest.TestCase):
             # Allowed read
             ok_read = self._run_task("obs-py", "read_file", {"path": "hello.md"})
             self.assertEqual(ok_read["status"], "completed")
-            self.assertIn("Hello Jarvis", ok_read["result"]["content"])
+            self.assertIn("Hello Wagtail", ok_read["result"]["content"])
 
             # Traversal & symlink blocked
             bad_trav = self._run_task("obs-py", "read_file", {"path": "../outside.txt"})
@@ -340,9 +340,9 @@ class PythonWorkerIntegrationTests(unittest.TestCase):
             self.assertEqual(listed["status"], "completed")
             self.assertTrue(any(e.endswith("hello.md") for e in listed["result"]["entries"]))
 
-            grepped = self._run_task("sbx-py", "grep_files", {"pattern": "Jarvis", "path": "."})
+            grepped = self._run_task("sbx-py", "grep_files", {"pattern": "Wagtail", "path": "."})
             self.assertEqual(grepped["status"], "completed")
-            self.assertTrue(any("Hello Jarvis" in m["text"] for m in grepped["result"]["matches"]))
+            self.assertTrue(any("Hello Wagtail" in m["text"] for m in grepped["result"]["matches"]))
 
             trav_ls = self._run_task("sbx-py", "list_files", {"path": "../"})
             self.assertEqual(trav_ls["status"], "failed")

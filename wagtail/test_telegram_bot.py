@@ -1,4 +1,4 @@
-"""Unit tests for jarvis.telegram_bot (allowlist, commands, HITL inline buttons, chunking, token redaction)."""
+"""Unit tests for wagtail.telegram_bot (allowlist, commands, HITL inline buttons, chunking, token redaction)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from jarvis.brain import BrainReply, JarvisBrain
-from jarvis.telegram_bot import JarvisTelegramBot, TelegramAPI, chunk_telegram_text, markdown_to_telegram_html
+from wagtail.brain import BrainReply, WagtailBrain
+from wagtail.telegram_bot import WagtailTelegramBot, TelegramAPI, chunk_telegram_text, markdown_to_telegram_html
 
 
 class _FakeTGAPI:
@@ -95,17 +95,17 @@ class TelegramBotUnitTests(unittest.TestCase):
             return {"role": "assistant", "content": "smart answer"}
 
         with tempfile.TemporaryDirectory() as tmp:
-            brain = JarvisBrain(
+            brain = WagtailBrain(
                 hub=_FakeHub(),
                 state_dir=tmp,
                 chat_fn=resident_fn,
                 smart_chat_fn=smart_fn,
             )
             try:
-                brain.core.upsert_project("jarvis", name="Jarvis")
-                brain.core.create_session(session_id="ls-tg-test", project_slug="jarvis", title="TG Test")
+                brain.core.upsert_project("wagtail", name="Wagtail")
+                brain.core.create_session(session_id="ls-tg-test", project_slug="wagtail", title="TG Test")
                 api = _FakeTGAPI()
-                bot = JarvisTelegramBot(api, brain, allowed_user_ids={10001})
+                bot = WagtailTelegramBot(api, brain, allowed_user_ids={10001})
 
                 # Non-owner must be silently ignored
                 handled = bot.handle_update({"message": {"from": {"id": 99999}, "chat": {"id": 99999}, "text": "hi"}})
@@ -137,7 +137,7 @@ class TelegramBotUnitTests(unittest.TestCase):
     def test_hitl_inline_keyboard_and_callback_approve(self):
         with tempfile.TemporaryDirectory() as tmp:
             hub = _FakeHub()
-            brain = JarvisBrain(
+            brain = WagtailBrain(
                 hub=hub,
                 state_dir=tmp,
                 chat_fn=lambda msgs, tools=None: {"role": "assistant", "content": "executed"},
@@ -153,7 +153,7 @@ class TelegramBotUnitTests(unittest.TestCase):
                     model_calls=1,
                 )
                 api = _FakeTGAPI()
-                bot = JarvisTelegramBot(api, brain, allowed_user_ids={10001})
+                bot = WagtailTelegramBot(api, brain, allowed_user_ids={10001})
 
                 bot.handle_update({"message": {"from": {"id": 10001}, "chat": {"id": 10001}, "text": "run job"}})
                 markup = api.sent[-1]["reply_markup"]

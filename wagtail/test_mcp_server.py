@@ -21,10 +21,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from jarvis.control_plane import ControlPlaneServer, ControlPlaneState
-from jarvis.hub_tools import HubClient
-from jarvis.mcp_server import MCPGatewayServer
-from jarvis.worker_py import PythonWorker
+from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
+from wagtail.hub_tools import HubClient
+from wagtail.mcp_server import MCPGatewayServer
+from wagtail.worker_py import PythonWorker
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -661,7 +661,7 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
         access = tok["access_token"]
         base = self.mcp_server.base_url
 
-        self.assertTrue(self.last_owner_cookie.startswith("jarvis_owner_session="))
+        self.assertTrue(self.last_owner_cookie.startswith("wagtail_owner_session="))
         cookie_val = self.last_owner_cookie.split("=", 1)[1]
         oauth_disk = (self.mcp_state_dir / "oauth_state.json").read_text(encoding="utf-8")
         self.assertNotIn(cookie_val, oauth_disk)

@@ -1,4 +1,4 @@
-"""Agent/MCP tool wrappers around ``JarvisCoreStore`` (4 focused tools).
+"""Agent/MCP tool wrappers around ``WagtailCoreStore`` (4 focused tools).
 
 Exposes:
 1. ``context_index`` — zero-prose metadata listing of projects, logical sessions, and pull-only memory titles
@@ -16,7 +16,7 @@ from typing import Callable
 
 from tool_registry import Parameter, Tool
 
-from .core_state import JarvisCoreStore, SILENT_FRAMING
+from .core_state import WagtailCoreStore, SILENT_FRAMING
 
 
 def _probe_hub_snapshot(hub, linked_workers: list[str], linked_jobs: list[str]) -> dict:
@@ -73,11 +73,11 @@ def _bounded_probe(fn: Callable[[], dict], timeout_s: float = 2.0) -> dict:
 
 
 class CoreStateTools:
-    """Provides the 4 Jarvis Core State tools backed by ``JarvisCoreStore``."""
+    """Provides the 4 Wagtail Core State tools backed by ``WagtailCoreStore``."""
 
     def __init__(
         self,
-        store: JarvisCoreStore,
+        store: WagtailCoreStore,
         *,
         hub=None,
         actor: str = "agent",
@@ -403,7 +403,7 @@ class CoreStateTools:
                 parameters={
                     "action": Parameter("Action: list, create, resume, pause, close, archive.", required=True),
                     "session_id": Parameter("Logical session ID.", required=False),
-                    "project_slug": Parameter("Project slug (e.g. jarvis, qqbot).", required=False),
+                    "project_slug": Parameter("Project slug (e.g. wagtail, qqbot).", required=False),
                     "title": Parameter("Short session title (required for create).", required=False),
                     "status": Parameter("Target or filter status (active, paused, closed, archived).", required=False),
                     "current_phase": Parameter("Short label for current execution phase.", required=False),

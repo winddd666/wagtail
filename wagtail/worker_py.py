@@ -797,7 +797,7 @@ class PythonWorker:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Nano Jarvis Tier-1/2 Python Worker")
+    parser = argparse.ArgumentParser(description="Wagtail Tier-1/2 Python Worker")
     parser.add_argument("--server", help="Single control plane URL")
     parser.add_argument("--servers", help="Comma-separated control plane URLs for active-standby failover")
     parser.add_argument("--worker-id", required=True)

@@ -1,4 +1,4 @@
-"""Pure-stdlib OpenAI-compatible LLM client for Jarvis (resident + smart tiers).
+"""Pure-stdlib OpenAI-compatible LLM client for Wagtail (resident + smart tiers).
 
 Supports local Magpie loopback (default resident model ``qoder-team/qfmodel`` /
 Qwen3.8-Flash), custom OpenAI-compatible endpoints via env vars or ``llm.env``,
@@ -24,7 +24,8 @@ DEFAULT_RESIDENT_MODEL = "qoder-team/qfmodel"
 DEFAULT_SMART_MODEL = "qoder-team/qmodel_latest"
 
 DEFAULT_ENV_FILES = (
-    pathlib.Path.home() / ".config" / "nano-jarvis" / "llm.env",
+    pathlib.Path.home() / ".config" / "wagtail" / "llm.env",
+    pathlib.Path("/opt/wagtail/state/llm.env"),
     pathlib.Path("/opt/nano-jarvis/state/llm.env"),
 )
 
@@ -63,7 +64,7 @@ def _merged_env(env_files: tuple[pathlib.Path, ...] | list[str | pathlib.Path] |
     for fp in reversed(files):
         merged.update(_parse_env_file(fp))
     for k, v in os.environ.items():
-        if k.startswith(("JARVIS_LLM_", "JARVIS_SMART_LLM_", "DEEPSEEK_")):
+        if k.startswith(("WAGTAIL_LLM_", "WAGTAIL_SMART_LLM_", "JARVIS_LLM_", "JARVIS_SMART_LLM_", "DEEPSEEK_")):
             merged[k] = v
     return merged
 
@@ -123,17 +124,24 @@ def resolve_llm_profile(
         raise ValueError(f"unknown LLM role: {role!r}")
 
     env = _merged_env(env_files)
+    def _env_first(*keys: str) -> str:
+        for k in keys:
+            val = (env.get(k) or "").strip()
+            if val:
+                return val
+        return ""
+
     if role == "smart":
-        base_url = (env.get("JARVIS_SMART_LLM_BASE_URL") or env.get("JARVIS_LLM_BASE_URL") or "").strip()
-        model = (env.get("JARVIS_SMART_LLM_MODEL") or "").strip()
-        api_key = (env.get("JARVIS_SMART_LLM_API_KEY") or env.get("JARVIS_LLM_API_KEY") or "").strip()
-        timeout_raw = (env.get("JARVIS_SMART_LLM_TIMEOUT_S") or env.get("JARVIS_LLM_TIMEOUT_S") or "").strip()
+        base_url = _env_first("WAGTAIL_SMART_LLM_BASE_URL", "WAGTAIL_LLM_BASE_URL", "JARVIS_SMART_LLM_BASE_URL", "JARVIS_LLM_BASE_URL")
+        model = _env_first("WAGTAIL_SMART_LLM_MODEL", "JARVIS_SMART_LLM_MODEL")
+        api_key = _env_first("WAGTAIL_SMART_LLM_API_KEY", "WAGTAIL_LLM_API_KEY", "JARVIS_SMART_LLM_API_KEY", "JARVIS_LLM_API_KEY")
+        timeout_raw = _env_first("WAGTAIL_SMART_LLM_TIMEOUT_S", "WAGTAIL_LLM_TIMEOUT_S", "JARVIS_SMART_LLM_TIMEOUT_S", "JARVIS_LLM_TIMEOUT_S")
         default_model = DEFAULT_SMART_MODEL
     else:
-        base_url = (env.get("JARVIS_LLM_BASE_URL") or "").strip()
-        model = (env.get("JARVIS_LLM_MODEL") or "").strip()
-        api_key = (env.get("JARVIS_LLM_API_KEY") or "").strip()
-        timeout_raw = (env.get("JARVIS_LLM_TIMEOUT_S") or "").strip()
+        base_url = _env_first("WAGTAIL_LLM_BASE_URL", "JARVIS_LLM_BASE_URL")
+        model = _env_first("WAGTAIL_LLM_MODEL", "JARVIS_LLM_MODEL")
+        api_key = _env_first("WAGTAIL_LLM_API_KEY", "JARVIS_LLM_API_KEY")
+        timeout_raw = _env_first("WAGTAIL_LLM_TIMEOUT_S", "JARVIS_LLM_TIMEOUT_S")
         default_model = DEFAULT_RESIDENT_MODEL
 
     timeout_s = 90.0
@@ -177,7 +185,7 @@ def resolve_llm_profile(
 
 
 def _normalize_assistant_message(raw_msg: dict) -> dict:
-    """Normalize an OpenAI chat completion message into the dict shape expected by JarvisBrain."""
+    """Normalize an OpenAI chat completion message into the dict shape expected by WagtailBrain."""
     content = raw_msg.get("content")
     if content is None:
         content_str = ""
@@ -288,7 +296,7 @@ def make_chat_fn(
     env_files: list[str | pathlib.Path] | None = None,
     probe_local_magpie: bool = True,
 ):
-    """Build a ``chat(messages, tools=None) -> dict`` callable for JarvisBrain / consolidate."""
+    """Build a ``chat(messages, tools=None) -> dict`` callable for WagtailBrain / consolidate."""
     eff = profile or resolve_llm_profile(
         role=role,
         env_files=env_files,

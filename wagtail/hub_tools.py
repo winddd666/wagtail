@@ -11,7 +11,7 @@ import urllib.request
 
 from tool_registry import Parameter, Tool
 
-DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "nano-jarvis-cluster"
+DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluster"
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
 
 
@@ -46,7 +46,7 @@ class HubClient:
         ca = base / "ca.crt"
         resolved_urls: list[str] | tuple[str, ...] | None = hub_urls
         if not resolved_urls:
-            env_urls = os.environ.get("JARVIS_HUB_URLS", "")
+            env_urls = os.environ.get("WAGTAIL_HUB_URLS") or os.environ.get("JARVIS_HUB_URLS", "")
             parsed_env = [u.strip() for u in env_urls.split(",") if u.strip()]
             if parsed_env:
                 resolved_urls = parsed_env

@@ -32,7 +32,7 @@ _CONSOLE_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Nano Jarvis Multi-Machine Console</title>
+<title>Wagtail Multi-Machine Console</title>
 <style>
   body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 20px; background: #0f172a; color: #e2e8f0; }
   h1 { font-size: 18px; margin-bottom: 12px; }
@@ -46,7 +46,7 @@ _CONSOLE_HTML = """<!doctype html>
 </style>
 </head>
 <body>
-<h1>Nano Jarvis Multi-Machine Console</h1>
+<h1>Wagtail Multi-Machine Console</h1>
 <div class="bar">
   <input id="tok" type="password" placeholder="Admin Bearer Token">
   <button onclick="connect()">Connect</button>
@@ -790,10 +790,10 @@ class ControlPlaneServer:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Nano Jarvis Control Plane")
+    parser = argparse.ArgumentParser(description="Wagtail Control Plane")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8780)
-    parser.add_argument("--state-dir", default="jarvis_state")
+    parser.add_argument("--state-dir", default="wagtail_state")
     parser.add_argument("--tls-cert", help="PEM certificate path for HTTPS")
     parser.add_argument("--tls-key", help="PEM private key path for HTTPS")
     parser.add_argument("--enroll", help="Enroll a worker_id and write <state-dir>/<worker_id>.token (0600)")
