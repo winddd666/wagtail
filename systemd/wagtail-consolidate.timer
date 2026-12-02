@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Wagtail Nightly Memory Consolidation
+
+[Timer]
+OnCalendar=*-*-* 19:30:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

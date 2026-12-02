@@ -1,0 +1,18 @@
+[Unit]
+Description=Wagtail Python Edge Worker
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/wagtail
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m jarvis.worker_py \
+  --hub-url https://hub.example.com \
+  --machine-id my-workstation \
+  --token-file %h/.config/wagtail/worker.token \
+  --roots %h/projects
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

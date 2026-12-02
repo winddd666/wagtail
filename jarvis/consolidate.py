@@ -1,0 +1,328 @@
+"""Idempotent nightly memory consolidation and Project rollup for ``JarvisCoreStore``.
+
+Key guarantees:
+1. 0-cost skip when ``latest_event_id == last_consolidation_event_id`` (unless ``force=True``).
+2. Deterministic exact-duplicate suppression on ``pull_only`` items (keeping newest).
+3. Schema-validated LLM synthesis (DeepSeek via ``model.chat`` or injected ``chat_fn``) that
+   folds closed sessions into bounded ``Project.summary_md`` (<= 1500 chars) and supersedes
+   overlapping ``pull_only`` facts — while NEVER creating or modifying ``always`` rules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import sys
+
+from .core_state import (
+    JarvisCoreStore,
+    MAX_PROJECT_SUMMARY_CHARS,
+    VALID_MEMORY_KINDS,
+    VALID_MEMORY_SCOPES,
+    utc_now,
+)
+from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
+
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def _extract_json_object(raw_text: str) -> dict:
+    cleaned = _CODE_FENCE_RE.sub("", (raw_text or "").strip()).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("LLM consolidation response did not contain a JSON object")
+    data = json.loads(cleaned[start : end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("LLM consolidation response root must be a JSON object")
+    return data
+
+
+def _find_exact_duplicates(memories: list[dict]) -> list[tuple[str, str]]:
+    """Return ``(old_id, keep_id)`` pairs for exact duplicates among ``pull_only`` items.
+
+    Assumes ``memories`` are already ordered newest-first (as returned by ``list_memories``).
+    """
+    seen: dict[tuple[str, str, str, str, str], str] = {}
+    dups: list[tuple[str, str]] = []
+    for m in memories:
+        if m["load_policy"] != "pull_only" or m["kind"] == "rule" or m["superseded_by"]:
+            continue
+        key = (
+            m["kind"],
+            m["scope"],
+            m["scope_id"],
+            re.sub(r"\s+", " ", m["title"].strip().lower()),
+            re.sub(r"\s+", " ", m["content"].strip().lower()),
+        )
+        if key in seen:
+            dups.append((m["id"], seen[key]))
+        else:
+            seen[key] = m["id"]
+    return dups
+
+
+def _build_consolidation_prompt(projects: list[dict], sessions: list[dict], memories: list[dict]) -> list[dict]:
+    payload = {
+        "max_project_summary_chars": MAX_PROJECT_SUMMARY_CHARS,
+        "projects": [
+            {
+                "slug": p["slug"],
+                "name": p["name"],
+                "status": p["status"],
+                "summary_md": p["summary_md"],
+            }
+            for p in projects
+        ],
+        "sessions": [
+            {
+                "session_id": s["session_id"],
+                "project_slug": s["project_slug"],
+                "title": s["title"],
+                "status": s["status"],
+                "current_phase": s["current_phase"],
+                "summary_md": s["summary_md"],
+                "decisions": s["decisions"],
+                "next_actions": s["next_actions"],
+            }
+            for s in sessions
+            if s["status"] in ("closed", "active", "paused")
+        ],
+        "pull_only_memories": [
+            {
+                "id": m["id"],
+                "kind": m["kind"],
+                "scope": m["scope"],
+                "scope_id": m["scope_id"],
+                "title": m["title"],
+                "content": m["content"],
+                "updated_at": m["updated_at"],
+            }
+            for m in memories
+            if m["load_policy"] == "pull_only" and m["kind"] != "rule" and not m["superseded_by"]
+        ],
+    }
+    system = (
+        "You are Jarvis's nightly state consolidator. Return STRICT JSON only (no prose outside JSON) with keys:\n"
+        '1. "project_summaries": [{"slug": str, "summary_md": str}] — concise project overviews strictly <= '
+        f"{MAX_PROJECT_SUMMARY_CHARS} chars folding closed/active session outcomes without losing concrete identifiers.\n"
+        '2. "supersede": [{"old_id": str, "replacement": {"kind": "fact|preference|incident|checkpoint", '
+        '"scope": "global|project|session", "scope_id": str, "title": str, "content": str}}] — only when merging '
+        "redundant pull_only items.\n"
+        '3. "archive_ids": [str] — pull_only IDs clearly obsolete.\n'
+        "NEVER reference or touch rules/always policies. Omit fields that need no changes."
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+
+
+def consolidate_store(
+    store: JarvisCoreStore,
+    *,
+    chat_fn=None,
+    profile: LLMProfile | None = None,
+    export_dir: str | pathlib.Path | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict:
+    """Run deterministic deduplication + optional LLM rollup with event-watermark skipping."""
+    latest = store.latest_event_id()
+    last = int(store.get_meta("last_consolidation_event_id", "0") or 0)
+    if not force and latest <= last:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "no_new_events",
+            "latest_event_id": latest,
+            "last_consolidation_event_id": last,
+            "llm_used": False,
+        }
+
+    memories = store.list_memories(load_policy="pull_only", include_archived=False, include_superseded=False, limit=500)
+    dups = _find_exact_duplicates(memories)
+    superseded_ids: list[dict] = []
+    if not dry_run:
+        for old_id, keep_id in dups:
+            store.supersede_memory(old_id, keep_id, actor="consolidate")
+            superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
+    else:
+        for old_id, keep_id in dups:
+            superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
+
+    projects = store.list_projects()
+    sessions = store.list_sessions(limit=200)
+    active_pull = store.list_memories(
+        load_policy="pull_only", include_archived=False, include_superseded=False, limit=500
+    )
+
+    llm_used = False
+    llm_reason = "skipped"
+    llm_model = None
+    updated_projects: list[str] = []
+    archived_ids: list[str] = []
+    merged_replacements: list[str] = []
+
+    has_work = bool(projects or sessions or len(active_pull) > 1)
+    eff_profile = None
+    caller = chat_fn
+    if caller is None and has_work:
+        eff_profile = profile or resolve_llm_profile("resident")
+        if eff_profile is not None:
+            client = OpenAICompatClient(eff_profile)
+            caller = lambda msgs: client.chat(msgs, tools=None, temperature=0.0)
+            llm_model = eff_profile.model
+
+    if has_work and caller is not None:
+        msgs = _build_consolidation_prompt(projects, sessions, active_pull)
+        resp = caller(msgs)
+        content = ""
+        if isinstance(resp, dict):
+            content = str(resp.get("content") or "")
+        parsed = _extract_json_object(content)
+        llm_used = True
+        llm_reason = "applied" if not dry_run else "dry_run"
+
+        known_projects = {p["slug"] for p in projects}
+        by_id = {m["id"]: m for m in active_pull}
+
+        for item in parsed.get("project_summaries") or []:
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get("slug") or "").strip()
+            summary = str(item.get("summary_md") or "").strip()
+            if not slug or slug not in known_projects or not summary:
+                continue
+            if len(summary) > MAX_PROJECT_SUMMARY_CHARS:
+                summary = summary[: MAX_PROJECT_SUMMARY_CHARS - 3].rstrip() + "..."
+            updated_projects.append(slug)
+            if not dry_run:
+                store.upsert_project(slug, summary_md=summary, actor="consolidate")
+
+        for sup in parsed.get("supersede") or []:
+            if not isinstance(sup, dict):
+                continue
+            old_id = str(sup.get("old_id") or "").strip()
+            repl = sup.get("replacement")
+            old_mem = by_id.get(old_id)
+            if not old_mem or old_mem["load_policy"] != "pull_only" or old_mem["kind"] == "rule":
+                continue
+            if not isinstance(repl, dict):
+                continue
+            r_kind = str(repl.get("kind") or old_mem["kind"]).strip()
+            r_scope = str(repl.get("scope") or old_mem["scope"]).strip()
+            r_scope_id = str(repl.get("scope_id") if repl.get("scope_id") is not None else old_mem["scope_id"]).strip()
+            r_title = str(repl.get("title") or "").strip()
+            r_content = str(repl.get("content") or "").strip()
+            if (
+                r_kind not in VALID_MEMORY_KINDS
+                or r_kind == "rule"
+                or r_scope not in VALID_MEMORY_SCOPES
+                or not r_title
+                or not r_content
+            ):
+                continue
+            merged_replacements.append(old_id)
+            if not dry_run:
+                store.add_memory(
+                    kind=r_kind,
+                    scope=r_scope,
+                    scope_id=r_scope_id,
+                    load_policy="pull_only",
+                    title=r_title,
+                    content=r_content,
+                    source="consolidate",
+                    supersede_ids=[old_id],
+                    actor="consolidate",
+                )
+
+        for aid in parsed.get("archive_ids") or []:
+            mid = str(aid or "").strip()
+            target = by_id.get(mid)
+            if not target or target["load_policy"] != "pull_only" or target["kind"] == "rule":
+                continue
+            archived_ids.append(mid)
+            if not dry_run:
+                store.forget_memory(
+                    mid,
+                    user_explicit_confirm=True,
+                    reason="nightly consolidation archive",
+                    actor="consolidate",
+                )
+    elif not has_work:
+        llm_reason = "no_candidate_items"
+    else:
+        llm_reason = "no_api_key"
+
+    exported_path = None
+    if not dry_run:
+        store.record_event(
+            "consolidate",
+            "consolidate.completed",
+            "meta",
+            "last_consolidation_event_id",
+            {
+                "duplicates": len(superseded_ids),
+                "updated_projects": updated_projects,
+                "merged": merged_replacements,
+                "archived": archived_ids,
+                "llm_used": llm_used,
+            },
+        )
+        new_watermark = store.latest_event_id()
+        store.set_meta("last_consolidation_event_id", str(new_watermark))
+        store.set_meta("last_consolidation_ts", utc_now())
+        if export_dir is not None or store.state_dir is not None:
+            exported_path = str(store.export_markdown(export_dir))
+
+    return {
+        "ok": True,
+        "skipped": False,
+        "dry_run": bool(dry_run),
+        "llm_used": llm_used,
+        "llm_reason": llm_reason,
+        "llm_model": llm_model,
+        "duplicates_superseded": superseded_ids,
+        "updated_projects": updated_projects,
+        "merged_superseded": merged_replacements,
+        "archived_ids": archived_ids,
+        "exported_to": exported_path,
+        "last_consolidation_event_id": int(store.get_meta("last_consolidation_event_id", "0") or 0),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Jarvis Core Nightly Consolidator")
+    parser.add_argument(
+        "--state-dir",
+        default=os.environ.get("JARVIS_CORE_STATE_DIR", "/opt/nano-jarvis/state"),
+    )
+    parser.add_argument("--export-dir", default=None)
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    store = JarvisCoreStore(args.state_dir)
+    try:
+        res = consolidate_store(
+            store,
+            export_dir=args.export_dir,
+            force=bool(args.force),
+            dry_run=bool(args.dry_run),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

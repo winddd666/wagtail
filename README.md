@@ -1,0 +1,105 @@
+# Wagtail
+
+**Wagtail** is a lightweight, zero-dependency (Python stdlib + optional Rust edge worker) **Personal Multi-Machine Agent & State Kernel**.
+
+It connects your personal machines (laptops, workstations, servers) behind a single control plane, exposes a unified **Remote MCP OAuth 2.1 Gateway** and **Telegram Bot**, and maintains an **anti-nagging SQLite WAL + FTS5 State & Memory Kernel** that preserves project context, logical sessions, and long-term rules across tools and devices.
+
+## Highlights
+
+- **Zero Third-Party Python Dependencies**: Pure Python 3.11+ standard library across the control plane, state kernel, MCP gateway, LLM client, and Telegram Bot. Minimal core agent/tool primitives (`tool_registry.py`, `scheduler.py`, `context.py`, `jobs.py`, etc.) are vendored directly from [`nano-agent`](https://github.com/winddd666/nano-agent).
+- **Multi-Machine Control Plane & Workers**:
+  - **Hub (`jarvis/control_plane.py`)**: Central HTTP control plane with per-machine tokens, task dispatch, job log streaming, and health heartbeats.
+  - **Python Worker (`jarvis/worker_py.py`)**: Concurrent 4-thread worker supporting Tier-1 read-only inspection (`rg` with hard timeout, directory listing, git status/diff, file read with sensitive-file blocklist) and Tier-2 named/long-running job management.
+  - **Rust Edge Worker (`edge_worker/`)**: Low-footprint Tier-0 native worker for heartbeat, command inspection, and resource-constrained hosts.
+- **SQLite WAL + FTS5 State & Memory Kernel (`jarvis/core_state.py`, `jarvis/core_tools.py`)**:
+  - Unified tables for `rules`, `projects`, `logical_sessions`, `memories`, and `checkpoints`.
+  - **Anti-Nagging Memory Policy**: Only tiny `always`-inject rules enter the default prompt; topic-isolated `pull_only` memories are retrieved on demand via FTS5.
+  - **Nightly Consolidator (`jarvis/consolidate.py`)**: Extracts durable memories from completed sessions, deduplicates/prunes stale items, and exports a human-readable Markdown mirror (`markdown-view/`).
+- **Remote MCP OAuth 2.1 Gateway (`jarvis/mcp_server.py`)**:
+  - Exposes 16 MCP tools (multi-machine inspection/dispatch + state/memory kernel) over Streamable HTTP with PKCE OAuth 2.1 and dynamic client registration for web/mobile/desktop MCP clients.
+- **Telegram Bot (`jarvis/telegram_bot.py`) & Dual-Tier LLM Client (`jarvis/llm.py`)**:
+  - Owner-allowlisted Telegram interface with HTML card rendering, in-place progress updates, `/think` smart-tier escalation, Doom-Loop guard, and forced text-only synthesis on final tool step.
+
+## Repository Layout
+
+```text
+wagtail/
+├── jarvis/                     # Wagtail control plane, state kernel, MCP, Telegram bot & tests
+│   ├── control_plane.py        # Multi-machine Hub server
+│   ├── worker_py.py            # Concurrent Python edge worker (Tier 1 & Tier 2)
+│   ├── core_state.py           # SQLite WAL + FTS5 state & memory kernel
+│   ├── core_tools.py           # State & memory tools for Brain & MCP
+│   ├── consolidate.py          # Nightly memory consolidation & Markdown export
+│   ├── mcp_server.py           # Remote MCP OAuth 2.1 + Streamable HTTP gateway
+│   ├── brain.py                # Agent orchestration loop with Doom-Loop guard
+│   ├── llm.py                  # OpenAI-compatible dual-tier LLM client
+│   ├── telegram_bot.py         # Telegram Bot front-end
+│   ├── hub_tools.py            # Hub client & multi-machine tool wrappers
+│   ├── protocol.py             # Auth tokens, URL validation, protocol constants
+│   ├── skills/                 # Built-in operational skill definitions
+│   └── test_*.py               # Full unit & integration test suite
+├── edge_worker/                # Optional Rust Tier-0 edge worker (Cargo)
+├── docs/
+│   ├── multi-machine-protocol.md
+│   └── ROADMAP.md              # Phase 2 (M2.0–M2.3) Personal Agent roadmap
+├── systemd/                    # Sanitized systemd unit templates
+└── *.py                        # Minimal stdlib primitives vendored from nano-agent
+```
+
+## Quick Start
+
+### 1. Run the Full Test Suite
+
+```bash
+PYTHONPATH=. python3 -m unittest discover -s jarvis -p 'test_*.py' -v
+```
+
+### 2. Start the Hub + Local Python Worker
+
+```bash
+# Start Hub on localhost:18780
+python3 -m jarvis.control_plane \
+  --host 127.0.0.1 \
+  --port 18780 \
+  --state-dir ./cluster
+
+# Start a Python Worker pointing to the Hub
+python3 -m jarvis.worker_py \
+  --hub-url http://127.0.0.1:18780 \
+  --machine-id my-laptop \
+  --token-file ./cluster/worker-my-laptop.token \
+  --roots "$HOME/projects"
+```
+
+### 3. Start the Remote MCP Gateway
+
+```bash
+python3 -m jarvis.mcp_server \
+  --host 127.0.0.1 \
+  --port 18781 \
+  --public-url https://mcp.example.com \
+  --hub-url http://127.0.0.1:18780 \
+  --admin-token-file ./cluster/admin.token \
+  --state-db ./state/jarvis_core.db
+```
+
+### 4. Start the Telegram Bot
+
+```bash
+python3 -m jarvis.telegram_bot \
+  --bot-token-file ./state/telegram.token \
+  --allow-users 123456789 \
+  --hub-url http://127.0.0.1:18780 \
+  --admin-token-file ./cluster/admin.token \
+  --state-db ./state/jarvis_core.db
+```
+
+See [`systemd/`](systemd/) for production deployment templates (Hub, MCP, Telegram Bot, Worker, and nightly Consolidation timer).
+
+## Roadmap
+
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the Phase 2 (`M2.0`–`M2.3`) Personal Agent roadmap covering:
+- **M2.0**: Calendar (CalDAV) & Personal Time Anchor + `tmux` Active Session Perception + Logical Session Auto-Linking
+- **M2.1**: Multi-Source Life & Work Perception (Calendar + Git/Session + WeChat / Activity Watchers)
+- **M2.2**: Proactive Agent Loop & Scheduled Briefings (Morning Brief, Idle/Blocker Nudges, Evening Wrap-up)
+- **M2.3**: Memory & Knowledge Graph Evolution (Hybrid FTS5 + Embeddings, Confidence Decay, Cross-Machine Context Sync)

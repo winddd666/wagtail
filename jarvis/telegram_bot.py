@@ -1,0 +1,601 @@
+"""Pure-stdlib Telegram Bot frontend for JarvisBrain (long-polling + HITL inline buttons).
+
+Features:
+- Strict owner ``allowed_user_ids`` allowlist (drops all non-owner messages/callbacks silently).
+- Secret-free logging (never prints bot token in URLs, logs, or error strings).
+- Dual-tier routing: daily turns use resident model (e.g. ``qoder-team/qfmodel``),
+  ``/think <prompt>`` or ``/smart <prompt>`` escalates that turn to the smart tier.
+- Inline keyboard buttons (``✅ 批准`` / ``❌ 拒绝``) when ``JarvisBrain`` stages a
+  ``pending_approval`` remote mutation.
+- Automatic chunking for replies exceeding Telegram's 4096-character limit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import pathlib
+import re
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+
+from .brain import JarvisBrain
+from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
+from .llm import LLMProfile, resolve_llm_profile
+from .protocol import load_token_file
+
+
+TG_API_BASE = "https://api.telegram.org"
+TG_MAX_TEXT_LEN = 3900
+TG_EXTRA_SYSTEM_PROMPT = (
+    "当前输出渠道为 Telegram（手机与桌面通用）。禁止使用 Markdown 表格（| --- |），"
+    "展示多条状态或对比信息时请改用简洁的分层短列表 + 行内代码，保持视觉清爽不折行。"
+)
+
+_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_STRIKE_RE = re.compile(r"~~(.+?)~~")
+_ITALIC_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _display_width(text: str) -> int:
+    w = 0
+    for ch in text:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def _pad_cell(text: str, width: int) -> str:
+    return text + (" " * max(0, width - _display_width(text)))
+
+
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _format_table_block(headers: list[str], rows: list[list[str]], stash_fn) -> str:
+    """Render Markdown tables as clean, mobile-friendly Telegram bullet cards."""
+    ncols = max(len(headers), max((len(r) for r in rows), default=0))
+    norm_headers = [re.sub(r"\*\*|`", "", h).strip() for h in headers] + [""] * (ncols - len(headers))
+    norm_rows = [
+        [re.sub(r"\*\*|`", "", c).strip() for c in r] + [""] * (ncols - len(r))
+        for r in rows
+    ]
+    card_lines: list[str] = []
+    for r in norm_rows:
+        lead = html.escape(r[0]) if r else ""
+        details = []
+        for c in range(1, ncols):
+            val = r[c]
+            if not val:
+                continue
+            hdr = norm_headers[c]
+            if hdr:
+                details.append(f"{html.escape(hdr)}: <code>{html.escape(val)}</code>")
+            else:
+                details.append(f"<code>{html.escape(val)}</code>")
+        if details:
+            card_lines.append(f"• <b>{lead}</b> — {' · '.join(details)}")
+        elif lead:
+            card_lines.append(f"• <b>{lead}</b>")
+    return stash_fn("\n".join(card_lines))
+
+
+def _convert_markdown_tables(text: str, stash_fn) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if i + 1 < n and "|" in lines[i] and _TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_table_row(lines[i])
+            i += 2
+            rows: list[list[str]] = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            if headers and rows:
+                out.append(_format_table_block(headers, rows, stash_fn))
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert common LLM Markdown into safe Telegram Bot API HTML."""
+    raw = text or ""
+    placeholders: list[str] = []
+
+    def _stash(html_snippet: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(html_snippet)
+        return f"\x00TGPH{idx}\x00"
+
+    # 1. Extract fenced code blocks first so inner markdown is untouched
+    def _repl_fence(m: re.Match) -> str:
+        lang = (m.group(1) or "").strip()
+        code = html.escape(m.group(2).rstrip("\n"))
+        if lang:
+            return _stash(f'<pre><code class="language-{html.escape(lang, quote=True)}">{code}</code></pre>')
+        return _stash(f"<pre>{code}</pre>")
+
+    work = _FENCE_RE.sub(_repl_fence, raw)
+
+    # 1b. Convert Markdown tables into aligned <pre> blocks or mobile-friendly bullet cards
+    work = _convert_markdown_tables(work, _stash)
+
+    # 2. Extract inline code spans
+    def _repl_code(m: re.Match) -> str:
+        return _stash(f"<code>{html.escape(m.group(1))}</code>")
+
+    work = _INLINE_CODE_RE.sub(_repl_code, work)
+
+    # 3. Extract markdown links before escaping HTML
+    def _repl_link(m: re.Match) -> str:
+        label = html.escape(m.group(1))
+        href = html.escape(m.group(2), quote=True)
+        return _stash(f'<a href="{href}">{label}</a>')
+
+    work = _LINK_RE.sub(_repl_link, work)
+
+    # 4. Escape remaining HTML entities
+    work = html.escape(work)
+
+    # 5. Line-level headings and blockquotes
+    out_lines: list[str] = []
+    for line in work.splitlines():
+        hm = _HEADING_RE.match(line)
+        if hm:
+            out_lines.append(f"<b>{hm.group(1)}</b>")
+        elif line.startswith("&gt; "):
+            out_lines.append(f"<blockquote>{line[5:]}</blockquote>")
+        else:
+            out_lines.append(line)
+    work = "\n".join(out_lines)
+
+    # 6. Inline emphasis
+    work = _BOLD_RE.sub(r"<b>\1</b>", work)
+    work = _STRIKE_RE.sub(r"<s>\1</s>", work)
+    work = _ITALIC_RE.sub(r"<i>\1</i>", work)
+
+    # 7. Restore stashed HTML blocks
+    for idx, snippet in enumerate(placeholders):
+        work = work.replace(f"\x00TGPH{idx}\x00", snippet)
+    return work
+
+
+def chunk_telegram_text(text: str, max_len: int = TG_MAX_TEXT_LEN) -> list[str]:
+    """Split long replies on line boundaries so each Telegram message stays <= max_len."""
+    body = (text or "").strip()
+    if not body:
+        return ["(空回复)"]
+    if len(body) <= max_len:
+        return [body]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in body.splitlines(keepends=True):
+        if len(line) > max_len:
+            if cur:
+                chunks.append("".join(cur).rstrip())
+                cur, cur_len = [], 0
+            for i in range(0, len(line), max_len):
+                chunks.append(line[i : i + max_len])
+            continue
+        if cur_len + len(line) > max_len and cur:
+            chunks.append("".join(cur).rstrip())
+            cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur).rstrip())
+    return [c for c in chunks if c]
+
+
+class TelegramAPI:
+    """Minimal stdlib Telegram Bot API client with token-redacted errors."""
+
+    def __init__(self, token: str, *, api_base: str = TG_API_BASE, timeout_s: float = 35.0):
+        clean_tok = (token or "").strip()
+        if not clean_tok:
+            raise ValueError("Telegram bot token is required")
+        self._token = clean_tok
+        self._api_base = api_base.rstrip("/")
+        self._timeout_s = float(timeout_s)
+
+    def _call(self, method: str, payload: dict | None = None, *, timeout_s: float | None = None) -> dict:
+        url = f"{self._api_base}/bot{self._token}/{method}"
+        raw = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s or self._timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore")[:240]
+            except OSError:
+                pass
+            raise RuntimeError(f"Telegram API {method} HTTP {exc.code}: {err_body}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # Never leak self._token in error message
+            msg = str(exc).replace(self._token, "<REDACTED>")
+            raise RuntimeError(f"Telegram API {method} network error: {msg}") from None
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = str(data.get("description") if isinstance(data, dict) else data)[:240]
+            raise RuntimeError(f"Telegram API {method} failed: {desc}")
+        return data
+
+    def get_me(self) -> dict:
+        return self._call("getMe", {}, timeout_s=15.0).get("result") or {}
+
+    def get_updates(self, *, offset: int | None = None, timeout: int = 25) -> list[dict]:
+        payload: dict = {"timeout": int(timeout), "allowed_updates": ["message", "callback_query"]}
+        if offset is not None:
+            payload["offset"] = int(offset)
+        return self._call("getUpdates", payload, timeout_s=float(timeout) + 10.0).get("result") or []
+
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+    ) -> dict:
+        payload: dict = {"chat_id": int(chat_id), "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self._call("sendMessage", payload, timeout_s=20.0).get("result") or {}
+
+    def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict | None = None,
+        parse_mode: str | None = None,
+    ) -> dict:
+        payload: dict = {"chat_id": int(chat_id), "message_id": int(message_id), "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self._call("editMessageText", payload, timeout_s=20.0).get("result") or {}
+
+    def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
+        try:
+            self._call("sendChatAction", {"chat_id": int(chat_id), "action": action}, timeout_s=8.0)
+        except Exception:
+            pass
+
+    def answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
+        payload = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:180]
+        try:
+            self._call("answerCallbackQuery", payload, timeout_s=10.0)
+        except Exception:
+            pass
+
+
+class JarvisTelegramBot:
+    """Connects Telegram updates to ``JarvisBrain`` with strict owner allowlist & HITL buttons."""
+
+    def __init__(
+        self,
+        api: TelegramAPI,
+        brain: JarvisBrain,
+        *,
+        allowed_user_ids: set[int],
+        session_prefix: str = "tg",
+    ):
+        if not allowed_user_ids:
+            raise ValueError("allowed_user_ids must contain at least one owner user ID")
+        self.api = api
+        self.brain = brain
+        self.allowed_user_ids = {int(uid) for uid in allowed_user_ids}
+        self.session_prefix = session_prefix
+        self._chat_session_epoch: dict[int, int] = {}
+
+    def _session_id_for_chat(self, chat_id: int) -> str:
+        epoch = self._chat_session_epoch.get(chat_id, 0)
+        return f"{self.session_prefix}-{chat_id}" if epoch == 0 else f"{self.session_prefix}-{chat_id}-{epoch}"
+
+    def _send_reply(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        pending_approval: dict | None = None,
+        replace_message_id: int | None = None,
+    ) -> None:
+        chunks = chunk_telegram_text(text)
+        markup = None
+        if pending_approval and pending_approval.get("approval_id"):
+            aid = str(pending_approval["approval_id"])
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ 批准执行", "callback_data": f"approve:{aid}"},
+                        {"text": "❌ 拒绝取消", "callback_data": f"reject:{aid}"},
+                    ]
+                ]
+            }
+        for i, chunk in enumerate(chunks):
+            is_last = i == len(chunks) - 1
+            rm = markup if is_last else None
+            rendered = markdown_to_telegram_html(chunk)
+            if i == 0 and replace_message_id is not None and hasattr(self.api, "edit_message_text"):
+                try:
+                    self.api.edit_message_text(
+                        chat_id, replace_message_id, rendered, reply_markup=rm, parse_mode="HTML"
+                    )
+                    continue
+                except Exception:
+                    try:
+                        self.api.edit_message_text(chat_id, replace_message_id, chunk, reply_markup=rm)
+                        continue
+                    except Exception:
+                        pass
+            try:
+                self.api.send_message(chat_id, rendered, reply_markup=rm, parse_mode="HTML")
+            except Exception:
+                # Fallback to plain text if Telegram rejects HTML entities/tags
+                self.api.send_message(chat_id, chunk, reply_markup=rm)
+
+    def handle_update(self, update: dict) -> bool:
+        """Process a single Telegram update; return True if handled for an allowed owner."""
+        if "callback_query" in update and isinstance(update["callback_query"], dict):
+            return self._handle_callback(update["callback_query"])
+        if "message" in update and isinstance(update["message"], dict):
+            return self._handle_message(update["message"])
+        return False
+
+    def _handle_callback(self, cb: dict) -> bool:
+        user_id = (cb.get("from") or {}).get("id")
+        if user_id is None or int(user_id) not in self.allowed_user_ids:
+            return False
+        cb_id = str(cb.get("id") or "")
+        data = str(cb.get("data") or "")
+        msg = cb.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        if chat_id is None:
+            return False
+        sid = self._session_id_for_chat(int(chat_id))
+
+        if data.startswith("approve:"):
+            self.api.answer_callback_query(cb_id, "已批准，正在执行…")
+            reply = self.brain.resolve_approval(sid, approve=True)
+            self._send_reply(int(chat_id), reply.text, pending_approval=reply.pending_approval)
+            return True
+        if data.startswith("reject:"):
+            self.api.answer_callback_query(cb_id, "已取消操作")
+            reply = self.brain.resolve_approval(sid, approve=False)
+            self._send_reply(int(chat_id), reply.text)
+            return True
+        self.api.answer_callback_query(cb_id, "未知操作")
+        return True
+
+    def _handle_message(self, msg: dict) -> bool:
+        user_id = (msg.get("from") or {}).get("id")
+        if user_id is None or int(user_id) not in self.allowed_user_ids:
+            return False
+        chat_id = (msg.get("chat") or {}).get("id")
+        text = (msg.get("text") or "").strip()
+        if chat_id is None or not text:
+            return False
+        chat_id = int(chat_id)
+        sid = self._session_id_for_chat(chat_id)
+
+        if text in ("/start", "/help"):
+            self._send_reply(
+                chat_id,
+                "Jarvis 常驻大脑已就绪。\n"
+                "可用命令：\n"
+                "- 直接发消息：日常常驻模型（Qwen3.8-Flash）\n"
+                "- /think <问题>：单轮升级到聪明档模型\n"
+                "- /sessions：查看当前活跃 Logical Sessions\n"
+                "- /new：清空当前短对话上下文\n"
+                "- /status：查看当前模型与会话状态",
+            )
+            return True
+
+        if text == "/new":
+            self._chat_session_epoch[chat_id] = self._chat_session_epoch.get(chat_id, 0) + 1
+            self._send_reply(chat_id, f"已开启新短对话线程（{self._session_id_for_chat(chat_id)}）。")
+            return True
+
+        if text == "/status":
+            res_prof = self.brain.llm_profile or resolve_llm_profile("resident")
+            smart_prof = self.brain.smart_llm_profile or resolve_llm_profile("smart")
+            lines = [
+                f"短会话: {sid}",
+                f"常驻模型: {res_prof.model if res_prof else 'default'}",
+                f"聪明档模型: {smart_prof.model if smart_prof else 'same as resident'}",
+            ]
+            self._send_reply(chat_id, "\n".join(lines))
+            return True
+
+        if text == "/sessions":
+            idx = self.brain.core.context_index()
+            lines = [
+                f"项目数: {len(idx['projects'])} | always 规则: {idx['always_rules_count']}",
+                "活跃/暂停 Logical Sessions:",
+            ]
+            for s in idx["sessions"]:
+                lines.append(f"- {s['session_id']} [{s['status']}] ({s['project_slug']}) {s['title']}")
+            if not idx["sessions"]:
+                lines.append("- (暂无)")
+            self._send_reply(chat_id, "\n".join(lines))
+            return True
+
+        pending = self.brain.sessions.load(sid).get("pending_approval")
+        if pending and text.lower() in ("ok", "yes", "approve", "cancel", "no", "reject"):
+            approve = text.lower() in ("ok", "yes", "approve")
+            reply = self.brain.resolve_approval(sid, approve=approve)
+            self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
+            return True
+
+        placeholder_id: int | None = None
+        stop_typing = threading.Event()
+        typing_thread: threading.Thread | None = None
+        if hasattr(self.api, "send_chat_action"):
+            self.api.send_chat_action(chat_id, "typing")
+            typing_thread = threading.Thread(
+                target=self._keep_typing, args=(chat_id, stop_typing), daemon=True
+            )
+            typing_thread.start()
+        try:
+            ph = self.api.send_message(chat_id, "思考中…")
+            if isinstance(ph, dict) and ph.get("message_id") is not None:
+                placeholder_id = int(ph["message_id"])
+        except Exception:
+            placeholder_id = None
+
+        try:
+            reply = self.brain.turn(sid, text)
+        except Exception as exc:
+            stop_typing.set()
+            self._send_reply(chat_id, f"执行出错：{exc}", replace_message_id=placeholder_id)
+            return True
+        finally:
+            stop_typing.set()
+            if typing_thread is not None:
+                typing_thread.join(timeout=0.2)
+        self._send_reply(
+            chat_id,
+            reply.text,
+            pending_approval=reply.pending_approval,
+            replace_message_id=placeholder_id,
+        )
+        return True
+
+    def _keep_typing(self, chat_id: int, stop_event: threading.Event) -> None:
+        while not stop_event.wait(4.0):
+            self.api.send_chat_action(chat_id, "typing")
+
+    def run_forever(self, *, poll_timeout: int = 25) -> None:
+        offset: int | None = None
+        me = self.api.get_me()
+        print(
+            f"[telegram_bot] logged in as @{me.get('username', '?')} "
+            f"allowed_users={sorted(self.allowed_user_ids)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        while True:
+            try:
+                updates = self.api.get_updates(offset=offset, timeout=poll_timeout)
+                for upd in updates:
+                    uid = upd.get("update_id")
+                    if isinstance(uid, int):
+                        offset = uid + 1
+                    try:
+                        self.handle_update(upd)
+                    except Exception as exc:
+                        print(f"[telegram_bot] update handling error: {exc}", file=sys.stderr, flush=True)
+            except KeyboardInterrupt:
+                print("\n[telegram_bot] shutting down", file=sys.stderr, flush=True)
+                return
+            except Exception as exc:
+                print(f"[telegram_bot] poll error: {exc}", file=sys.stderr, flush=True)
+                time.sleep(3.0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Jarvis Telegram Bot Frontend")
+    parser.add_argument("--bot-token-file", help="Path to file containing Telegram Bot token (0600)")
+    parser.add_argument(
+        "--allowed-user-ids",
+        default=os.environ.get("JARVIS_TG_ALLOWED_USER_IDS", ""),
+        help="Comma-separated Telegram owner numeric user IDs",
+    )
+    parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "nano-jarvis-tg"))
+    parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
+    parser.add_argument("--hub-urls", default=None)
+    parser.add_argument("--admin-token-file", default=None)
+    parser.add_argument("--ca-cert", default=None)
+    parser.add_argument("--llm-base-url", default=None)
+    parser.add_argument("--llm-model", default=None)
+    parser.add_argument("--max-calls", type=int, default=16)
+    parser.add_argument(
+        "--require-approval-for-named-tasks",
+        action="store_true",
+        help="Disable direct remote_shell/run_remote_task and require approval for all mutations",
+    )
+    args = parser.parse_args(argv)
+
+    token = (
+        load_token_file(args.bot_token_file)
+        if args.bot_token_file
+        else os.environ.get("JARVIS_TG_BOT_TOKEN", "").strip()
+    )
+    if not token:
+        raise ValueError("Provide --bot-token-file or JARVIS_TG_BOT_TOKEN")
+    allowed = {int(x.strip()) for x in args.allowed_user_ids.split(",") if x.strip()}
+    if not allowed:
+        raise ValueError("Provide --allowed-user-ids or JARVIS_TG_ALLOWED_USER_IDS")
+
+    urls = [u.strip() for u in args.hub_urls.split(",") if u.strip()] if args.hub_urls else None
+    if args.admin_token_file:
+        if not urls:
+            raise ValueError("--hub-urls must be provided with --admin-token-file")
+        hub = HubClient(urls, load_token_file(args.admin_token_file), ca_cert=args.ca_cert)
+    else:
+        hub = HubClient.from_cluster_dir(args.cluster_dir, hub_urls=urls)
+
+    llm_profile = None
+    if args.llm_base_url or args.llm_model:
+        base_prof = resolve_llm_profile("resident")
+        llm_profile = LLMProfile(
+            base_url=args.llm_base_url or (base_prof.base_url if base_prof else "http://127.0.0.1:3425/v1"),
+            model=args.llm_model or (base_prof.model if base_prof else "qoder-team/qfmodel"),
+            api_key=(base_prof.api_key if base_prof else "magpie-local"),
+            role="resident",
+        )
+
+    brain = JarvisBrain(
+        hub=hub,
+        state_dir=args.state_dir,
+        llm_profile=llm_profile,
+        extra_system_prompt=TG_EXTRA_SYSTEM_PROMPT,
+        allow_direct_named_tasks=not args.require_approval_for_named_tasks,
+        max_calls=args.max_calls,
+    )
+    api = TelegramAPI(token)
+    bot = JarvisTelegramBot(api, brain, allowed_user_ids=allowed)
+    try:
+        bot.run_forever()
+        return 0
+    finally:
+        brain.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

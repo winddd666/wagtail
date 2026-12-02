@@ -1,0 +1,406 @@
+"""Jarvis orchestration brain built on nano-agent ToolRegistry, ToolScheduler, RequestContext, and model.chat."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import argparse
+import json
+import os
+import pathlib
+import sys
+
+ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from context import DEFAULT_TOOL_OUTPUT_CHARS, RequestContext  # noqa: E402
+from events import EventSink  # noqa: E402
+from model import chat as default_chat  # noqa: E402
+from scheduler import ToolScheduler  # noqa: E402
+from tool_registry import ToolRegistry  # noqa: E402
+
+from .core_state import JarvisCoreStore, resolve_deepseek_key  # noqa: E402
+from .core_tools import CoreStateTools  # noqa: E402
+from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools  # noqa: E402
+from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile  # noqa: E402
+from .protocol import load_token_file  # noqa: E402
+from .session import MemoryStore, SessionStore  # noqa: E402
+from .skills import SkillStore  # noqa: E402
+
+DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
+
+_APPROVAL_PROMPT_STRICT = """3. 变更审批边界（铁律）：
+   - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
+   - 提交后立即结束工具调用，向用户列出待确认动作并请用户回复 `ok`（或 `cancel` 取消）。只有收到系统返回的真实执行结果后，才能说明操作已执行。"""
+
+_APPROVAL_PROMPT_DIRECT = """3. 远程命令与变更边界：
+   - 在 `sandbox_exec` 节点（如 `nju-beast`、`laptop-arch`）做只读诊断、查进程、跑状态/额度 CLI（如 `magpie`、`nvidia-smi`、`ps`）时，直接调用 `remote_shell` 执行，不要反复向用户索要 `ok`；本地安全墙会自动拦截危险或读取凭据的命令。
+   - 在 Tier-0 VPS 节点上直接使用 `host_metrics` 和白名单 `run_remote_task`。
+   - 仅对高风险破坏性变更或用户明确要求先确认的操作才需停下来请用户确认。"""
+
+_BASE_SYSTEM_PROMPT = """你是个人多机助手 Jarvis（运行于自研 nano-agent 控制内核之上），统一用中文回复。
+核心原则：
+1. 事实纪律：只陈述工具实际返回的在线状态、指标、日志、调用栈和文件内容；严禁编造数字或未调用工具的内容。
+2. 工具使用：
+   - 查集群概览用 `list_workers`，查单机指标/GPU/服务用 `host_metrics`（多个只读调用会并发执行）。
+   - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`。
+   - 读白名单机器文件用 `remote_read_file`；搜文件前先用 `context_index` / `remote_list_files` 锁定具体子目录再 `remote_grep`，避免直接对大根目录全盘正则扫描；若节点返回 `worker_busy` 勿反复重试。
+   - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
+{approval_section}
+4. Logical Session 与按需记忆（防唠叨纪律）：
+   - 需要跨会话衔接时先用 `context_index` 看轻量元数据，再按需 `session_manage` / `memory_manage`；闲聊或单步问答绝不创建 Session，开启/恢复多步项目前先简短向用户确认。
+   - 取回的背景记忆与旧会话摘要仅作静默参考：当前话题无关时绝不主动提及或反复复述；不记录密钥或瞬时监控读数；修改 `always` 规则或 `forget` 前必须先获用户明确确认。"""
+
+
+@dataclass(frozen=True)
+class BrainReply:
+    session_id: str
+    text: str
+    pending_approval: dict | None
+    tool_trace: list[dict]
+    model_calls: int
+
+
+class JarvisBrain:
+    """Stateful multi-turn Jarvis loop integrating Hub tools, Memory, Skills, Session compaction, and HITL."""
+
+    def __init__(
+        self,
+        hub: HubClient,
+        state_dir: str | pathlib.Path,
+        *,
+        skills_dir: str | pathlib.Path | None = None,
+        chat_fn=None,
+        smart_chat_fn=None,
+        llm_profile: LLMProfile | None = None,
+        smart_llm_profile: LLMProfile | None = None,
+        extra_system_prompt: str = "",
+        allow_direct_named_tasks: bool = False,
+        max_calls: int = 16,
+        tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
+    ):
+        if max_calls < 1:
+            raise ValueError("max_calls must be >= 1")
+        self.hub = hub
+        self.state_dir = pathlib.Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.core = JarvisCoreStore(self.state_dir)
+        self.memory = MemoryStore(self.state_dir)
+        self.sessions = SessionStore(self.state_dir)
+        self.skills = SkillStore(skills_dir or DEFAULT_SKILLS_DIR)
+        self.llm_profile = llm_profile
+        self.smart_llm_profile = smart_llm_profile
+        self.extra_system_prompt = (extra_system_prompt or "").strip()
+        self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
+        self.chat_fn = chat_fn
+        self.smart_chat_fn = smart_chat_fn
+        self.max_calls = max_calls
+        self.tool_output_chars = tool_output_chars
+
+    def close(self) -> None:
+        self.core.close()
+
+    def _build_system_prompt(self, session_summary: str) -> str:
+        approval_section = _APPROVAL_PROMPT_DIRECT if self.allow_direct_named_tasks else _APPROVAL_PROMPT_STRICT
+        parts = [_BASE_SYSTEM_PROMPT.format(approval_section=approval_section)]
+        if self.extra_system_prompt:
+            parts.append("\n## 渠道与格式要求\n" + self.extra_system_prompt)
+        always_rules = self.core.load_always_rules_block()
+        if always_rules:
+            parts.append("\n## 核心行为规则（always）\n" + always_rules)
+        if session_summary:
+            parts.append("\n## 本会话较早轮次压缩摘要\n" + session_summary)
+        return "\n".join(parts)
+
+    def _resolve_chat_fn(self, tier: str = "resident"):
+        if tier == "smart":
+            if self.smart_chat_fn is not None:
+                return self.smart_chat_fn
+            prof = self.smart_llm_profile or resolve_llm_profile("smart")
+            if prof is not None:
+                self.smart_llm_profile = prof
+                self.smart_chat_fn = OpenAICompatClient(prof).chat
+                return self.smart_chat_fn
+        if self.chat_fn is not None:
+            return self.chat_fn
+        prof = self.llm_profile or resolve_llm_profile("resident")
+        if prof is not None:
+            self.llm_profile = prof
+            self.chat_fn = OpenAICompatClient(prof).chat
+            return self.chat_fn
+        resolve_deepseek_key()
+        return default_chat
+
+    def _call_model(self, messages: list[dict], schemas: list[dict] | None, *, tier: str = "resident") -> dict:
+        fn = self._resolve_chat_fn(tier=tier)
+        return fn(messages, tools=schemas)
+
+    def turn(self, session_id: str, user_text: str, *, tier: str = "resident") -> BrainReply:
+        eff_tier = tier
+        eff_text = user_text
+        for prefix in ("/think ", "/smart "):
+            if eff_text.startswith(prefix):
+                eff_tier = "smart"
+                eff_text = eff_text[len(prefix):].strip()
+                break
+
+        state = self.sessions.load(session_id)
+        sid = state["session_id"]
+        self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
+
+        mm_tools = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
+        core_tools = CoreStateTools(self.core, hub=self.hub, actor="jarvis-brain")
+        ctx = RequestContext(self.tool_output_chars)
+        registry = ToolRegistry([
+            *mm_tools.tools(),
+            *core_tools.tools(),
+            *self.skills.tools(),
+            *self.memory.tools(),
+            ctx.result_tool(),
+        ])
+        schemas = registry.schemas()
+        events = EventSink()
+
+        messages: list[dict] = [
+            {"role": "system", "content": self._build_system_prompt(state.get("summary") or "")},
+            *list(state.get("recent_turns") or []),
+            {"role": "user", "content": eff_text},
+        ]
+
+        tool_trace: list[dict] = []
+        model_calls = 0
+        final_text = ""
+        busy_streak = 0
+        error_sig_counts: dict[tuple[str, str], int] = {}
+
+        for step in range(self.max_calls):
+            is_final_step = step == self.max_calls - 1
+            use_schemas = None if (mm_tools.pending_approvals or is_final_step) else schemas
+            model_calls += 1
+            request_msgs = ctx.build(messages)
+            if is_final_step and tool_trace and not mm_tools.pending_approvals:
+                request_msgs = [
+                    *request_msgs,
+                    {
+                        "role": "system",
+                        "content": "已到达本轮工具调用收口步骤，请直接基于已获取的工具结果用中文给出清晰总结，不要再调用工具。",
+                    },
+                ]
+            assistant_msg = self._call_model(request_msgs, use_schemas, tier=eff_tier)
+            messages.append(assistant_msg)
+            self.sessions.append_raw_event(sid, "assistant", {"message": assistant_msg})
+
+            calls = assistant_msg.get("tool_calls") or []
+            if not calls:
+                final_text = (assistant_msg.get("content") or "").strip()
+                break
+
+            if mm_tools.pending_approvals:
+                # Defensive guard: do not run extra tools after an approval proposal is staged.
+                final_text = (assistant_msg.get("content") or "").strip()
+                break
+
+            if is_final_step:
+                # Model emitted tool_calls even without tool schemas on the final step; do not execute dead-end calls.
+                final_text = (assistant_msg.get("content") or "").strip()
+                break
+
+            scheduler = ToolScheduler(registry, events)
+            results = scheduler.run(calls)
+            batch_had_busy = False
+            doom_triggered = False
+            for call, res in zip(calls, results):
+                fn = call.get("function") or {}
+                tname = fn.get("name", "")
+                targs = fn.get("arguments", "")
+                tool_trace.append({"name": tname, "arguments": targs, "preview": res[:200]})
+                tool_msg = {"role": "tool", "tool_call_id": call["id"], "content": res}
+                messages.append(tool_msg)
+                self.sessions.append_raw_event(
+                    sid,
+                    "tool",
+                    {"tool_call_id": call["id"], "name": tname, "arguments": targs, "content": res},
+                )
+                if "worker_busy" in res or res.strip() in ("错误：queued", "错误：dispatched"):
+                    batch_had_busy = True
+                if res.startswith("错误："):
+                    sig = (tname, targs)
+                    error_sig_counts[sig] = error_sig_counts.get(sig, 0) + 1
+                    if error_sig_counts[sig] >= 2:
+                        doom_triggered = True
+            if batch_had_busy:
+                busy_streak += 1
+                if busy_streak >= 2:
+                    doom_triggered = True
+            else:
+                busy_streak = 0
+            if doom_triggered:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "[DOOM-LOOP GUARD] 检测到连续重复失败或同一节点持续繁忙（worker_busy）。"
+                            "请立即停止重复相同调用，缩小搜索路径/换用其他工具，或直接基于已有结果向用户说明。"
+                        ),
+                    }
+                )
+        if not final_text and tool_trace and not mm_tools.pending_approvals:
+            # Force one clean text-only synthesis pass with NO tool_calls in history so findings are never discarded.
+            trace_lines = [
+                f"- {t['name']}({t['arguments'][:120]}): {t['preview']}"
+                for t in tool_trace[-12:]
+            ]
+            synth_msgs = [
+                {"role": "system", "content": self._build_system_prompt(state.get("summary") or "")},
+                {
+                    "role": "user",
+                    "content": (
+                        f"用户原问题：{eff_text}\n\n"
+                        "本轮已收集到的工具结果摘要如下（已达工具步数上限，请勿再调用任何工具）：\n"
+                        + "\n".join(trace_lines)
+                        + "\n\n请直接用中文汇总目前已查到的关键结论，并简短说明还缺哪部分信息（如有）。"
+                    ),
+                },
+            ]
+            try:
+                model_calls += 1
+                synth_msg = self._call_model(synth_msgs, None, tier=eff_tier)
+                final_text = (synth_msg.get("content") or "").strip()
+            except Exception:
+                final_text = ""
+
+        if not final_text:
+            final_text = "（已达到本轮工具调用上限，请缩小问题范围后重试。）"
+
+        pending = mm_tools.pending_approvals[-1] if mm_tools.pending_approvals else None
+        if pending is not None and not final_text:
+            final_text = (
+                f"已生成待确认操作（{pending['action']} @ {pending['worker_id']}），"
+                "请确认是否执行（ok / cancel）。"
+            )
+        if pending is not None:
+            state["pending_approval"] = pending
+            self.sessions.append_raw_event(sid, "approval.pending", {"approval": pending})
+
+        state["recent_turns"].append({"role": "user", "content": user_text})
+        state["recent_turns"].append({"role": "assistant", "content": final_text})
+        self.sessions.compact_if_needed(state)
+        self.sessions.save(state)
+        return BrainReply(
+            session_id=sid,
+            text=final_text,
+            pending_approval=pending,
+            tool_trace=tool_trace,
+            model_calls=model_calls,
+        )
+
+    def resolve_approval(self, session_id: str, approve: bool) -> BrainReply:
+        state = self.sessions.load(session_id)
+        sid = state["session_id"]
+        pending = state.get("pending_approval")
+        if not pending:
+            return BrainReply(
+                session_id=sid,
+                text="当前会话没有待确认的远程操作。",
+                pending_approval=None,
+                tool_trace=[],
+                model_calls=0,
+            )
+
+        state["pending_approval"] = None
+        self.sessions.save(state)
+        aid = pending["approval_id"]
+
+        if not approve:
+            try:
+                self.hub.reject(aid)
+            except Exception as exc:
+                msg = f"已取消本地待确认操作（远端 reject 提示：{exc}）。"
+            else:
+                msg = f"已取消待确认操作：{pending['action']} @ {pending['worker_id']}。"
+            self.sessions.append_raw_event(sid, "approval.rejected", {"approval_id": aid})
+            state["recent_turns"].append({"role": "user", "content": "cancel"})
+            state["recent_turns"].append({"role": "assistant", "content": msg})
+            self.sessions.save(state)
+            return BrainReply(
+                session_id=sid,
+                text=msg,
+                pending_approval=None,
+                tool_trace=[],
+                model_calls=0,
+            )
+
+        exec_res = self.hub.approve(aid, wait_s=12.0)
+        self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
+        followup = (
+            "[系统已执行你刚才提议并经用户确认的远程操作]\n"
+            f"目标机器：{pending['worker_id']}\n"
+            f"操作类型：{pending['action']}\n"
+            f"参数：{json.dumps(pending['params'], ensure_ascii=False)}\n"
+            f"控制面实际返回：{json.dumps(exec_res, ensure_ascii=False)}\n"
+            "请向用户简明汇报实际执行状态或结果。"
+        )
+        return self.turn(sid, followup)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Jarvis Resident Brain CLI (Magpie / OpenAI-compatible)")
+    parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "nano-jarvis-brain"))
+    parser.add_argument("--cluster-dir", default=str(DEFAULT_CLUSTER_DIR))
+    parser.add_argument("--hub-urls", default=None)
+    parser.add_argument("--admin-token-file", default=None)
+    parser.add_argument("--ca-cert", default=None)
+    parser.add_argument("--session", default="cli-default")
+    parser.add_argument("--tier", choices=("resident", "smart"), default="resident")
+    parser.add_argument("--base-url", default=None, help="Override resident LLM base_url (e.g. http://127.0.0.1:3425/v1)")
+    parser.add_argument("--model", default=None, help="Override resident LLM model (e.g. qoder-team/qfmodel)")
+    parser.add_argument("--once", default=None, help="Run a single user turn and exit")
+    args = parser.parse_args(argv)
+
+    urls = [u.strip() for u in args.hub_urls.split(",") if u.strip()] if args.hub_urls else None
+    if args.admin_token_file:
+        if not urls:
+            raise ValueError("--hub-urls must be provided with --admin-token-file")
+        hub = HubClient(urls, load_token_file(args.admin_token_file), ca_cert=args.ca_cert)
+    else:
+        hub = HubClient.from_cluster_dir(args.cluster_dir, hub_urls=urls)
+
+    llm_profile = None
+    if args.base_url or args.model:
+        base_prof = resolve_llm_profile("resident")
+        llm_profile = LLMProfile(
+            base_url=args.base_url or (base_prof.base_url if base_prof else "http://127.0.0.1:3425/v1"),
+            model=args.model or (base_prof.model if base_prof else "qoder-team/qfmodel"),
+            api_key=(base_prof.api_key if base_prof else "magpie-local"),
+            role="resident",
+        )
+
+    brain = JarvisBrain(hub=hub, state_dir=args.state_dir, llm_profile=llm_profile)
+    try:
+        if args.once:
+            reply = brain.turn(args.session, args.once, tier=args.tier)
+            print(reply.text)
+            return 0
+        prof = brain.llm_profile or resolve_llm_profile(args.tier)
+        print(f"[jarvis.brain] session={args.session} profile={prof}", file=sys.stderr)
+        while True:
+            try:
+                line = input("you> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            if line.lower() in ("exit", "quit", "/quit"):
+                break
+            if line.lower() in ("ok", "cancel") and brain.sessions.load(args.session).get("pending_approval"):
+                reply = brain.resolve_approval(args.session, approve=(line.lower() == "ok"))
+            else:
+                reply = brain.turn(args.session, line, tier=args.tier)
+            print(f"jarvis> {reply.text}\n")
+        return 0
+    finally:
+        brain.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

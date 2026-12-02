@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Runtime state, databases, tokens, and secrets
+*.db
+*.db-wal
+*.db-shm
+*.token
+*.env
+.env*
+state/
+cluster/
+markdown-view/
+
+# Rust build artifacts
+edge_worker/target/
+
+# OS / editor noise
+.DS_Store
+*.swp

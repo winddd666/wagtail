@@ -1,0 +1,18 @@
+[Unit]
+Description=Wagtail Multi-Machine Control Plane Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wagtail
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m jarvis.control_plane \
+  --host 127.0.0.1 \
+  --port 18780 \
+  --state-dir /opt/wagtail/cluster
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

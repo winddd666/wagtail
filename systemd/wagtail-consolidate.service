@@ -1,0 +1,12 @@
+[Unit]
+Description=Wagtail Nightly Memory Consolidation & Markdown Export
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/wagtail
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/wagtail/state/llm.env
+ExecStart=/usr/bin/python3 -m jarvis.consolidate \
+  --state-db /opt/wagtail/state/jarvis_core.db \
+  --export-dir /opt/wagtail/state/markdown-view

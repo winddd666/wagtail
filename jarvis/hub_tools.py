@@ -1,0 +1,597 @@
+"""HTTPS Hub client and nano-agent ToolRegistry tools for the multi-machine cluster."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import ssl
+import time
+import urllib.error
+import urllib.request
+
+from tool_registry import Parameter, Tool
+
+DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "nano-jarvis-cluster"
+DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
+
+
+class HubClient:
+    """Admin API client with CA pinning and automatic multi-hub failover."""
+
+    def __init__(
+        self,
+        hub_urls: list[str] | tuple[str, ...],
+        admin_token: str,
+        *,
+        ca_cert: str | pathlib.Path | None = None,
+        timeout_s: float = 20.0,
+    ):
+        self.hub_urls = [u.strip().rstrip("/") for u in hub_urls if u and u.strip()]
+        if not self.hub_urls:
+            raise ValueError("hub_urls cannot be empty")
+        if not admin_token or not admin_token.strip():
+            raise ValueError("admin_token cannot be empty")
+        self.admin_token = admin_token.strip()
+        self.timeout_s = float(timeout_s)
+        self._ssl_ctx = ssl.create_default_context(cafile=str(ca_cert)) if ca_cert else ssl.create_default_context()
+
+    @classmethod
+    def from_cluster_dir(
+        cls,
+        cluster_dir: str | pathlib.Path = DEFAULT_CLUSTER_DIR,
+        hub_urls: list[str] | tuple[str, ...] | None = None,
+    ) -> "HubClient":
+        base = pathlib.Path(cluster_dir)
+        tok = (base / "admin.token").read_text(encoding="utf-8").strip()
+        ca = base / "ca.crt"
+        resolved_urls: list[str] | tuple[str, ...] | None = hub_urls
+        if not resolved_urls:
+            env_urls = os.environ.get("JARVIS_HUB_URLS", "")
+            parsed_env = [u.strip() for u in env_urls.split(",") if u.strip()]
+            if parsed_env:
+                resolved_urls = parsed_env
+        if not resolved_urls:
+            hubs_file = base / "hubs.json"
+            if hubs_file.is_file():
+                raw_hubs = json.loads(hubs_file.read_text(encoding="utf-8"))
+                candidates = raw_hubs.get("hub_urls") if isinstance(raw_hubs, dict) else raw_hubs
+                if isinstance(candidates, list):
+                    parsed_file = [str(u).strip() for u in candidates if isinstance(u, str) and u.strip()]
+                    if parsed_file:
+                        resolved_urls = parsed_file
+        return cls(
+            resolved_urls or DEFAULT_HUB_URLS,
+            tok,
+            ca_cert=ca if ca.is_file() else None,
+        )
+
+    def _request(self, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        headers = {"Authorization": f"Bearer {self.admin_token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+
+        last_err: Exception | None = None
+        for base in self.hub_urls:
+            req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers)
+            ctx = self._ssl_ctx if base.startswith("https://") else None
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s, context=ctx) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return resp.status, (json.loads(raw) if raw else {})
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw) if raw else {}
+                except json.JSONDecodeError:
+                    parsed = {"error": raw}
+                return exc.code, parsed
+            except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+                last_err = exc
+                continue
+        raise RuntimeError(f"所有控制面 Hub 不可达: {last_err}")
+
+    def list_workers(self) -> list[dict]:
+        code, data = self._request("GET", "/api/v1/workers")
+        if code != 200:
+            raise RuntimeError(f"list_workers failed HTTP {code}: {data}")
+        return data.get("workers") or []
+
+    def run_readonly_task(
+        self,
+        worker_id: str,
+        task_type: str,
+        params: dict | None = None,
+        *,
+        wait_s: float = 12.0,
+    ) -> dict:
+        code, data = self._request(
+            "POST",
+            f"/api/v1/workers/{worker_id}/tasks",
+            {
+                "type": task_type,
+                "params": params or {},
+                "require_approval": False,
+                "wait_s": wait_s,
+            },
+        )
+        if code not in (200, 201):
+            raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
+        return data
+
+    def run_approved_task(
+        self,
+        worker_id: str,
+        task_type: str,
+        params: dict | None = None,
+        *,
+        wait_s: float = 12.0,
+    ) -> dict:
+        code, data = self._request(
+            "POST",
+            f"/api/v1/workers/{worker_id}/tasks",
+            {
+                "type": task_type,
+                "params": params or {},
+                "require_approval": False,
+                "approved": True,
+                "wait_s": wait_s,
+            },
+        )
+        if code not in (200, 201):
+            raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
+        return data
+
+    def request_approval(self, worker_id: str, task_type: str, params: dict | None = None) -> dict:
+        code, data = self._request(
+            "POST",
+            f"/api/v1/workers/{worker_id}/tasks",
+            {
+                "type": task_type,
+                "params": params or {},
+                "require_approval": True,
+                "approved": False,
+            },
+        )
+        if code != 202:
+            raise RuntimeError(f"request_approval HTTP {code}: {data.get('error', data)}")
+        return data
+
+    def approve(self, approval_id: str, *, wait_s: float = 12.0) -> dict:
+        code, data = self._request("POST", f"/api/v1/approvals/{approval_id}/approve", {"wait_s": wait_s})
+        if code not in (200, 201):
+            raise RuntimeError(f"approve HTTP {code}: {data.get('error', data)}")
+        return data
+
+    def reject(self, approval_id: str) -> dict:
+        code, data = self._request("POST", f"/api/v1/approvals/{approval_id}/reject", {})
+        if code != 200:
+            raise RuntimeError(f"reject HTTP {code}: {data.get('error', data)}")
+        return data
+
+
+class MultiMachineTools:
+    """Exposes read-only multi-machine tools, optional direct named-task tools, and HITL proposals."""
+
+    def __init__(self, hub: HubClient, *, allow_direct_named_tasks: bool = False):
+        self.hub = hub
+        self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
+        self.pending_approvals: list[dict] = []
+
+    def _list_workers(self) -> str:
+        try:
+            workers = self.hub.list_workers()
+        except Exception as exc:
+            return f"错误：{exc}"
+        summary = []
+        for w in workers:
+            m = w.get("metrics") or {}
+            rss_kb = m.get("rss_kb")
+            summary.append({
+                "worker_id": w.get("worker_id"),
+                "online": w.get("online"),
+                "tier": w.get("tier"),
+                "policy_mode": w.get("policy_mode"),
+                "role": w.get("role") or "",
+                "capabilities": w.get("capabilities") or [],
+                "rss_mb": round(rss_kb / 1024, 2) if isinstance(rss_kb, (int, float)) else None,
+                "load1": m.get("load1"),
+                "named_tasks": w.get("named_tasks") or [],
+                "active_jobs": w.get("active_jobs") or [],
+            })
+        return json.dumps({"workers": summary}, ensure_ascii=False)
+
+    @staticmethod
+    def _format_task_error(worker_id: str, task_type: str, res: dict) -> str:
+        err = str(res.get("error") or "").strip()
+        status = str(res.get("status") or "").strip()
+        if not err and status in ("queued", "dispatched"):
+            return (
+                f"错误：worker_busy ({status}) — 节点 {worker_id} 当前正忙或上一个任务未在超时内返回"
+                f"（本次 {task_type} 未完成）。请勿立即重复相同调用，建议缩小路径/范围、改查其他节点，"
+                "或先向用户汇报现状。"
+            )
+        return f"错误：{err or status}"
+
+    def _call_readonly(self, worker_id: str, task_type: str, params: dict | None = None) -> str:
+        try:
+            res = self.hub.run_readonly_task(worker_id, task_type, params or {})
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, task_type, res)
+        payload = res.get("result")
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
+    def _host_metrics(
+        self,
+        worker_id: str,
+        detailed: bool = False,
+        units: list[str] | None = None,
+    ) -> str:
+        params: dict = {"detailed": bool(detailed)}
+        if units:
+            params["units"] = list(units)
+        return self._call_readonly(worker_id, "host_metrics", params)
+
+    def _remote_read_file(self, worker_id: str, path: str, max_bytes: int = 16384) -> str:
+        return self._call_readonly(worker_id, "read_file", {"path": path, "max_bytes": max_bytes})
+
+    def _remote_list_files(
+        self,
+        worker_id: str,
+        path: str = ".",
+        max_entries: int = 120,
+        max_depth: int = 2,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "list_files",
+            {"path": path, "max_entries": max_entries, "max_depth": max_depth},
+        )
+
+    def _remote_grep(
+        self,
+        worker_id: str,
+        pattern: str,
+        path: str = ".",
+        max_matches: int = 50,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "grep_files",
+            {"pattern": pattern, "path": path, "max_matches": max_matches},
+        )
+
+    def _remote_shell(
+        self,
+        worker_id: str,
+        command: str,
+        cwd: str | None = None,
+        timeout_s: int = 15,
+        max_bytes: int = 32768,
+    ) -> str:
+        clean_cmd = (command or "").strip()
+        if not clean_cmd:
+            return "错误：remote_shell 必须提供非空 command。"
+        params: dict = {
+            "command": command,
+            "timeout_s": max(1, min(30, int(timeout_s))),
+            "max_bytes": max(1, min(65536, int(max_bytes))),
+        }
+        if cwd and cwd.strip():
+            params["cwd"] = cwd.strip()
+        try:
+            res = self.hub.run_approved_task(
+                worker_id,
+                "shell_exec",
+                params,
+                wait_s=float(params["timeout_s"]) + 5.0,
+            )
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, "shell_exec", res)
+        payload = res.get("result")
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
+    def _remote_job_status(self, worker_id: str, job_id: str) -> str:
+        return self._call_readonly(worker_id, "job_status", {"job_id": job_id})
+
+    def _remote_job_logs(
+        self,
+        worker_id: str,
+        job_id: str,
+        offset: int = 0,
+        max_bytes: int = 16384,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "job_logs",
+            {"job_id": job_id, "offset": offset, "max_bytes": max_bytes},
+        )
+
+    def _remote_job_inspect(self, worker_id: str, job_id: str) -> str:
+        return self._call_readonly(worker_id, "job_inspect", {"job_id": job_id})
+
+    def _run_remote_task(self, worker_id: str, task_name: str, wait_seconds: int = 4) -> str:
+        clean_name = (task_name or "").strip()
+        if not clean_name:
+            return "错误：run_remote_task 必须提供白名单 task_name。"
+        try:
+            res = self.hub.run_approved_task(worker_id, "job_start", {"task_name": clean_name})
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, str(res.get("type") or "job_start"), res)
+
+        payload = res.get("result") or {}
+        job_id = payload.get("job_id")
+        wait_clamped = max(0, min(15, int(wait_seconds)))
+        if job_id and wait_clamped > 0:
+            deadline = time.monotonic() + wait_clamped
+            last_logs: dict | None = None
+            while True:
+                try:
+                    log_res = self.hub.run_readonly_task(
+                        worker_id,
+                        "job_logs",
+                        {"job_id": job_id, "offset": 0, "max_bytes": 16384},
+                    )
+                    if log_res.get("status") == "completed" and isinstance(log_res.get("result"), dict):
+                        last_logs = log_res["result"]
+                        if last_logs.get("status") in ("succeeded", "failed", "cancelled", "timed_out"):
+                            if last_logs.get("total_bytes", 0) == 0:
+                                time.sleep(0.08)
+                                try:
+                                    retry_res = self.hub.run_readonly_task(
+                                        worker_id,
+                                        "job_logs",
+                                        {"job_id": job_id, "offset": 0, "max_bytes": 16384},
+                                    )
+                                    if retry_res.get("status") == "completed" and isinstance(retry_res.get("result"), dict):
+                                        last_logs = retry_res["result"]
+                                except Exception:
+                                    pass
+                            return json.dumps(
+                                {
+                                    "worker_id": worker_id,
+                                    "task_name": clean_name,
+                                    "job_id": job_id,
+                                    "status": last_logs.get("status"),
+                                    "chunk": last_logs.get("chunk", ""),
+                                    "total_bytes": last_logs.get("total_bytes", 0),
+                                    "dropped_bytes": last_logs.get("dropped_bytes", 0),
+                                },
+                                ensure_ascii=False,
+                            )
+                except Exception:
+                    break
+                if time.monotonic() >= deadline:
+                    if last_logs is not None:
+                        return json.dumps(
+                            {
+                                "worker_id": worker_id,
+                                "task_name": clean_name,
+                                "job_id": job_id,
+                                "status": last_logs.get("status", "running"),
+                                "chunk": last_logs.get("chunk", ""),
+                                "total_bytes": last_logs.get("total_bytes", 0),
+                                "dropped_bytes": last_logs.get("dropped_bytes", 0),
+                            },
+                            ensure_ascii=False,
+                        )
+                    break
+                time.sleep(0.25)
+
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
+    def _cancel_remote_job(self, worker_id: str, job_id: str) -> str:
+        clean_jid = (job_id or "").strip()
+        if not clean_jid:
+            return "错误：cancel_remote_job 必须提供 job_id。"
+        try:
+            res = self.hub.run_approved_task(worker_id, "job_cancel", {"job_id": clean_jid})
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, str(res.get("type") or "job_cancel"), res)
+        payload = res.get("result") or {}
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
+    def _propose_remote_action(
+        self,
+        worker_id: str,
+        action: str,
+        reason: str,
+        task_name: str | None = None,
+        job_id: str | None = None,
+    ) -> str:
+        if action not in ("job_start", "job_cancel"):
+            return "错误：action 只能是 job_start 或 job_cancel。"
+        if action == "job_start":
+            if not task_name or not task_name.strip():
+                return "错误：job_start 必须提供白名单 task_name。"
+            params = {"task_name": task_name.strip()}
+        else:
+            if not job_id or not job_id.strip():
+                return "错误：job_cancel 必须提供 job_id。"
+            params = {"job_id": job_id.strip()}
+
+        try:
+            apr = self.hub.request_approval(worker_id, action, params)
+        except Exception as exc:
+            return f"错误：{exc}"
+
+        record = {
+            "approval_id": apr["approval_id"],
+            "worker_id": worker_id,
+            "action": action,
+            "params": params,
+            "reason": reason,
+            "expires_at": apr.get("expires_at"),
+        }
+        self.pending_approvals.append(record)
+        return (
+            f"已创建待确认操作申请（approval_id={record['approval_id']}，尚未执行）：\n"
+            f"- 目标机器: {worker_id}\n"
+            f"- 动作: {action} {json.dumps(params, ensure_ascii=False)}\n"
+            f"- 理由: {reason}\n"
+            "请立即停止调用修改类工具，并向用户清晰列出上述操作，等待用户回复 ok 确认。"
+        )
+
+    def tools(self) -> list[Tool]:
+        items = [
+            Tool(
+                "list_workers",
+                "列出集群内所有机器的在线状态、tier、本地权限策略、探针内存、负载、白名单任务和运行中后台任务。",
+                {},
+                self._list_workers,
+                concurrency="shared",
+            ),
+            Tool(
+                "host_metrics",
+                "读取指定机器的实时系统与硬件指标；tier2 机器（如 nju-beast）会附带 GPU 显存、利用率和温度。传 detailed=true 或 units 可看磁盘/网卡与服务状态。",
+                {
+                    "worker_id": Parameter("目标 worker_id，例如 vps-dmit、nju-beast、laptop-arch。"),
+                    "detailed": Parameter("是否采集磁盘/网卡/CPU累计值等详尽遥测。", "boolean", required=False),
+                    "units": Parameter("可选只读查询的 systemd unit 名称列表。", "string_array", required=False),
+                },
+                self._host_metrics,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_read_file",
+                "在允许读文件的机器（如 nju-beast、laptop-arch）的 allowed_roots 目录内只读读取相对或目录内文本文件。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "path": Parameter("allowed_roots 内的相对文件路径或目录内绝对路径。"),
+                    "max_bytes": Parameter("最多读取字节数（1..65536）。", "integer", required=False),
+                },
+                self._remote_read_file,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_list_files",
+                "在开启目录白名单的机器（如 nju-beast、laptop-arch）只读列出文件与目录树。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "path": Parameter("起始目录（默认 '.' 列出全部白名单根目录）。", required=False),
+                    "max_entries": Parameter("最多返回条目数（1..500，默认 120）。", "integer", required=False),
+                    "max_depth": Parameter("递归深度（1..4，默认 2）。", "integer", required=False),
+                },
+                self._remote_list_files,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_grep",
+                "在开启目录白名单的机器（如 nju-beast、laptop-arch）白名单目录内按正则/关键字搜索文件内容。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "pattern": Parameter("搜索关键字或正则表达式。"),
+                    "path": Parameter("起始子目录或文件（默认 '.'）。", required=False),
+                    "max_matches": Parameter("最多返回匹配行数（1..200，默认 50）。", "integer", required=False),
+                },
+                self._remote_grep,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_job_status",
+                "查询指定机器上后台任务的状态与退出码。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "job_id": Parameter("任务编号，如 job-1。"),
+                },
+                self._remote_job_status,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_job_logs",
+                "按字节偏移从指定机器的 256 KiB 环形缓冲读取任务增量输出。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "job_id": Parameter("任务编号，如 job-1。"),
+                    "offset": Parameter("非负起始字节偏移。", "integer", required=False),
+                    "max_bytes": Parameter("最多读取字节数（1..65536）。", "integer", required=False),
+                },
+                self._remote_job_logs,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_job_inspect",
+                "按需带外诊断指定机器上运行中的任务：返回 CPU 活性，tier1/2 还会触发 SIGUSR2 返回活跃 Python 叶节点调用栈。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "job_id": Parameter("任务编号，如 job-1。"),
+                },
+                self._remote_job_inspect,
+                concurrency="shared",
+            ),
+        ]
+        if self.allow_direct_named_tasks:
+            items.extend([
+                Tool(
+                    "run_remote_task",
+                    "直接运行目标机器白名单（named_tasks）中的任务，无需人工审批；对短任务会短暂等待并直接返回输出。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "task_name": Parameter("目标机器 named_tasks 白名单中的任务名，如 gpu_smi。"),
+                        "wait_seconds": Parameter("启动后最多等待结果的秒数（0..15，默认 4）。", "integer", required=False),
+                    },
+                    self._run_remote_task,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "cancel_remote_job",
+                    "直接向目标机器上的运行中后台任务发送优雅取消（SIGINT），无需人工审批。",
+                    {
+                        "worker_id": Parameter("目标 worker_id。"),
+                        "job_id": Parameter("需要停止的任务编号，如 job-1。"),
+                    },
+                    self._cancel_remote_job,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "remote_shell",
+                    "在策略为 sandbox_exec 的机器（如 nju-beast WSL、laptop-arch）上直接执行短 shell 命令查看进程/端口/服务/tmux/Git/脚本并同步返回 stdout/stderr；小型 VPS 会遵循策略拒绝。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "command": Parameter("要执行的 shell 命令。"),
+                        "cwd": Parameter("可选工作目录。", required=False),
+                        "timeout_s": Parameter("超时秒数（1..30，默认 15）。", "integer", required=False),
+                        "max_bytes": Parameter("返回输出最大字节数（1..65536，默认 32768）。", "integer", required=False),
+                    },
+                    self._remote_shell,
+                    concurrency="exclusive",
+                ),
+            ])
+        propose_desc = (
+            "仅在用户明确要求创建网页确认链接时用于提议变更操作（job_start / job_cancel）；"
+            "常规运行白名单任务或取消任务请优先直接调用 run_remote_task 或 cancel_remote_job。"
+            if self.allow_direct_named_tasks
+            else "提议变更类远程操作（job_start 启动白名单任务，或 job_cancel 优雅取消任务）。只提交人类审批，不会立即执行。"
+        )
+        items.append(
+            Tool(
+                "propose_remote_action",
+                propose_desc,
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "action": Parameter("job_start 或 job_cancel。"),
+                    "reason": Parameter("向用户解释为何需要执行该操作。"),
+                    "task_name": Parameter("当 action=job_start 时必填的白名单任务名。", required=False),
+                    "job_id": Parameter("当 action=job_cancel 时必填的任务编号。", required=False),
+                },
+                self._propose_remote_action,
+                concurrency="exclusive",
+            )
+        )
+        return items

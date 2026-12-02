@@ -1,0 +1,21 @@
+[Unit]
+Description=Wagtail Remote MCP OAuth 2.1 Gateway
+After=network-online.target wagtail-hub.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wagtail
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m jarvis.mcp_server \
+  --host 127.0.0.1 \
+  --port 18781 \
+  --public-url https://mcp.example.com \
+  --hub-url http://127.0.0.1:18780 \
+  --admin-token-file /opt/wagtail/cluster/admin.token \
+  --state-db /opt/wagtail/state/jarvis_core.db
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
