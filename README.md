@@ -103,3 +103,8 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the Phase 2 (`M2.0`–`M2.3`) Perso
 - **M2.1**: Multi-Source Life & Work Perception (Calendar + Git/Session + WeChat / Activity Watchers)
 - **M2.2**: Proactive Agent Loop & Scheduled Briefings (Morning Brief, Idle/Blocker Nudges, Evening Wrap-up)
 - **M2.3**: Memory & Knowledge Graph Evolution (Hybrid FTS5 + Embeddings, Confidence Decay, Cross-Machine Context Sync)
+
+## Related Projects & Inspirations
+
+- **[`winddd666/nano-agent`](https://github.com/winddd666/nano-agent)**: Wagtail is built directly on top of `nano-agent`, reusing its zero-dependency Python stdlib primitives (`tool_registry.py`, `scheduler.py`, `context.py`, `jobs.py`, `events.py`, `control.py`) and contributing general harness hardening improvements back upstream (e.g., [PR #3](https://github.com/winddd666/nano-agent/pull/3)).
+- **[`fwerkor/local-shell-mcp`](https://github.com/fwerkor/local-shell-mcp)**: Inspired Wagtail's remote MCP control-plane architecture, OAuth-authenticated external client integration, and scoped multi-machine execution model.
