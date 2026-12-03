@@ -642,5 +642,54 @@ class MultiHubTlsFailoverTests(unittest.TestCase):
                 proc.wait()
 
 
+@unittest.skipUnless(shutil.which("openssl"), "Requires openssl")
+class TlsAcceptIsolationTests(unittest.TestCase):
+    def test_stalled_raw_tcp_probe_does_not_block_tls_hub(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            key = tmp_path / "srv.key"
+            crt = tmp_path / "srv.crt"
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(key), "-out", str(crt), "-days", "1",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            state = ControlPlaneState(admin_token="adm-tls-iso", state_dir=tmp_path / "hub")
+            hub = ControlPlaneServer("127.0.0.1", 0, state=state, tls_cert=crt, tls_key=key).start()
+            hub.httpd.tls_handshake_timeout_s = 1.5
+            stalled_socks = []
+            try:
+                # Open multiple raw TCP connections that NEVER send a TLS ClientHello
+                for _ in range(3):
+                    stalled_socks.append(socket.create_connection((hub.host, hub.port), timeout=2.0))
+
+                # A legitimate HTTPS request must still succeed immediately without blocking
+                t0 = time.monotonic()
+                code, body = _http_req(
+                    "GET",
+                    f"{hub.base_url}/api/v1/workers",
+                    token="adm-tls-iso",
+                    ca_cert=crt,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(code, 200)
+                self.assertIn("workers", body)
+                self.assertLess(elapsed, 2.0)
+            finally:
+                for s in stalled_socks:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                hub.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -512,10 +512,33 @@ class ControlPlaneState:
 class _ControlPlaneHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
-    def __init__(self, server_address, handler_cls, cp_state: ControlPlaneState):
+    def __init__(
+        self,
+        server_address,
+        handler_cls,
+        cp_state: ControlPlaneState,
+        ssl_context: ssl.SSLContext | None = None,
+        tls_handshake_timeout_s: float = 10.0,
+    ):
         self.cp_state = cp_state
+        self.ssl_context = ssl_context
+        self.tls_handshake_timeout_s = float(tls_handshake_timeout_s)
         super().__init__(server_address, handler_cls)
+
+    def process_request_thread(self, request, client_address):
+        # Perform TLS handshake inside the per-connection worker thread with a
+        # bounded timeout so half-open TCP probes or scanners cannot block accept().
+        if self.ssl_context is not None:
+            try:
+                request.settimeout(self.tls_handshake_timeout_s)
+                request = self.ssl_context.wrap_socket(request, server_side=True)
+                request.settimeout(None)
+            except (ssl.SSLError, TimeoutError, OSError):
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
     def handle_error(self, request, client_address):
         import sys
@@ -760,14 +783,19 @@ class ControlPlaneServer:
         tls_key: str | pathlib.Path | None = None,
     ):
         self.state = state or ControlPlaneState()
-        self.httpd = _ControlPlaneHTTPServer((host, port), _ControlPlaneHandler, self.state)
+        ssl_ctx: ssl.SSLContext | None = None
         self._tls = False
         if tls_cert and tls_key:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(str(tls_cert), str(tls_key))
-            self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ssl_ctx.load_cert_chain(str(tls_cert), str(tls_key))
             self._tls = True
+        self.httpd = _ControlPlaneHTTPServer(
+            (host, port),
+            _ControlPlaneHandler,
+            self.state,
+            ssl_context=ssl_ctx,
+        )
         self.host, self.port = self.httpd.server_address[:2]
         self._thread: threading.Thread | None = None
 
