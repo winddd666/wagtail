@@ -691,5 +691,18 @@ class TlsAcceptIsolationTests(unittest.TestCase):
                 hub.close()
 
 
+    def test_http_connect_proxy_resolution_and_loopback_bypass(self):
+        from wagtail.worker_py import _resolve_http_proxy
+
+        self.assertIsNone(_resolve_http_proxy("https", "127.0.0.1", proxy_url="http://127.0.0.1:7897"))
+        self.assertIsNone(_resolve_http_proxy("https", "localhost", proxy_url="http://127.0.0.1:7897"))
+        self.assertIsNone(_resolve_http_proxy("http", "198.51.100.10", proxy_url="http://127.0.0.1:7897"))
+        self.assertEqual(
+            _resolve_http_proxy("https", "198.51.100.10", proxy_url="http://127.0.0.1:7897"),
+            ("127.0.0.1", 7897),
+        )
+        self.assertIsNone(_resolve_http_proxy("https", "198.51.100.10", proxy_url="socks5://127.0.0.1:7897"))
+
+
 if __name__ == "__main__":
     unittest.main()

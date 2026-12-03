@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -53,8 +54,36 @@ _DANGEROUS_SHELL_RES = (
 )
 
 
+def _resolve_http_proxy(scheme: str, host: str, proxy_url: str | None = None) -> tuple[str, int] | None:
+    """Resolve an HTTP CONNECT proxy (host, port) for non-loopback HTTPS targets."""
+    if scheme != "https":
+        return None
+    norm_host = host.strip().lower().strip("[]")
+    if norm_host in ("127.0.0.1", "localhost", "::1"):
+        return None
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    for entry in (e.strip().lower() for e in no_proxy.split(",") if e.strip()):
+        if entry == "*" or norm_host == entry or (entry.startswith(".") and norm_host.endswith(entry)):
+            return None
+    raw = proxy_url
+    if raw is None:
+        raw = (
+            os.environ.get("HTTPS_PROXY")
+            or os.environ.get("https_proxy")
+            or os.environ.get("HTTP_PROXY")
+            or os.environ.get("http_proxy")
+            or ""
+        ).strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(raw if "://" in raw else f"http://{raw}")
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        return None
+    return parsed.hostname, int(parsed.port or 8080)
+
+
 class PersistentHTTPClient:
-    """Single-connection HTTP(S) Keep-Alive client with strict TLS and zero subprocess forks."""
+    """Single-connection HTTP(S) Keep-Alive client with strict TLS, optional HTTP CONNECT proxy, and zero forks."""
 
     def __init__(
         self,
@@ -63,6 +92,7 @@ class PersistentHTTPClient:
         timeout_s: float = 35.0,
         allow_insecure_http: bool = False,
         ca_cert: str | pathlib.Path | None = None,
+        proxy_url: str | None = None,
     ):
         scheme, host, port, base_path = validate_server_url(base_url, allow_insecure_http=allow_insecure_http)
         self.scheme = scheme
@@ -70,6 +100,7 @@ class PersistentHTTPClient:
         self.port = port
         self.base_path = base_path
         self.timeout_s = timeout_s
+        self._proxy = _resolve_http_proxy(scheme, host, proxy_url=proxy_url)
         if scheme == "https":
             self._ssl_ctx = ssl.create_default_context(cafile=str(ca_cert)) if ca_cert else ssl.create_default_context()
         else:
@@ -77,8 +108,15 @@ class PersistentHTTPClient:
         self._conn: http.client.HTTPConnection | None = None
         self._lock = threading.Lock()
 
-    def _connect(self) -> http.client.HTTPConnection:
+    def _connect(self, *, use_proxy: bool = True) -> http.client.HTTPConnection:
         if self.scheme == "https":
+            if use_proxy and self._proxy is not None:
+                proxy_host, proxy_port = self._proxy
+                conn = http.client.HTTPSConnection(
+                    proxy_host, proxy_port, timeout=self.timeout_s, context=self._ssl_ctx
+                )
+                conn.set_tunnel(self.host, self.port)
+                return conn
             return http.client.HTTPSConnection(
                 self.host, self.port, timeout=self.timeout_s, context=self._ssl_ctx
             )
@@ -103,9 +141,10 @@ class PersistentHTTPClient:
         }
         with self._lock:
             last_err: Exception | None = None
-            for _attempt in range(2):
+            attempts = [True, False] if self._proxy is not None else [False, False]
+            for use_proxy in attempts:
                 if self._conn is None:
-                    self._conn = self._connect()
+                    self._conn = self._connect(use_proxy=use_proxy)
                 try:
                     self._conn.request("POST", full_path, body=body, headers=headers)
                     resp = self._conn.getresponse()
@@ -714,7 +753,7 @@ class PythonWorker:
             "metrics": read_host_metrics(include_gpu=False),
             "active_jobs": self._active_job_summaries(),
         }
-        status, data = self.client.post_json("/api/v1/worker/register", payload, token=self.token)
+        status, data = self._result_clients[self._hub_index].post_json("/api/v1/worker/register", payload, token=self.token)
         if status != 200:
             raise RuntimeError(f"register failed status={status}: {data}")
 
