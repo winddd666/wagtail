@@ -18,6 +18,7 @@ from model import chat as default_chat  # noqa: E402
 from scheduler import ToolScheduler  # noqa: E402
 from tool_registry import ToolRegistry  # noqa: E402
 
+from .calendar_tools import configured_calendar_tools  # noqa: E402
 from .core_state import WagtailCoreStore, resolve_deepseek_key  # noqa: E402
 from .core_tools import CoreStateTools  # noqa: E402
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools  # noqa: E402
@@ -134,7 +135,7 @@ class WagtailBrain:
         fn = self._resolve_chat_fn(tier=tier)
         return fn(messages, tools=schemas)
 
-    def turn(self, session_id: str, user_text: str, *, tier: str = "resident") -> BrainReply:
+    def turn(self, session_id: str, user_text: str, *, tier: str = "resident", allow_calendar: bool = True) -> BrainReply:
         eff_tier = tier
         eff_text = user_text
         for prefix in ("/think ", "/smart "):
@@ -149,10 +150,12 @@ class WagtailBrain:
 
         mm_tools = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
         core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
+        calendar_tools = configured_calendar_tools() if allow_calendar else []
         ctx = RequestContext(self.tool_output_chars)
         registry = ToolRegistry([
             *mm_tools.tools(),
             *core_tools.tools(),
+            *calendar_tools,
             *self.skills.tools(),
             *self.memory.tools(),
             ctx.result_tool(),
