@@ -406,7 +406,8 @@ class WagtailTelegramBot:
         user_id = (msg.get("from") or {}).get("id")
         if user_id is None or int(user_id) not in self.allowed_user_ids:
             return False
-        chat_id = (msg.get("chat") or {}).get("id")
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
         text = (msg.get("text") or "").strip()
         if chat_id is None or not text:
             return False
@@ -479,7 +480,7 @@ class WagtailTelegramBot:
             placeholder_id = None
 
         try:
-            reply = self.brain.turn(sid, text)
+            reply = self.brain.turn(sid, text, allow_calendar=chat.get("type") == "private")
         except Exception as exc:
             stop_typing.set()
             self._send_reply(chat_id, f"执行出错：{exc}", replace_message_id=placeholder_id)
