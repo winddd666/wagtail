@@ -314,14 +314,21 @@ class WagtailTelegramBot:
         *,
         allowed_user_ids: set[int],
         session_prefix: str = "tg",
+        enable_watcher: bool = False,
+        watcher_tick_s: float = 60.0,
+        notify_chat_ids: set[int] | None = None,
     ):
         if not allowed_user_ids:
             raise ValueError("allowed_user_ids must contain at least one owner user ID")
         self.api = api
         self.brain = brain
         self.allowed_user_ids = {int(uid) for uid in allowed_user_ids}
+        self.notify_chat_ids = {int(cid) for cid in (notify_chat_ids or allowed_user_ids)}
         self.session_prefix = session_prefix
+        self.enable_watcher = bool(enable_watcher)
+        self.watcher_tick_s = max(10.0, float(watcher_tick_s))
         self._chat_session_epoch: dict[int, int] = {}
+        self._watcher_stop = threading.Event()
 
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)
@@ -413,6 +420,24 @@ class WagtailTelegramBot:
         chat_id = int(chat_id)
         sid = self._session_id_for_chat(chat_id)
 
+        if text in ("/watch", "/watches"):
+            rules = self.brain.watcher.store.list_rules()
+            if not rules:
+                self._send_reply(chat_id, "当前未配置任何 Watcher 规则。你可以直接让我用 `watch_manage` 添加规则。")
+            else:
+                lines = [f"**Watcher 规则（{len(rules)} 条）**"]
+                for r in rules:
+                    st_icon = "🟢" if r["enabled"] else "⏸"
+                    err = f" ⚠️err={r['consecutive_errors']}" if r["consecutive_errors"] else ""
+                    lines.append(f"- {st_icon} `{r['id']}` ({r['kind']}, {r['priority']}, {r['interval_s']}s){err}")
+                self._send_reply(chat_id, "\n".join(lines))
+            return True
+
+        if text in ("/brief", "/digest"):
+            brief, _ = self.brain.watcher.build_morning_brief()
+            self._send_reply(chat_id, brief)
+            return True
+
         if text in ("/start", "/help"):
             self._send_reply(
                 chat_id,
@@ -500,32 +525,79 @@ class WagtailTelegramBot:
         while not stop_event.wait(4.0):
             self.api.send_chat_action(chat_id, "typing")
 
+    def tick_watcher(self, *, now_ts: float | None = None, now_dt=None) -> dict:
+        """Execute one passive watcher tick + morning brief check and push alerts to notify_chat_ids."""
+        watcher = self.brain.watcher
+        res = watcher.poll_due(now_ts=now_ts, now_dt=now_dt)
+        immediate = res.get("immediate") or []
+        sent_immediate = 0
+        if immediate:
+            alert_text = watcher.format_immediate_alert(immediate)
+            for cid in sorted(self.notify_chat_ids):
+                self._send_reply(cid, alert_text)
+            watcher.store.mark_events_sent([e["id"] for e in immediate])
+            sent_immediate = len(immediate)
+
+        sent_brief = False
+        due, today = watcher.should_send_morning_brief(now_dt=now_dt)
+        if due:
+            brief_text, ev_ids = watcher.build_morning_brief(now_dt=now_dt)
+            for cid in sorted(self.notify_chat_ids):
+                self._send_reply(cid, brief_text)
+            watcher.store.mark_events_sent(ev_ids)
+            watcher.store.set_meta("last_morning_brief_date", today)
+            sent_brief = True
+
+        return {
+            "checked": res.get("checked", 0),
+            "sent_immediate": sent_immediate,
+            "sent_brief": sent_brief,
+        }
+
+    def _watcher_loop(self) -> None:
+        while not self._watcher_stop.is_set():
+            try:
+                self.tick_watcher()
+            except Exception as exc:
+                print(f"[telegram_bot] watcher tick error: {exc}", file=sys.stderr, flush=True)
+            self._watcher_stop.wait(self.watcher_tick_s)
+
     def run_forever(self, *, poll_timeout: int = 25) -> None:
         offset: int | None = None
         me = self.api.get_me()
         print(
             f"[telegram_bot] logged in as @{me.get('username', '?')} "
-            f"allowed_users={sorted(self.allowed_user_ids)}",
+            f"allowed_users={sorted(self.allowed_user_ids)} watcher={self.enable_watcher}",
             file=sys.stderr,
             flush=True,
         )
-        while True:
-            try:
-                updates = self.api.get_updates(offset=offset, timeout=poll_timeout)
-                for upd in updates:
-                    uid = upd.get("update_id")
-                    if isinstance(uid, int):
-                        offset = uid + 1
-                    try:
-                        self.handle_update(upd)
-                    except Exception as exc:
-                        print(f"[telegram_bot] update handling error: {exc}", file=sys.stderr, flush=True)
-            except KeyboardInterrupt:
-                print("\n[telegram_bot] shutting down", file=sys.stderr, flush=True)
-                return
-            except Exception as exc:
-                print(f"[telegram_bot] poll error: {exc}", file=sys.stderr, flush=True)
-                time.sleep(3.0)
+        watcher_thread: threading.Thread | None = None
+        if self.enable_watcher:
+            self._watcher_stop.clear()
+            watcher_thread = threading.Thread(target=self._watcher_loop, name="wagtail-watcher", daemon=True)
+            watcher_thread.start()
+        try:
+            while True:
+                try:
+                    updates = self.api.get_updates(offset=offset, timeout=poll_timeout)
+                    for upd in updates:
+                        uid = upd.get("update_id")
+                        if isinstance(uid, int):
+                            offset = uid + 1
+                        try:
+                            self.handle_update(upd)
+                        except Exception as exc:
+                            print(f"[telegram_bot] update handling error: {exc}", file=sys.stderr, flush=True)
+                except KeyboardInterrupt:
+                    print("\n[telegram_bot] shutting down", file=sys.stderr, flush=True)
+                    return
+                except Exception as exc:
+                    print(f"[telegram_bot] poll error: {exc}", file=sys.stderr, flush=True)
+                    time.sleep(3.0)
+        finally:
+            self._watcher_stop.set()
+            if watcher_thread is not None:
+                watcher_thread.join(timeout=2.0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -549,6 +621,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Disable direct remote_shell/run_remote_task and require approval for all mutations",
     )
+    parser.add_argument(
+        "--enable-watcher",
+        action="store_true",
+        default=os.environ.get("WAGTAIL_ENABLE_WATCHER", "").strip().lower() in ("1", "true", "yes"),
+        help="Enable background 0-LLM Unified Watcher loop and scheduled morning brief",
+    )
+    parser.add_argument("--watcher-tick-s", type=float, default=60.0)
+    parser.add_argument("--brief-time", default=os.environ.get("WAGTAIL_BRIEF_TIME", "09:00"))
+    parser.add_argument("--quiet-start", default=os.environ.get("WAGTAIL_QUIET_START", "23:30"))
+    parser.add_argument("--quiet-end", default=os.environ.get("WAGTAIL_QUIET_END", "08:00"))
     args = parser.parse_args(argv)
 
     token = (
@@ -588,8 +670,17 @@ def main(argv: list[str] | None = None) -> int:
         allow_direct_named_tasks=not args.require_approval_for_named_tasks,
         max_calls=args.max_calls,
     )
+    brain.watcher.brief_time = args.brief_time
+    brain.watcher.quiet_start = args.quiet_start
+    brain.watcher.quiet_end = args.quiet_end
     api = TelegramAPI(token)
-    bot = WagtailTelegramBot(api, brain, allowed_user_ids=allowed)
+    bot = WagtailTelegramBot(
+        api,
+        brain,
+        allowed_user_ids=allowed,
+        enable_watcher=args.enable_watcher,
+        watcher_tick_s=args.watcher_tick_s,
+    )
     try:
         bot.run_forever()
         return 0

@@ -25,6 +25,8 @@ from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile  # noqa: E4
 from .protocol import load_token_file  # noqa: E402
 from .session import MemoryStore, SessionStore  # noqa: E402
 from .skills import SkillStore  # noqa: E402
+from .watch_tools import WatchTools  # noqa: E402
+from .watcher import UnifiedWatcher, WatchStore  # noqa: E402
 
 DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
 
@@ -45,6 +47,7 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Wagtail（运行于自研 nano
    - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`。
    - 读白名单机器文件用 `remote_read_file`；搜文件前先用 `context_index` / `remote_list_files` 锁定具体子目录再 `remote_grep`，避免直接对大根目录全盘正则扫描；若节点返回 `worker_busy` 勿反复重试。
    - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
+   - 管理主动雷达监控（GitHub Issue/PR、集群节点、RSS、网页变动与早报）用 `watch_manage`。
 {approval_section}
 4. Logical Session 与按需记忆（防唠叨纪律）：
    - 需要跨会话衔接时先用 `context_index` 看轻量元数据，再按需 `session_manage` / `memory_manage`；闲聊或单步问答绝不创建 Session，开启/恢复多步项目前先简短向用户确认。
@@ -84,6 +87,8 @@ class WagtailBrain:
         self.state_dir = pathlib.Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.core = WagtailCoreStore(self.state_dir)
+        self.watch_store = WatchStore(self.state_dir)
+        self.watcher = UnifiedWatcher(self.watch_store, hub=self.hub, core_store=self.core)
         self.memory = MemoryStore(self.state_dir)
         self.sessions = SessionStore(self.state_dir)
         self.skills = SkillStore(skills_dir or DEFAULT_SKILLS_DIR)
@@ -97,6 +102,7 @@ class WagtailBrain:
         self.tool_output_chars = tool_output_chars
 
     def close(self) -> None:
+        self.watch_store.close()
         self.core.close()
 
     def _build_system_prompt(self, session_summary: str) -> str:
@@ -149,10 +155,12 @@ class WagtailBrain:
 
         mm_tools = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
         core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
+        watch_tools = WatchTools(self.watcher)
         ctx = RequestContext(self.tool_output_chars)
         registry = ToolRegistry([
             *mm_tools.tools(),
             *core_tools.tools(),
+            *watch_tools.tools(),
             *self.skills.tools(),
             *self.memory.tools(),
             ctx.result_tool(),
