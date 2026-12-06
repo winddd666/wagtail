@@ -264,6 +264,7 @@ class CalendarTools:
         location: str = "",
         description: str = "",
         all_day: bool = False,
+        reminder_minutes: int | None = None,
     ) -> dict:
         clean_title = (title or "").strip()[:200]
         if not clean_title:
@@ -314,6 +315,19 @@ class CalendarTools:
             ics_lines.append(f"LOCATION:{self._escape_ics_text(location.strip()[:200])}")
         if description and description.strip():
             ics_lines.append(f"DESCRIPTION:{self._escape_ics_text(description.strip()[:1000])}")
+        rem_out: int | None = None
+        if reminder_minutes is not None:
+            rem = int(reminder_minutes)
+            if not 0 <= rem <= 10080:
+                raise ValueError("提醒提前分钟数必须在 0 到 10080（7 天）之间")
+            rem_out = rem
+            ics_lines.extend([
+                "BEGIN:VALARM",
+                "ACTION:DISPLAY",
+                f"TRIGGER:-PT{rem}M",
+                f"DESCRIPTION:{self._escape_ics_text(clean_title)}",
+                "END:VALARM",
+            ])
         ics_lines.extend(["END:VEVENT", "END:VCALENDAR", ""])
         ics_bytes = "\r\n".join(ics_lines).encode("utf-8")
 
@@ -329,6 +343,7 @@ class CalendarTools:
             "end": end_out,
             "location": (location or "").strip()[:200],
             "all_day": bool(all_day),
+            "reminder_minutes": rem_out,
         }
 
     def create_event(
@@ -340,8 +355,11 @@ class CalendarTools:
         location: str = "",
         description: str = "",
         all_day: bool = False,
+        reminder_minutes: int | None = None,
     ) -> str:
-        return self._run(self._create_event, title, start, end, calendar, location, description, all_day)
+        return self._run(
+            self._create_event, title, start, end, calendar, location, description, all_day, reminder_minutes
+        )
 
     def tools(self) -> list[Tool]:
         calendar = Parameter("Optional exact calendar display name. Omit to read all calendars.", required=False)
@@ -365,7 +383,8 @@ class CalendarTools:
                   "calendar": Parameter("Target writable calendar display name, default '个人日历'.", required=False),
                   "location": Parameter("Optional event location.", required=False),
                   "description": Parameter("Optional event notes/description.", required=False),
-                  "all_day": Parameter("Set true for an all-day event, default false.", kind="boolean", required=False)},
+                  "all_day": Parameter("Set true for an all-day event, default false.", kind="boolean", required=False),
+                  "reminder_minutes": Parameter("Optional native calendar alarm lead time in minutes before start (e.g. 15 for 15 min before, 0 for at start).", kind="integer", required=False)},
                  self.create_event, concurrency="exclusive"),
         ]
 
