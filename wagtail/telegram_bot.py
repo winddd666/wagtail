@@ -542,7 +542,6 @@ class WagtailTelegramBot:
             self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
             return True
 
-        placeholder_id: int | None = None
         stop_typing = threading.Event()
         typing_thread: threading.Thread | None = None
         if hasattr(self.api, "send_chat_action"):
@@ -551,18 +550,12 @@ class WagtailTelegramBot:
                 target=self._keep_typing, args=(chat_id, stop_typing), daemon=True
             )
             typing_thread.start()
-        try:
-            ph = self.api.send_message(chat_id, "思考中…")
-            if isinstance(ph, dict) and ph.get("message_id") is not None:
-                placeholder_id = int(ph["message_id"])
-        except Exception:
-            placeholder_id = None
 
         try:
             reply = self.brain.turn(sid, text)
         except Exception as exc:
             stop_typing.set()
-            self._send_reply(chat_id, f"执行出错：{exc}", replace_message_id=placeholder_id)
+            self._send_reply(chat_id, f"执行出错：{exc}")
             return True
         finally:
             stop_typing.set()
@@ -572,7 +565,6 @@ class WagtailTelegramBot:
             chat_id,
             reply.text,
             pending_approval=reply.pending_approval,
-            replace_message_id=placeholder_id,
         )
         return True
 

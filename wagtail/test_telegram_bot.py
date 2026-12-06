@@ -129,7 +129,7 @@ class TelegramBotUnitTests(unittest.TestCase):
                 self.assertEqual(calls, [("resident", "hello"), ("smart", "plan")])
                 self.assertEqual(api.sent[-2]["text"], "daily answer")
                 self.assertEqual(api.sent[-1]["text"], "smart answer")
-                self.assertEqual(len(api.edited), 2)
+                self.assertEqual(len(api.edited), 0)
                 self.assertTrue(any(act == "typing" for _, act in api.actions))
             finally:
                 brain.close()
