@@ -526,7 +526,7 @@ class WagtailTelegramBot:
             self.api.send_chat_action(chat_id, "typing")
 
     def tick_watcher(self, *, now_ts: float | None = None, now_dt=None) -> dict:
-        """Execute one passive watcher tick + morning brief check and push alerts to notify_chat_ids."""
+        """Execute one passive watcher tick + morning/midday/evening brief checks."""
         watcher = self.brain.watcher
         res = watcher.poll_due(now_ts=now_ts, now_dt=now_dt)
         immediate = res.get("immediate") or []
@@ -538,20 +538,22 @@ class WagtailTelegramBot:
             watcher.store.mark_events_sent([e["id"] for e in immediate])
             sent_immediate = len(immediate)
 
-        sent_brief = False
-        due, today = watcher.should_send_morning_brief(now_dt=now_dt)
-        if due:
-            brief_text, ev_ids = watcher.build_morning_brief(now_dt=now_dt)
-            for cid in sorted(self.notify_chat_ids):
-                self._send_reply(cid, brief_text)
-            watcher.store.mark_events_sent(ev_ids)
-            watcher.store.set_meta("last_morning_brief_date", today)
-            sent_brief = True
+        sent_slots: list[str] = []
+        for slot, today in watcher.due_brief_slots(now_dt=now_dt):
+            brief_text, ev_ids = watcher.build_brief(slot, now_dt=now_dt)
+            if brief_text:
+                for cid in sorted(self.notify_chat_ids):
+                    self._send_reply(cid, brief_text)
+                watcher.store.mark_events_sent(ev_ids)
+                sent_slots.append(slot)
+            # Mark slot processed for today even if midday/evening was silent (no qualifying items)
+            watcher.mark_brief_sent(slot, today)
 
         return {
             "checked": res.get("checked", 0),
             "sent_immediate": sent_immediate,
-            "sent_brief": sent_brief,
+            "sent_brief": "morning" in sent_slots,
+            "sent_slots": sent_slots,
         }
 
     def _watcher_loop(self) -> None:
@@ -629,6 +631,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--watcher-tick-s", type=float, default=60.0)
     parser.add_argument("--brief-time", default=os.environ.get("WAGTAIL_BRIEF_TIME", "09:00"))
+    parser.add_argument("--midday-time", default=os.environ.get("WAGTAIL_MIDDAY_TIME", "12:30"))
+    parser.add_argument("--evening-time", default=os.environ.get("WAGTAIL_EVENING_TIME", "18:30"))
+    parser.add_argument("--midday-min-score", type=int, default=int(os.environ.get("WAGTAIL_MIDDAY_MIN_SCORE", "82")))
     parser.add_argument("--quiet-start", default=os.environ.get("WAGTAIL_QUIET_START", "23:30"))
     parser.add_argument("--quiet-end", default=os.environ.get("WAGTAIL_QUIET_END", "08:00"))
     args = parser.parse_args(argv)
@@ -671,6 +676,9 @@ def main(argv: list[str] | None = None) -> int:
         max_calls=args.max_calls,
     )
     brain.watcher.brief_time = args.brief_time
+    brain.watcher.midday_time = args.midday_time or None
+    brain.watcher.evening_time = args.evening_time or None
+    brain.watcher.midday_min_score = args.midday_min_score
     brain.watcher.quiet_start = args.quiet_start
     brain.watcher.quiet_end = args.quiet_end
     api = TelegramAPI(token)

@@ -237,6 +237,139 @@ class TestUnifiedWatcher(unittest.TestCase):
             finally:
                 brain.close()
 
+    def test_aihot_resets_and_items_three_slot_brief_scoring(self) -> None:
+        reset_v1 = json.dumps({
+            "events": [
+                {"id": "r1", "status": "confirmed", "title": "Old reset", "posts": [{"text": "old"}]}
+            ]
+        })
+        reset_v2 = json.dumps({
+            "events": [
+                {"id": "r2", "status": "confirmed", "title": "AGY 额度重置完成", "presentation": {"audienceZh": "所有人", "productsZh": "Gemini"}, "posts": [{"text": "为所有人重置 Gemini 额度"}], "url": "https://aihot.news/antigravity-reset"},
+                {"id": "r1", "status": "confirmed", "title": "Old reset", "posts": [{"text": "old"}]},
+            ]
+        })
+        items_v1 = json.dumps({"items": [{"id": "i0", "title": "Baseline", "score": 80}]})
+        items_v2 = json.dumps({
+            "items": [
+                {"id": "i79", "title": "Medium item", "score": 79, "reason": "worth morning brief", "links": {"aihot": "https://aihot.news/items/i79"}},
+                {"id": "i0", "title": "Baseline", "score": 80},
+            ]
+        })
+        items_v3 = json.dumps({
+            "items": [
+                {"id": "i84", "title": "High-score release", "score": 84, "reason": "major open weights", "links": {"original": "https://ex.com/i84"}},
+                {"id": "i79", "title": "Medium item", "score": 79, "reason": "worth morning brief", "links": {"aihot": "https://aihot.news/items/i79"}},
+                {"id": "i0", "title": "Baseline", "score": 80},
+            ]
+        })
+        state = {"reset": reset_v1, "items": items_v1}
+
+        def fake_get(url, headers, timeout_s):
+            if "resets" in url:
+                return 200, state["reset"]
+            return 200, state["items"]
+
+        with tempfile.TemporaryDirectory() as td:
+            store = WatchStore(td)
+            watcher = UnifiedWatcher(
+                store,
+                http_get=fake_get,
+                brief_time="09:00",
+                midday_time="12:30",
+                evening_time="18:30",
+                midday_min_score=82,
+            )
+            store.upsert_rule(
+                rule_id="aihot-resets",
+                kind="aihot_resets",
+                name="AIHOT Resets",
+                config={"products": ["antigravity"]},
+                priority="normal",
+                cooldown_s=60,
+            )
+            store.upsert_rule(
+                rule_id="aihot-items",
+                kind="aihot_items",
+                name="AIHOT Selected",
+                config={"min_score": 78},
+                priority="digest_only",
+            )
+            t_base = dt.datetime(2026, 12, 6, 10, 0, tzinfo=SH_TZ)
+            # Mark morning brief already sent so midday/evening tests stay focused
+            watcher.mark_brief_sent("morning", "2026-12-06")
+            watcher.poll_due(force=True, now_ts=1000.0, now_dt=t_base)
+
+            # New confirmed reset -> immediate L2; 79-score item -> queued_digest (below 82 midday gate)
+            state["reset"] = reset_v2
+            state["items"] = items_v2
+            r2 = watcher.poll_due(force=True, now_ts=1400.0, now_dt=dt.datetime(2026, 12, 6, 12, 30, tzinfo=SH_TZ))
+            self.assertEqual(len(r2["immediate"]), 1)
+            self.assertIn("AGY 额度重置完成", r2["immediate"][0]["title"])
+            self.assertEqual(len(r2["queued"]), 1)
+
+            # At 12:30 midday brief: only 79-score item queued -> silent None!
+            mid_text, mid_ids = watcher.build_brief("midday", now_dt=dt.datetime(2026, 12, 6, 12, 30, tzinfo=SH_TZ))
+            self.assertIsNone(mid_text)
+            self.assertEqual(mid_ids, [])
+            watcher.mark_brief_sent("midday", "2026-12-06")
+
+            # Add 84-score item before 18:30 evening brief -> triggers evening brief with ONLY the 84-score item
+            state["items"] = items_v3
+            watcher.poll_due(force=True, now_ts=2000.0, now_dt=dt.datetime(2026, 12, 6, 18, 30, tzinfo=SH_TZ))
+            eve_text, eve_ids = watcher.build_brief("evening", now_dt=dt.datetime(2026, 12, 6, 18, 30, tzinfo=SH_TZ))
+            self.assertIsNotNone(eve_text)
+            assert eve_text is not None
+            self.assertIn("Wagtail 晚报", eve_text)
+            self.assertIn("High-score release", eve_text)
+            self.assertNotIn("Medium item", eve_text)
+            self.assertEqual(len(eve_ids), 1)
+            store.mark_events_sent(eve_ids)
+            watcher.mark_brief_sent("evening", "2026-12-06")
+
+            # Next morning at 09:00 -> picks up the remaining 79-score item
+            morn_text, morn_ids = watcher.build_brief("morning", now_dt=dt.datetime(2026, 12, 7, 9, 0, tzinfo=SH_TZ))
+            self.assertIn("Medium item", morn_text)
+            self.assertEqual(len(morn_ids), 1)
+            store.close()
+
+    def test_webpage_include_regex_and_ignore_patterns(self) -> None:
+        pages = [
+            "<div>Noise 11:00</div><section id='notice'>Notice A Updated: 2026-12-06 11:00</section>",
+            "<div>Noise 11:05</div><section id='notice'>Notice A Updated: 2026-12-06 11:05</section>",
+            "<div>Noise 11:10</div><section id='notice'>Notice B Updated: 2026-12-06 11:10</section>",
+        ]
+        idx = {"i": 0}
+
+        def fake_get(url, headers, timeout_s):
+            body = pages[idx["i"]]
+            idx["i"] += 1
+            return 200, body
+
+        daytime = dt.datetime(2026, 12, 6, 11, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            store = WatchStore(td)
+            watcher = UnifiedWatcher(store, http_get=fake_get)
+            store.upsert_rule(
+                rule_id="notice-page",
+                kind="webpage",
+                name="Notice",
+                config={
+                    "url": "https://ex.com/notice",
+                    "include_regex": r"<section id='notice'>.*?</section>",
+                    "ignore_patterns": [r"Updated:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}"],
+                },
+                cooldown_s=60,
+            )
+            watcher.poll_due(force=True, now_ts=100.0, now_dt=daytime)
+            # Only timestamp & outside noise changed -> 0 alerts
+            r2 = watcher.poll_due(force=True, now_ts=500.0, now_dt=daytime)
+            self.assertEqual(len(r2["immediate"]), 0)
+            # Actual notice text changed A -> B -> 1 alert
+            r3 = watcher.poll_due(force=True, now_ts=900.0, now_dt=daytime)
+            self.assertEqual(len(r3["immediate"]), 1)
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

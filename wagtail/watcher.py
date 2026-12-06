@@ -16,6 +16,7 @@ Anti-nagging safeguards:
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -32,12 +33,15 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-VALID_KINDS = ("github_issues", "github_prs", "cluster_workers", "rss", "webpage")
+VALID_KINDS = ("github_issues", "github_prs", "cluster_workers", "rss", "webpage", "aihot_resets", "aihot_items")
 VALID_PRIORITIES = ("urgent", "normal", "digest_only")
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_QUIET_START = "23:30"
 DEFAULT_QUIET_END = "08:00"
 DEFAULT_BRIEF_TIME = "09:00"
+DEFAULT_MIDDAY_TIME = "12:30"
+DEFAULT_EVENING_TIME = "18:30"
+DEFAULT_MIDDAY_MIN_SCORE = 82
 MIN_INTERVAL_S = 60
 
 
@@ -125,16 +129,41 @@ def denoise_html(raw_html: str, *, strip_numbers: bool = False) -> str:
     return text
 
 
+def _decode_http_body(raw: bytes, content_encoding: str) -> str:
+    if "gzip" in (content_encoding or "").lower():
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
 def _default_http_get(url: str, headers: dict[str, str] | None = None, timeout_s: float = 15.0) -> tuple[int, str]:
-    hdrs = {"User-Agent": "wagtail-watcher/1.0"}
+    status, body, _ = _default_http_get_ex(url, headers, timeout_s)
+    return status, body
+
+
+def _default_http_get_ex(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 15.0,
+) -> tuple[int, str, dict[str, str]]:
+    hdrs = {
+        "User-Agent": "wagtail-watcher/1.0",
+        "Accept-Encoding": "gzip",
+    }
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+            raw = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return int(resp.status), _decode_http_body(raw, resp_headers.get("content-encoding", "")), resp_headers
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read().decode("utf-8", errors="replace")
+        raw = exc.read()
+        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        return int(exc.code), _decode_http_body(raw, resp_headers.get("content-encoding", "")), resp_headers
 
 
 def _parse_feed_entries(xml_text: str, max_items: int = 20) -> list[dict[str, str]]:
@@ -515,15 +544,33 @@ class UnifiedWatcher:
         quiet_start: str = DEFAULT_QUIET_START,
         quiet_end: str = DEFAULT_QUIET_END,
         brief_time: str = DEFAULT_BRIEF_TIME,
+        midday_time: str | None = DEFAULT_MIDDAY_TIME,
+        evening_time: str | None = DEFAULT_EVENING_TIME,
+        midday_min_score: int = DEFAULT_MIDDAY_MIN_SCORE,
     ):
         self.store = store
         self.hub = hub
         self.core_store = core_store
         self._http_get = http_get or _default_http_get
+        self._http_get_ex = _default_http_get_ex if http_get is None else None
         self.tz_name = tz_name
         self.quiet_start = quiet_start
         self.quiet_end = quiet_end
         self.brief_time = brief_time
+        self.midday_time = midday_time
+        self.evening_time = evening_time
+        self.midday_min_score = int(midday_min_score)
+
+    def _fetch(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout_s: float = 15.0,
+    ) -> tuple[int, str, dict[str, str]]:
+        if self._http_get_ex is not None:
+            return self._http_get_ex(url, headers, timeout_s)
+        status, body = self._http_get(url, headers, timeout_s)
+        return status, body, {}
 
     def _github_headers(self, cfg: dict[str, Any]) -> dict[str, str]:
         hdrs = {
@@ -759,10 +806,18 @@ class UnifiedWatcher:
         if not url:
             raise ValueError("webpage requires config.url")
         strip_numbers = bool(cfg.get("strip_numbers", False))
-        status, body = self._http_get(url, None, 15.0)
+        include_regex = str(cfg.get("include_regex") or "").strip()
+        ignore_patterns = [str(p) for p in (cfg.get("ignore_patterns") or []) if str(p)]
+        status, body, _ = self._fetch(url, None, 15.0)
         if not (200 <= status < 300):
             raise RuntimeError(f"Webpage HTTP {status}: {body[:160]}")
+        if include_regex:
+            m = re.search(include_regex, body, flags=re.DOTALL | re.IGNORECASE)
+            body = m.group(0) if m else ""
         clean_text = denoise_html(body, strip_numbers=strip_numbers)
+        for pat in ignore_patterns:
+            clean_text = re.sub(pat, " ", clean_text, flags=re.IGNORECASE)
+        clean_text = re.sub(r"\s+", " ", clean_text).strip()
         digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:16]
         excerpt = clean_text[:220]
 
@@ -781,6 +836,144 @@ class UnifiedWatcher:
             "payload": {"old_sha256": prev.get("sha256"), "new_sha256": digest, "length": len(clean_text)},
         }
         return {"sha256": digest, "excerpt": excerpt, "length": len(clean_text)}, [event]
+
+    def _scan_aihot_resets(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Monitor aihot.news quota reset announcements (antigravity/codex/claude/grok-bot)."""
+        cfg = rule["config"]
+        products = cfg.get("products")
+        if not products:
+            single = str(cfg.get("product") or "").strip()
+            products = [single] if single else ["antigravity", "codex", "claude"]
+        products = [str(p).strip().lower() for p in products if str(p).strip()]
+        base_url = str(cfg.get("base_url") or "https://aihot.news").rstrip("/")
+
+        prev = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        prev_seen = dict((prev or {}).get("seen") or {})
+        prev_etags = dict((prev or {}).get("etags") or {})
+        is_baseline = prev is None
+
+        new_seen = dict(prev_seen)
+        new_etags = dict(prev_etags)
+        events: list[dict[str, Any]] = []
+
+        for prod in products:
+            url = f"{base_url}/api/v1/{prod}-resets/recent"
+            hdrs: dict[str, str] = {}
+            if prev_etags.get(prod):
+                hdrs["If-None-Match"] = prev_etags[prod]
+            status, body, resp_hdrs = self._fetch(url, hdrs, 15.0)
+            if status == 304:
+                continue
+            if not (200 <= status < 300):
+                raise RuntimeError(f"aihot {prod}-resets HTTP {status}: {body[:160]}")
+            if resp_hdrs.get("etag"):
+                new_etags[prod] = resp_hdrs["etag"]
+            parsed = json.loads(body)
+            ev_list = parsed.get("events") if isinstance(parsed, dict) else []
+            if not isinstance(ev_list, list):
+                continue
+            for item in ev_list:
+                if not isinstance(item, dict):
+                    continue
+                eid = str(item.get("id") or "").strip()
+                if not eid:
+                    continue
+                ev_status = str(item.get("status") or "").strip()
+                key = f"{prod}:{eid}"
+                old_status = prev_seen.get(key)
+                new_seen[key] = ev_status
+                if is_baseline:
+                    continue
+                if old_status == ev_status:
+                    continue
+                title = str(item.get("title") or f"{prod} 额度重置更新").strip()
+                pres = item.get("presentation") if isinstance(item.get("presentation"), dict) else {}
+                audience = str(pres.get("audienceZh") or "").strip()
+                products_zh = str(pres.get("productsZh") or "").strip()
+                posts = item.get("posts") if isinstance(item.get("posts"), list) else []
+                first_text = str((posts[0] or {}).get("text") or "").strip() if posts else ""
+                summary_parts = [p for p in (first_text, f"对象：{audience}" if audience else "", f"产品：{products_zh}" if products_zh else "") if p]
+                events.append(
+                    {
+                        "dedup_key": f"reset:{key}:{ev_status}",
+                        "title": f"[额度重置/{prod}] {title}",
+                        "summary": "；".join(summary_parts) or title,
+                        "url": str(item.get("url") or f"{base_url}/{prod}-reset"),
+                        "payload": {"product": prod, "event_id": eid, "status": ev_status},
+                    }
+                )
+
+        # Keep recent 200 seen reset IDs
+        if len(new_seen) > 200:
+            new_seen = dict(list(new_seen.items())[-200:])
+        return {"seen": new_seen, "etags": new_etags}, events
+
+    def _scan_aihot_items(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Monitor aihot.news selected items filtered by minimum score (for morning/midday/evening briefs)."""
+        cfg = rule["config"]
+        base_url = str(cfg.get("base_url") or "https://aihot.news").rstrip("/")
+        min_score = int(cfg.get("min_score") if cfg.get("min_score") is not None else 78)
+        limit = max(5, min(50, int(cfg.get("limit") or 30)))
+        category = str(cfg.get("category") or "").strip()
+
+        url = f"{base_url}/api/v1/items?limit={limit}"
+        if category:
+            url += f"&category={category}"
+
+        prev = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        hdrs: dict[str, str] = {}
+        if prev and prev.get("etag"):
+            hdrs["If-None-Match"] = str(prev["etag"])
+
+        status, body, resp_hdrs = self._fetch(url, hdrs, 15.0)
+        if status == 304 and prev is not None:
+            return prev, []
+        if not (200 <= status < 300):
+            raise RuntimeError(f"aihot items HTTP {status}: {body[:160]}")
+
+        parsed = json.loads(body)
+        items = parsed.get("items") if isinstance(parsed, dict) else []
+        if not isinstance(items, list):
+            raise RuntimeError("Unexpected aihot items payload")
+
+        seen_ids = [str(it.get("id") or "") for it in items if isinstance(it, dict) and it.get("id")]
+        new_etag = resp_hdrs.get("etag") or (prev.get("etag") if prev else None)
+        if prev is None:
+            return {"seen_ids": seen_ids, "etag": new_etag}, []
+
+        prev_set = set(prev.get("seen_ids") or [])
+        events: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("id") or "").strip()
+            if not iid or iid in prev_set:
+                continue
+            score = int(it.get("score") or 0)
+            if score < min_score:
+                continue
+            title = str(it.get("title") or "").strip()
+            reason = str(it.get("reason") or it.get("summary") or "").strip()
+            links = it.get("links") if isinstance(it.get("links"), dict) else {}
+            item_url = str(links.get("original") or links.get("aihot") or "")
+            events.append(
+                {
+                    "dedup_key": f"aihot:{iid}",
+                    "title": f"[{score}] {title}",
+                    "summary": reason[:200] or title,
+                    "url": item_url or None,
+                    "payload": {
+                        "source_kind": "aihot_items",
+                        "item_id": iid,
+                        "score": score,
+                        "category": str(it.get("category") or ""),
+                        "publishedAt": str(it.get("publishedAt") or ""),
+                    },
+                }
+            )
+
+        merged_ids = list(dict.fromkeys([*seen_ids, *(prev.get("seen_ids") or [])]))[:300]
+        return {"seen_ids": merged_ids, "etag": new_etag}, events
 
     def run_rule(
         self,
@@ -802,6 +995,10 @@ class UnifiedWatcher:
                 new_state, raw_events = self._scan_rss(rule)
             elif kind == "webpage":
                 new_state, raw_events = self._scan_webpage(rule)
+            elif kind == "aihot_resets":
+                new_state, raw_events = self._scan_aihot_resets(rule)
+            elif kind == "aihot_items":
+                new_state, raw_events = self._scan_aihot_items(rule)
             else:
                 raise ValueError(f"unsupported watcher kind: {kind!r}")
         except Exception as exc:
@@ -901,15 +1098,91 @@ class UnifiedWatcher:
             lines.append(line)
         return "\n\n".join(lines)
 
+    def due_brief_slots(self, now_dt: dt.datetime | None = None) -> list[tuple[str, str]]:
+        """Return list of (slot_name, YYYY-MM-DD) due right now and not yet sent today."""
+        tz = ZoneInfo(self.tz_name)
+        cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
+        today = cur.strftime("%Y-%m-%d")
+        cur_min = cur.hour * 60 + cur.minute
+        slots: list[tuple[str, str | None, str]] = [
+            ("morning", self.brief_time, "last_morning_brief_date"),
+            ("midday", self.midday_time, "last_midday_brief_date"),
+            ("evening", self.evening_time, "last_evening_brief_date"),
+        ]
+        due: list[tuple[str, str]] = []
+        for slot_name, hhmm, meta_key in slots:
+            if not hhmm:
+                continue
+            sh, sm = _parse_hhmm(hhmm)
+            if cur_min >= (sh * 60 + sm) and self.store.get_meta(meta_key, "") != today:
+                due.append((slot_name, today))
+        return due
+
+    def mark_brief_sent(self, slot: str, date_str: str) -> None:
+        self.store.set_meta(f"last_{slot}_brief_date", date_str)
+
     def should_send_morning_brief(self, now_dt: dt.datetime | None = None) -> tuple[bool, str]:
         tz = ZoneInfo(self.tz_name)
         cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
         today = cur.strftime("%Y-%m-%d")
-        bh, bm = _parse_hhmm(self.brief_time)
-        if (cur.hour * 60 + cur.minute) < (bh * 60 + bm):
-            return False, today
-        last_sent = self.store.get_meta("last_morning_brief_date", "")
-        return last_sent != today, today
+        due = self.due_brief_slots(now_dt=cur)
+        return any(s == "morning" for s, _ in due), today
+
+    def build_brief(
+        self,
+        slot: str = "morning",
+        *,
+        now_dt: dt.datetime | None = None,
+        calendar_summary: str | None = None,
+    ) -> tuple[str | None, list[str]]:
+        """Build a brief for 'morning' (always sends) or 'midday'/'evening' (silent None when empty)."""
+        if slot == "morning":
+            return self.build_morning_brief(now_dt=now_dt, calendar_summary=calendar_summary)
+
+        tz = ZoneInfo(self.tz_name)
+        cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
+        date_str = cur.strftime("%Y-%m-%d")
+        slot_label = "午报" if slot == "midday" else "晚报"
+        slot_time = self.midday_time if slot == "midday" else self.evening_time
+
+        queued = self.store.list_events(status="queued_digest", limit=50)
+        selected: list[dict[str, Any]] = []
+        aihot_kept: list[dict[str, Any]] = []
+        other_kept: list[dict[str, Any]] = []
+
+        for ev in reversed(queued):
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            if payload.get("source_kind") == "aihot_items":
+                if int(payload.get("score") or 0) >= self.midday_min_score:
+                    aihot_kept.append(ev)
+            else:
+                other_kept.append(ev)
+
+        aihot_kept.sort(key=lambda e: -int((e.get("payload") or {}).get("score") or 0))
+        aihot_top = aihot_kept[:3]
+        selected = [*other_kept, *aihot_top]
+        if not selected:
+            return None, []
+
+        lines = [f"**Wagtail {slot_label}（{date_str} {slot_time or ''}）**".strip()]
+        if other_kept:
+            o_lines = []
+            for ev in other_kept:
+                item = f"- **{ev['title']}**：{ev['summary']}"
+                if ev.get("url"):
+                    item += f" ({ev['url']})"
+                o_lines.append(item)
+            lines.append("**动态提醒**\n" + "\n".join(o_lines))
+        if aihot_top:
+            a_lines = []
+            for ev in aihot_top:
+                item = f"- **{ev['title']}**：{ev['summary']}"
+                if ev.get("url"):
+                    item += f" ({ev['url']})"
+                a_lines.append(item)
+            lines.append(f"**高分精选（score ≥ {self.midday_min_score}）**\n" + "\n".join(a_lines))
+
+        return "\n\n".join(lines), [ev["id"] for ev in selected]
 
     def build_morning_brief(
         self,
@@ -920,7 +1193,12 @@ class UnifiedWatcher:
         tz = ZoneInfo(self.tz_name)
         cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
         date_str = cur.strftime("%Y-%m-%d")
-        queued = self.store.list_events(status="queued_digest", limit=30)
+        queued = self.store.list_events(status="queued_digest", limit=50)
+        aihot_evs = [ev for ev in queued if (ev.get("payload") or {}).get("source_kind") == "aihot_items"]
+        other_evs = [ev for ev in queued if (ev.get("payload") or {}).get("source_kind") != "aihot_items"]
+        aihot_evs.sort(key=lambda e: -int((e.get("payload") or {}).get("score") or 0))
+        aihot_shown = aihot_evs[:5]
+        # Mark all queued items as consumed by the morning brief so stale low-score items don't pile up
         event_ids = [ev["id"] for ev in queued]
 
         sections = [f"**Wagtail 早报（{date_str} {self.brief_time}）**"]
@@ -928,9 +1206,9 @@ class UnifiedWatcher:
         if calendar_summary:
             sections.append(f"**今日日程**\n{calendar_summary.strip()}")
 
-        if queued:
+        if other_evs:
             ev_lines = []
-            for ev in reversed(queued):
+            for ev in reversed(other_evs):
                 item = f"- **{ev['title']}**：{ev['summary']}"
                 if ev.get("url"):
                     item += f" ({ev['url']})"
@@ -938,6 +1216,15 @@ class UnifiedWatcher:
             sections.append("**雷达汇总**\n" + "\n".join(ev_lines))
         else:
             sections.append("**雷达汇总**\n- 昨夜至今无新增待处理动态。")
+
+        if aihot_shown:
+            a_lines = []
+            for ev in aihot_shown:
+                item = f"- **{ev['title']}**：{ev['summary']}"
+                if ev.get("url"):
+                    item += f" ({ev['url']})"
+                a_lines.append(item)
+            sections.append("**AI 精选**\n" + "\n".join(a_lines))
 
         if self.core_store is not None:
             try:
