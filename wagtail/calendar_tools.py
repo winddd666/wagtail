@@ -332,13 +332,7 @@ class CalendarTools:
         clean_title = (title or "").strip()[:200]
         if not clean_title:
             raise ValueError("日程标题不能为空")
-        cal_name = (calendar or "个人日历").strip()
-        if "课表" in cal_name:
-            raise ValueError("不允许写入只读课表日历，请写入「个人日历」")
-        matches = self._calendars(cal_name)
-        cal_url, resolved_name = matches[0]
-        if "课表" in resolved_name:
-            raise ValueError("不允许写入只读课表日历，请写入「个人日历」")
+        cal_url, resolved_name = self._resolve_writable_calendar(calendar)
 
         now_utc = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         uid = f"wagtail-{uuid.uuid4().hex}@xiaaa.top"
@@ -426,12 +420,8 @@ class CalendarTools:
 
     def _resolve_writable_calendar(self, calendar: str) -> tuple[str, str]:
         cal_name = (calendar or "个人日历").strip()
-        if "课表" in cal_name:
-            raise ValueError("不允许修改或删除只读课表日历，请操作「个人日历」")
         matches = self._calendars(cal_name)
         cal_url, resolved_name = matches[0]
-        if "课表" in resolved_name:
-            raise ValueError("不允许修改或删除只读课表日历，请操作「个人日历」")
         return cal_url, resolved_name
 
     def _update_event(
@@ -574,20 +564,20 @@ class CalendarTools:
                   "min_minutes": Parameter("Minimum slot length in minutes, default 30.", kind="integer", required=False)},
                  self.free_slots, concurrency="shared"),
             Tool("calendar_create_event",
-                 "Create a new event in the owner's personal CalDAV calendar (default '个人日历'; read-only course calendars are blocked).",
+                 "Create a new event in a CalDAV calendar (default '个人日历'; also supports '南大课表' for rescheduling/reminders).",
                  {"title": Parameter("Event title / summary."),
                   "start": Parameter("Start time in ISO format, e.g. '2026-12-07T14:00' or '2026-12-07' for all_day."),
                   "end": Parameter("End time in ISO format, e.g. '2026-12-07T15:30' or '2026-12-08' for all_day."),
-                  "calendar": Parameter("Target writable calendar display name, default '个人日历'.", required=False),
+                  "calendar": Parameter("Target calendar display name, default '个人日历' (e.g. '个人日历' or '南大课表').", required=False),
                   "location": Parameter("Optional event location.", required=False),
                   "description": Parameter("Optional event notes/description.", required=False),
                   "all_day": Parameter("Set true for an all-day event, default false.", kind="boolean", required=False),
                   "reminder_minutes": Parameter("Optional native calendar alarm lead time in minutes before start (e.g. 15 for 15 min before, 0 for at start).", kind="integer", required=False)},
                  self.create_event, concurrency="exclusive"),
             Tool("calendar_update_event",
-                 "Update an existing event in-place by uid in the personal CalDAV calendar (e.g. add/change reminder_minutes, reschedule, edit title/location/description; read-only course calendars are blocked).",
+                 "Update an existing event in-place by uid in a CalDAV calendar (e.g. add/change reminder_minutes, reschedule class, edit title/location/description).",
                  {"uid": Parameter("Event UID returned by calendar_today / calendar_upcoming / calendar_create_event."),
-                  "calendar": Parameter("Target writable calendar display name, default '个人日历'.", required=False),
+                  "calendar": Parameter("Target calendar display name, default '个人日历' (e.g. '个人日历' or '南大课表').", required=False),
                   "title": Parameter("Optional new title.", required=False),
                   "start": Parameter("Optional new ISO start time.", required=False),
                   "end": Parameter("Optional new ISO end time.", required=False),
@@ -597,9 +587,9 @@ class CalendarTools:
                   "reminder_minutes": Parameter("Optional reminder lead time in minutes (>=0 sets/replaces alarm, -1 clears alarm, omit to keep existing).", kind="integer", required=False)},
                  self.update_event, concurrency="exclusive"),
             Tool("calendar_delete_event",
-                 "Delete an existing event by uid from the personal CalDAV calendar (read-only course calendars are blocked).",
+                 "Delete an existing event by uid from a CalDAV calendar (e.g. '个人日历' or '南大课表').",
                  {"uid": Parameter("Event UID to delete."),
-                  "calendar": Parameter("Target writable calendar display name, default '个人日历'.", required=False)},
+                  "calendar": Parameter("Target calendar display name, default '个人日历' (e.g. '个人日历' or '南大课表').", required=False)},
                  self.delete_event, concurrency="exclusive"),
         ]
 
