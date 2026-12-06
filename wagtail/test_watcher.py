@@ -370,6 +370,63 @@ class TestUnifiedWatcher(unittest.TestCase):
             self.assertEqual(len(r3["immediate"]), 1)
             store.close()
 
+    def test_llm_polish_and_fallback_plus_calendar(self) -> None:
+        class _FakeTG:
+            def __init__(self) -> None:
+                self.sent: list[tuple[int, str]] = []
+
+            def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None):
+                self.sent.append((chat_id, text))
+                return {"message_id": len(self.sent)}
+
+        hub = _FakeHub([{"worker_id": "vps-dmit", "online": True, "active_jobs": []}])
+        # 1) Normal LLM polish succeeds and includes calendar text in input
+        captured_prompts: list[str] = []
+
+        def fake_chat_ok(messages, tools=None):
+            captured_prompts.append(messages[-1]["content"])
+            return {"role": "assistant", "content": "✨ 精炼早报：今天 10:00 有操作系统课，集群全员在线。"}
+
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(hub=hub, state_dir=td, chat_fn=fake_chat_ok)  # type: ignore[arg-type]
+            api = _FakeTG()
+            bot = WagtailTelegramBot(
+                api,
+                brain,
+                allowed_user_ids={1001},
+                enable_watcher=True,
+                polish_notifications=True,
+                calendar_summary_fn=lambda: "- 10:00-11:50 操作系统 @ 仙Ⅱ-301",
+            )  # type: ignore[arg-type]
+            try:
+                res = bot.tick_watcher(now_ts=1000.0, now_dt=dt.datetime(2026, 12, 6, 9, 0, tzinfo=SH_TZ))
+                self.assertTrue(res["sent_brief"])
+                self.assertIn("操作系统", captured_prompts[0])
+                self.assertIn("精炼早报", api.sent[-1][1])
+            finally:
+                brain.close()
+
+        # 2) LLM raises 429 -> seamlessly falls back to raw 0-LLM brief
+        def fake_chat_429(messages, tools=None):
+            raise RuntimeError("HTTP 429 Billing daily count exceeded")
+
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(hub=hub, state_dir=td, chat_fn=fake_chat_429)  # type: ignore[arg-type]
+            api = _FakeTG()
+            bot = WagtailTelegramBot(
+                api,
+                brain,
+                allowed_user_ids={1001},
+                enable_watcher=True,
+                polish_notifications=True,
+            )  # type: ignore[arg-type]
+            try:
+                res = bot.tick_watcher(now_ts=1000.0, now_dt=dt.datetime(2026, 12, 6, 9, 0, tzinfo=SH_TZ))
+                self.assertTrue(res["sent_brief"])
+                self.assertIn("Wagtail 早报", api.sent[-1][1])
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

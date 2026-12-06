@@ -140,6 +140,36 @@ class WagtailBrain:
         fn = self._resolve_chat_fn(tier=tier)
         return fn(messages, tools=schemas)
 
+    def polish_notification(self, raw_text: str, *, kind: str = "alert") -> str:
+        """Pass a 0-LLM alert/brief through one lightweight resident-LLM polish step; fallback to raw_text on any error."""
+        text = (raw_text or "").strip()
+        if not text:
+            return text
+        prompt_map = {
+            "alert": "下面是一条 0-LLM 雷达捕获的即时事件原文。请用极简、自然的中文重新组织成易读短提醒（合并同类项、突出行动点），严禁编造任何未出现的数字/时间/链接，必须保留所有关键 URL。",
+            "morning": "下面是一份 0-LLM 拼接的 09:00 早报原文。请整理成一份清爽、有重点的中文早报（保留全部课程时间/地点、活跃会话和关键链接，去掉机械措辞，控制在 12 行以内），严禁编造事实。",
+            "midday": "下面是一份 0-LLM 拼接的 12:30 午报增量原文。请精炼成 3–6 行高信号中文简报，保留原文关键链接，严禁编造事实。",
+            "evening": "下面是一份 0-LLM 拼接的 18:30 晚报增量原文。请精炼成 3–6 行高信号中文简报，保留原文关键链接，严禁编造事实。",
+        }
+        sys_parts = [
+            "你是个人助手 Wagtail 的消息编辑。原则：简洁克制、不唠叨、只基于提供的原文改写、绝不编造事实或丢弃链接。"
+        ]
+        if self.extra_system_prompt:
+            sys_parts.append(self.extra_system_prompt)
+        always_rules = self.core.load_always_rules_block()
+        if always_rules:
+            sys_parts.append(always_rules)
+        msgs = [
+            {"role": "system", "content": "\n\n".join(sys_parts)},
+            {"role": "user", "content": f"{prompt_map.get(kind, prompt_map['alert'])}\n\n---\n{text}"},
+        ]
+        try:
+            resp = self._call_model(msgs, None, tier="resident")
+            polished = str(resp.get("content") or "").strip()
+            return polished if polished else text
+        except Exception:
+            return text
+
     def turn(self, session_id: str, user_text: str, *, tier: str = "resident") -> BrainReply:
         eff_tier = tier
         eff_text = user_text

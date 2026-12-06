@@ -317,6 +317,8 @@ class WagtailTelegramBot:
         enable_watcher: bool = False,
         watcher_tick_s: float = 60.0,
         notify_chat_ids: set[int] | None = None,
+        polish_notifications: bool = True,
+        calendar_summary_fn=None,
     ):
         if not allowed_user_ids:
             raise ValueError("allowed_user_ids must contain at least one owner user ID")
@@ -327,6 +329,8 @@ class WagtailTelegramBot:
         self.session_prefix = session_prefix
         self.enable_watcher = bool(enable_watcher)
         self.watcher_tick_s = max(10.0, float(watcher_tick_s))
+        self.polish_notifications = bool(polish_notifications)
+        self._calendar_summary_fn = calendar_summary_fn
         self._chat_session_epoch: dict[int, int] = {}
         self._watcher_stop = threading.Event()
 
@@ -434,7 +438,10 @@ class WagtailTelegramBot:
             return True
 
         if text in ("/brief", "/digest"):
-            brief, _ = self.brain.watcher.build_morning_brief()
+            cal_text = self._fetch_today_calendar_summary()
+            brief, _ = self.brain.watcher.build_morning_brief(calendar_summary=cal_text)
+            if self.polish_notifications:
+                brief = self.brain.polish_notification(brief, kind="morning")
             self._send_reply(chat_id, brief)
             return True
 
@@ -525,6 +532,25 @@ class WagtailTelegramBot:
         while not stop_event.wait(4.0):
             self.api.send_chat_action(chat_id, "typing")
 
+    def _fetch_today_calendar_summary(self) -> str | None:
+        if self._calendar_summary_fn is not None:
+            try:
+                out = self._calendar_summary_fn()
+                return str(out).strip() if out else None
+            except Exception:
+                return None
+        try:
+            from .calendar_tools import configured_calendar_tools
+
+            ctools = configured_calendar_tools()
+            for tool in ctools:
+                if tool.name == "calendar_today":
+                    raw = tool.handler()
+                    return str(raw).strip() if raw else None
+        except Exception:
+            return None
+        return None
+
     def tick_watcher(self, *, now_ts: float | None = None, now_dt=None) -> dict:
         """Execute one passive watcher tick + morning/midday/evening brief checks."""
         watcher = self.brain.watcher
@@ -533,6 +559,8 @@ class WagtailTelegramBot:
         sent_immediate = 0
         if immediate:
             alert_text = watcher.format_immediate_alert(immediate)
+            if self.polish_notifications:
+                alert_text = self.brain.polish_notification(alert_text, kind="alert")
             for cid in sorted(self.notify_chat_ids):
                 self._send_reply(cid, alert_text)
             watcher.store.mark_events_sent([e["id"] for e in immediate])
@@ -540,8 +568,11 @@ class WagtailTelegramBot:
 
         sent_slots: list[str] = []
         for slot, today in watcher.due_brief_slots(now_dt=now_dt):
-            brief_text, ev_ids = watcher.build_brief(slot, now_dt=now_dt)
+            cal_text = self._fetch_today_calendar_summary() if slot == "morning" else None
+            brief_text, ev_ids = watcher.build_brief(slot, now_dt=now_dt, calendar_summary=cal_text)
             if brief_text:
+                if self.polish_notifications:
+                    brief_text = self.brain.polish_notification(brief_text, kind=slot)
                 for cid in sorted(self.notify_chat_ids):
                     self._send_reply(cid, brief_text)
                 watcher.store.mark_events_sent(ev_ids)
@@ -636,6 +667,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--midday-min-score", type=int, default=int(os.environ.get("WAGTAIL_MIDDAY_MIN_SCORE", "82")))
     parser.add_argument("--quiet-start", default=os.environ.get("WAGTAIL_QUIET_START", "23:30"))
     parser.add_argument("--quiet-end", default=os.environ.get("WAGTAIL_QUIET_END", "08:00"))
+    parser.add_argument(
+        "--no-llm-polish",
+        action="store_true",
+        help="Send raw 0-LLM watcher alerts/briefs without resident LLM polishing",
+    )
     args = parser.parse_args(argv)
 
     token = (
@@ -688,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
         allowed_user_ids=allowed,
         enable_watcher=args.enable_watcher,
         watcher_tick_s=args.watcher_tick_s,
+        polish_notifications=not args.no_llm_polish,
     )
     try:
         bot.run_forever()
