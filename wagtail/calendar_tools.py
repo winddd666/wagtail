@@ -1,4 +1,4 @@
-"""On-demand, read-only calendar access for the Brain and MCP gateway."""
+"""On-demand CalDAV calendar access (read + safe personal-calendar event creation) for the Brain and MCP gateway."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
@@ -66,16 +67,19 @@ class CalendarTools:
         self.credential_file = credential_file
         self.tz = tz
 
-    def _request(self, method: str, url: str, depth: str, body: bytes) -> ET.Element:
+    def _auth_header(self) -> str:
         credentials = netrc.netrc(self.credential_file).authenticators(self.url.hostname)
         if not credentials:
             raise ValueError("CalDAV 凭据未配置")
         username, _, password = credentials
         basic = base64.b64encode(f"{username}:{password}".encode()).decode()
+        return f"Basic {basic}"
+
+    def _request(self, method: str, url: str, depth: str, body: bytes) -> ET.Element:
         req = urllib.request.Request(url, body, {
             "Depth": depth,
             "Content-Type": "application/xml; charset=utf-8",
-            "Authorization": f"Basic {basic}",
+            "Authorization": self._auth_header(),
         }, method=method)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         with opener.open(req, timeout=5) as response:
@@ -88,6 +92,18 @@ class CalendarTools:
         if root.tag != DAV + "multistatus":
             raise ValueError("CalDAV 返回了无法识别的查询结果")
         return root
+
+    def _put_ics(self, url: str, ics_bytes: bytes) -> int:
+        req = urllib.request.Request(url, ics_bytes, {
+            "Content-Type": "text/calendar; charset=utf-8",
+            "If-None-Match": "*",
+            "Authorization": self._auth_header(),
+        }, method="PUT")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(req, timeout=8) as response:
+            if response.status not in (200, 201, 204):
+                raise ValueError(f"CalDAV 写入未成功（HTTP {response.status}）")
+            return int(response.status)
 
     def _calendars(self, name: str | None) -> list[tuple[str, str]]:
         root = self._request("PROPFIND", self.home, "1", DISCOVER)
@@ -167,7 +183,10 @@ class CalendarTools:
             return f"错误：CalDAV 请求失败（HTTP {error.code}）。"
         except ImportError:
             return "错误：日历模块缺少 icalendar 或 recurring-ical-events 依赖。"
-        except (ValueError, KeyError, TypeError, OverflowError, ET.ParseError):
+        except ValueError as error:
+            msg = str(error).strip()
+            return f"错误：{msg}" if msg else "错误：无法处理日历请求，请检查参数或日历数据。"
+        except (KeyError, TypeError, OverflowError, ET.ParseError):
             return "错误：无法读取完整日程，请检查查询参数或日历数据。"
         except OSError:
             return "错误：无法连接到 CalDAV 或读取日历凭据。"
@@ -224,6 +243,106 @@ class CalendarTools:
                    end_time: str = "22:00", min_minutes: int = 30) -> str:
         return self._run(self._free, date, start_time, end_time, min_minutes)
 
+    @staticmethod
+    def _escape_ics_text(text: str) -> str:
+        return (
+            (text or "")
+            .replace("\\", "\\\\")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\n", "\\n")
+            .replace(";", "\\;")
+            .replace(",", "\\,")
+        )
+
+    def _create_event(
+        self,
+        title: str,
+        start: str,
+        end: str,
+        calendar: str = "个人日历",
+        location: str = "",
+        description: str = "",
+        all_day: bool = False,
+    ) -> dict:
+        clean_title = (title or "").strip()[:200]
+        if not clean_title:
+            raise ValueError("日程标题不能为空")
+        cal_name = (calendar or "个人日历").strip()
+        if "课表" in cal_name:
+            raise ValueError("不允许写入只读课表日历，请写入「个人日历」")
+        matches = self._calendars(cal_name)
+        cal_url, resolved_name = matches[0]
+        if "课表" in resolved_name:
+            raise ValueError("不允许写入只读课表日历，请写入「个人日历」")
+
+        now_utc = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        uid = f"wagtail-{uuid.uuid4().hex}@xiaaa.top"
+
+        if all_day:
+            s_day = date.fromisoformat(start.strip()[:10])
+            e_day = date.fromisoformat(end.strip()[:10]) if end and end.strip() else (s_day + timedelta(days=1))
+            if e_day <= s_day:
+                e_day = s_day + timedelta(days=1)
+            dt_lines = [
+                f"DTSTART;VALUE=DATE:{s_day.strftime('%Y%m%d')}",
+                f"DTEND;VALUE=DATE:{e_day.strftime('%Y%m%d')}",
+            ]
+            start_out, end_out = s_day.isoformat(), e_day.isoformat()
+        else:
+            s_dt = self._local(datetime.fromisoformat(start.strip()))
+            e_dt = self._local(datetime.fromisoformat(end.strip()))
+            if e_dt <= s_dt:
+                raise ValueError("结束时间必须晚于开始时间")
+            dt_lines = [
+                f"DTSTART:{s_dt.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
+                f"DTEND:{e_dt.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
+            ]
+            start_out, end_out = s_dt.isoformat(), e_dt.isoformat()
+
+        ics_lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//Wagtail//CalDAV//CN",
+            "BEGIN:VEVENT",
+            f"UID:{uid}",
+            f"DTSTAMP:{now_utc}",
+            *dt_lines,
+            f"SUMMARY:{self._escape_ics_text(clean_title)}",
+        ]
+        if location and location.strip():
+            ics_lines.append(f"LOCATION:{self._escape_ics_text(location.strip()[:200])}")
+        if description and description.strip():
+            ics_lines.append(f"DESCRIPTION:{self._escape_ics_text(description.strip()[:1000])}")
+        ics_lines.extend(["END:VEVENT", "END:VCALENDAR", ""])
+        ics_bytes = "\r\n".join(ics_lines).encode("utf-8")
+
+        event_url = cal_url.rstrip("/") + f"/{uid}.ics"
+        status = self._put_ics(event_url, ics_bytes)
+        return {
+            "ok": True,
+            "status": status,
+            "uid": uid,
+            "calendar": resolved_name,
+            "title": clean_title,
+            "start": start_out,
+            "end": end_out,
+            "location": (location or "").strip()[:200],
+            "all_day": bool(all_day),
+        }
+
+    def create_event(
+        self,
+        title: str,
+        start: str,
+        end: str,
+        calendar: str = "个人日历",
+        location: str = "",
+        description: str = "",
+        all_day: bool = False,
+    ) -> str:
+        return self._run(self._create_event, title, start, end, calendar, location, description, all_day)
+
     def tools(self) -> list[Tool]:
         calendar = Parameter("Optional exact calendar display name. Omit to read all calendars.", required=False)
         return [
@@ -238,6 +357,16 @@ class CalendarTools:
                   "end_time": Parameter("Local end HH:MM, default 22:00.", required=False),
                   "min_minutes": Parameter("Minimum slot length in minutes, default 30.", kind="integer", required=False)},
                  self.free_slots, concurrency="shared"),
+            Tool("calendar_create_event",
+                 "Create a new event in the owner's personal CalDAV calendar (default '个人日历'; read-only course calendars are blocked).",
+                 {"title": Parameter("Event title / summary."),
+                  "start": Parameter("Start time in ISO format, e.g. '2026-12-07T14:00' or '2026-12-07' for all_day."),
+                  "end": Parameter("End time in ISO format, e.g. '2026-12-07T15:30' or '2026-12-08' for all_day."),
+                  "calendar": Parameter("Target writable calendar display name, default '个人日历'.", required=False),
+                  "location": Parameter("Optional event location.", required=False),
+                  "description": Parameter("Optional event notes/description.", required=False),
+                  "all_day": Parameter("Set true for an all-day event, default false.", kind="boolean", required=False)},
+                 self.create_event, concurrency="exclusive"),
         ]
 
 
