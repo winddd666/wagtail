@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 from zoneinfo import ZoneInfo
 
 from tool_registry import Parameter, Tool
@@ -31,6 +32,10 @@ QUERY = """<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:cald
 <d:prop><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR">
 <c:comp-filter name="VEVENT"><c:time-range start="{start}" end="{end}"/></c:comp-filter>
 </c:comp-filter></c:filter></c:calendar-query>"""
+QUERY_BY_UID = """<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+<d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR">
+<c:comp-filter name="VEVENT"><c:prop-filter name="UID"><c:text-match collation="i;octet">{uid}</c:text-match></c:prop-filter></c:comp-filter>
+</c:comp-filter></c:filter></c:calendar-query>"""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -47,9 +52,12 @@ class CalendarEvent:
     location: str
     all_day: bool
     busy: bool
+    uid: str = ""
+    reminders: tuple[str, ...] = ()
 
     def details(self) -> dict:
-        return {
+        out = {
+            "uid": self.uid,
             "calendar": self.calendar,
             "title": self.title,
             "location": self.location,
@@ -57,7 +65,9 @@ class CalendarEvent:
             "end": (self.end.date() if self.all_day else self.end).isoformat(),
             "all_day": self.all_day,
             "busy": self.busy,
+            "reminders": list(self.reminders),
         }
+        return out
 
 
 class CalendarTools:
@@ -93,17 +103,54 @@ class CalendarTools:
             raise ValueError("CalDAV 返回了无法识别的查询结果")
         return root
 
-    def _put_ics(self, url: str, ics_bytes: bytes) -> int:
-        req = urllib.request.Request(url, ics_bytes, {
+    def _put_ics(
+        self,
+        url: str,
+        ics_bytes: bytes,
+        *,
+        if_none_match: bool = True,
+        if_match: str | None = None,
+    ) -> int:
+        headers = {
             "Content-Type": "text/calendar; charset=utf-8",
-            "If-None-Match": "*",
             "Authorization": self._auth_header(),
-        }, method="PUT")
+        }
+        if if_match:
+            headers["If-Match"] = if_match
+        elif if_none_match:
+            headers["If-None-Match"] = "*"
+        req = urllib.request.Request(url, ics_bytes, headers, method="PUT")
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         with opener.open(req, timeout=8) as response:
             if response.status not in (200, 201, 204):
                 raise ValueError(f"CalDAV 写入未成功（HTTP {response.status}）")
             return int(response.status)
+
+    def _delete_ics(self, url: str, *, if_match: str | None = None) -> int:
+        headers = {"Authorization": self._auth_header()}
+        if if_match:
+            headers["If-Match"] = if_match
+        req = urllib.request.Request(url, None, headers, method="DELETE")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(req, timeout=8) as response:
+            if response.status not in (200, 204):
+                raise ValueError(f"CalDAV 删除未成功（HTTP {response.status}）")
+            return int(response.status)
+
+    def _find_event_by_uid(self, cal_url: str, uid: str) -> tuple[str, str | None, str]:
+        body = QUERY_BY_UID.format(uid=xml_escape(uid)).encode("utf-8")
+        reply = self._request("REPORT", cal_url, "1", body)
+        for response in reply.findall(DAV + "response"):
+            href = response.findtext(DAV + "href")
+            data = response.findtext(f"{DAV}propstat/{DAV}prop/{CALDAV}calendar-data")
+            if not href or not data:
+                continue
+            resolved = urllib.parse.urlsplit(urllib.parse.urljoin(self.home, href))
+            if (resolved.scheme, resolved.netloc) != (self.url.scheme, self.url.netloc):
+                continue
+            etag = response.findtext(f"{DAV}propstat/{DAV}prop/{DAV}getetag")
+            return resolved.geturl(), (etag.strip() if etag else None), data
+        raise ValueError(f"未在目标日历中找到 UID={uid} 的日程")
 
     def _calendars(self, name: str | None) -> list[tuple[str, str]]:
         root = self._request("PROPFIND", self.home, "1", DISCOVER)
@@ -158,6 +205,19 @@ class CalendarTools:
                 if data is None:
                     raise ValueError("CalDAV 返回了不完整的日程，无法可靠判断空档")
                 source = icalendar.Calendar.from_ical(data)
+                uid_alarms: dict[str, tuple[str, ...]] = {}
+                for comp in source.walk("VEVENT"):
+                    comp_uid = str(comp.get("UID", ""))
+                    if not comp_uid:
+                        continue
+                    triggers: list[str] = []
+                    for sub in comp.subcomponents:
+                        if getattr(sub, "name", "") == "VALARM":
+                            trig = sub.get("TRIGGER")
+                            if trig is not None:
+                                triggers.append(trig.to_ical().decode("utf-8", errors="ignore"))
+                    if triggers:
+                        uid_alarms[comp_uid] = tuple(triggers)
                 for event in recurring_ical_events.of(source).between(scan_start, scan_end):
                     if str(event.get("STATUS", "")) == "CANCELLED":
                         continue
@@ -168,10 +228,13 @@ class CalendarTools:
                     if all_day and finishes == begins:
                         finishes += timedelta(days=1)
                     if (begins < end and finishes > start) or start <= begins == finishes < end:
+                        ev_uid = str(event.get("UID", ""))
                         events.append(CalendarEvent(
                             begins, finishes, title, str(event.get("SUMMARY", ""))[:200],
                             str(event.get("LOCATION", ""))[:200], all_day,
                             str(event.get("TRANSP", "")) != "TRANSPARENT",
+                            uid=ev_uid,
+                            reminders=uid_alarms.get(ev_uid, ()),
                         ))
         events.sort(key=lambda event: (event.start, event.end, event.calendar, event.title))
         return [title for _, title in calendars], events
@@ -361,12 +424,147 @@ class CalendarTools:
             self._create_event, title, start, end, calendar, location, description, all_day, reminder_minutes
         )
 
+    def _resolve_writable_calendar(self, calendar: str) -> tuple[str, str]:
+        cal_name = (calendar or "个人日历").strip()
+        if "课表" in cal_name:
+            raise ValueError("不允许修改或删除只读课表日历，请操作「个人日历」")
+        matches = self._calendars(cal_name)
+        cal_url, resolved_name = matches[0]
+        if "课表" in resolved_name:
+            raise ValueError("不允许修改或删除只读课表日历，请操作「个人日历」")
+        return cal_url, resolved_name
+
+    def _update_event(
+        self,
+        uid: str,
+        calendar: str = "个人日历",
+        title: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        location: str | None = None,
+        description: str | None = None,
+        all_day: bool | None = None,
+        reminder_minutes: int | None = None,
+    ) -> dict:
+        import icalendar
+
+        clean_uid = (uid or "").strip()
+        if not clean_uid:
+            raise ValueError("必须提供日程的 uid")
+        cal_url, resolved_name = self._resolve_writable_calendar(calendar)
+        event_url, etag, ics_text = self._find_event_by_uid(cal_url, clean_uid)
+
+        cal = icalendar.Calendar.from_ical(ics_text)
+        vevent = next((c for c in cal.walk("VEVENT") if str(c.get("UID", "")) == clean_uid), None)
+        if vevent is None:
+            vevent = next(iter(cal.walk("VEVENT")), None)
+        if vevent is None:
+            raise ValueError("原日程缺少 VEVENT 内容")
+
+        if title is not None:
+            clean_title = title.strip()[:200]
+            if not clean_title:
+                raise ValueError("日程标题不能为空")
+            vevent["SUMMARY"] = clean_title
+        if location is not None:
+            if location.strip():
+                vevent["LOCATION"] = location.strip()[:200]
+            elif "LOCATION" in vevent:
+                del vevent["LOCATION"]
+        if description is not None:
+            if description.strip():
+                vevent["DESCRIPTION"] = description.strip()[:1000]
+            elif "DESCRIPTION" in vevent:
+                del vevent["DESCRIPTION"]
+
+        if start is not None or end is not None or all_day is not None:
+            cur_initial = vevent.decoded("DTSTART")
+            cur_end_val = vevent.decoded("DTEND")
+            use_all_day = (not isinstance(cur_initial, datetime)) if all_day is None else bool(all_day)
+            if use_all_day:
+                s_day = date.fromisoformat(start.strip()[:10]) if start else (cur_initial.date() if isinstance(cur_initial, datetime) else cur_initial)
+                e_day = date.fromisoformat(end.strip()[:10]) if end else (cur_end_val.date() if isinstance(cur_end_val, datetime) else cur_end_val)
+                if e_day <= s_day:
+                    e_day = s_day + timedelta(days=1)
+                vevent.pop("DTSTART", None)
+                vevent.pop("DTEND", None)
+                vevent.add("DTSTART", s_day)
+                vevent.add("DTEND", e_day)
+            else:
+                s_dt = self._local(datetime.fromisoformat(start.strip())) if start else self._local(cur_initial)
+                e_dt = self._local(datetime.fromisoformat(end.strip())) if end else self._local(cur_end_val)
+                if e_dt <= s_dt:
+                    raise ValueError("结束时间必须晚于开始时间")
+                vevent.pop("DTSTART", None)
+                vevent.pop("DTEND", None)
+                vevent.add("DTSTART", s_dt.astimezone(timezone.utc))
+                vevent.add("DTEND", e_dt.astimezone(timezone.utc))
+
+        if reminder_minutes is not None:
+            rem = int(reminder_minutes)
+            if rem < -1 or rem > 10080:
+                raise ValueError("reminder_minutes 必须在 -1（清除提醒）到 10080 之间")
+            vevent.subcomponents = [s for s in vevent.subcomponents if getattr(s, "name", "") != "VALARM"]
+            if rem >= 0:
+                alarm = icalendar.Alarm()
+                alarm.add("ACTION", "DISPLAY")
+                alarm.add("TRIGGER", timedelta(minutes=-rem))
+                alarm.add("DESCRIPTION", str(vevent.get("SUMMARY", "日程提醒"))[:200])
+                vevent.add_component(alarm)
+
+        vevent.pop("DTSTAMP", None)
+        vevent.add("DTSTAMP", datetime.now(timezone.utc))
+        updated_bytes = cal.to_ical()
+        status = self._put_ics(event_url, updated_bytes, if_none_match=False, if_match=etag)
+
+        reminders_now = [
+            s.get("TRIGGER").to_ical().decode("utf-8", errors="ignore")
+            for s in vevent.subcomponents
+            if getattr(s, "name", "") == "VALARM" and s.get("TRIGGER") is not None
+        ]
+        return {
+            "ok": True,
+            "status": status,
+            "uid": clean_uid,
+            "calendar": resolved_name,
+            "title": str(vevent.get("SUMMARY", "")),
+            "reminders": reminders_now,
+        }
+
+    def update_event(
+        self,
+        uid: str,
+        calendar: str = "个人日历",
+        title: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        location: str | None = None,
+        description: str | None = None,
+        all_day: bool | None = None,
+        reminder_minutes: int | None = None,
+    ) -> str:
+        return self._run(
+            self._update_event, uid, calendar, title, start, end, location, description, all_day, reminder_minutes
+        )
+
+    def _delete_event(self, uid: str, calendar: str = "个人日历") -> dict:
+        clean_uid = (uid or "").strip()
+        if not clean_uid:
+            raise ValueError("必须提供日程的 uid")
+        cal_url, resolved_name = self._resolve_writable_calendar(calendar)
+        event_url, etag, _ = self._find_event_by_uid(cal_url, clean_uid)
+        status = self._delete_ics(event_url, if_match=etag)
+        return {"ok": True, "status": status, "deleted": True, "uid": clean_uid, "calendar": resolved_name}
+
+    def delete_event(self, uid: str, calendar: str = "个人日历") -> str:
+        return self._run(self._delete_event, uid, calendar)
+
     def tools(self) -> list[Tool]:
         calendar = Parameter("Optional exact calendar display name. Omit to read all calendars.", required=False)
         return [
-            Tool("calendar_today", "Read today's real CalDAV events in the owner's timezone.",
+            Tool("calendar_today", "Read today's real CalDAV events (including uid and reminders) in the owner's timezone.",
                  {"calendar": calendar}, self.today, concurrency="shared"),
-            Tool("calendar_upcoming", "Read real CalDAV events from now through the next 1 to 31 days.",
+            Tool("calendar_upcoming", "Read real CalDAV events (including uid and reminders) from now through the next 1 to 31 days.",
                  {"days": Parameter("Number of days, default 7.", kind="integer", required=False),
                   "calendar": calendar}, self.upcoming, concurrency="shared"),
             Tool("calendar_free_slots", "Find free time in all CalDAV calendars on a local date.",
@@ -386,6 +584,23 @@ class CalendarTools:
                   "all_day": Parameter("Set true for an all-day event, default false.", kind="boolean", required=False),
                   "reminder_minutes": Parameter("Optional native calendar alarm lead time in minutes before start (e.g. 15 for 15 min before, 0 for at start).", kind="integer", required=False)},
                  self.create_event, concurrency="exclusive"),
+            Tool("calendar_update_event",
+                 "Update an existing event in-place by uid in the personal CalDAV calendar (e.g. add/change reminder_minutes, reschedule, edit title/location/description; read-only course calendars are blocked).",
+                 {"uid": Parameter("Event UID returned by calendar_today / calendar_upcoming / calendar_create_event."),
+                  "calendar": Parameter("Target writable calendar display name, default '个人日历'.", required=False),
+                  "title": Parameter("Optional new title.", required=False),
+                  "start": Parameter("Optional new ISO start time.", required=False),
+                  "end": Parameter("Optional new ISO end time.", required=False),
+                  "location": Parameter("Optional new location (empty string clears it).", required=False),
+                  "description": Parameter("Optional new description (empty string clears it).", required=False),
+                  "all_day": Parameter("Optional toggle for all-day event.", kind="boolean", required=False),
+                  "reminder_minutes": Parameter("Optional reminder lead time in minutes (>=0 sets/replaces alarm, -1 clears alarm, omit to keep existing).", kind="integer", required=False)},
+                 self.update_event, concurrency="exclusive"),
+            Tool("calendar_delete_event",
+                 "Delete an existing event by uid from the personal CalDAV calendar (read-only course calendars are blocked).",
+                 {"uid": Parameter("Event UID to delete."),
+                  "calendar": Parameter("Target writable calendar display name, default '个人日历'.", required=False)},
+                 self.delete_event, concurrency="exclusive"),
         ]
 
 
