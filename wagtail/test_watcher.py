@@ -133,7 +133,7 @@ class TestUnifiedWatcher(unittest.TestCase):
             self.assertTrue(due_9am)
             brief, ev_ids = watcher.build_morning_brief(now_dt=dt.datetime(2026, 12, 7, 9, 0, tzinfo=SH_TZ))
             self.assertEqual(len(ev_ids), 1)
-            self.assertIn("Wagtail 早报（2026-12-07 09:00）", brief)
+            self.assertIn("Wagtail 早报（2026-12-07 周一 09:00）", brief)
             self.assertIn("nju-beast", brief)
             store.mark_events_sent(ev_ids)
             store.set_meta("last_morning_brief_date", today)
@@ -657,6 +657,78 @@ class TestUnifiedWatcher(unittest.TestCase):
                 self.assertIn("静音", api.sent[2][1])
             finally:
                 brain.close()
+
+    def test_brief_includes_exact_chinese_weekday(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, tz_name="Asia/Shanghai")
+            try:
+                # 2026-12-07 is Monday (周一)
+                text, _ = w.build_morning_brief(now_dt=dt.datetime(2026, 12, 7, 9, 0, tzinfo=SH_TZ))
+                self.assertIn("2026-12-07 周一", text)
+            finally:
+                st.close()
+
+    def test_multi_recipient_partial_failure_does_not_duplicate_delivery(self) -> None:
+        class _PartialFailTG:
+            def __init__(self) -> None:
+                self.fail_b = True
+                self.delivered: list[int] = []
+
+            def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None):
+                if chat_id == 2002 and self.fail_b:
+                    raise RuntimeError("chat B transient error")
+                self.delivered.append(chat_id)
+                return {"message_id": len(self.delivered)}
+
+        hub = _FakeHub([{"worker_id": "w1", "online": True, "active_jobs": []}])
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(hub=hub, state_dir=td, chat_fn=lambda m, tools=None: {"role": "assistant", "content": "ok"})  # type: ignore[arg-type]
+            api = _PartialFailTG()
+            bot = WagtailTelegramBot(
+                api, brain, allowed_user_ids={1001, 2002}, notify_chat_ids={1001, 2002},
+                enable_watcher=True, polish_notifications=False,
+            )  # type: ignore[arg-type]
+            try:
+                brain.watcher.mark_brief_sent("morning", "2026-12-07")
+                brain.watcher.mark_brief_sent("midday", "2026-12-07")
+                brain.watch_store.upsert_rule(
+                    rule_id="m1", kind="cluster_workers", name="M1", config={}, interval_s=60, cooldown_s=60, priority="urgent"
+                )
+                bot.tick_watcher(now_ts=1000.0, now_dt=daytime)
+                hub.workers = [{"worker_id": "w1", "online": False, "active_jobs": []}]
+                bot.tick_watcher(now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(api.delivered, [1001])
+                api.fail_b = False
+                bot.tick_watcher(now_ts=1120.0, now_dt=daytime)
+                # Must be [1001, 2002], never [1001, 1001, 2002]
+                self.assertEqual(api.delivered, [1001, 2002])
+            finally:
+                brain.close()
+
+    def test_worker_recovery_reports_job_finished_during_offline(self) -> None:
+        hub = _FakeHub([{"worker_id": "w1", "online": True, "active_jobs": ["job-x"]}])
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, hub=hub)
+            try:
+                st.upsert_rule(
+                    rule_id="rec", kind="cluster_workers", name="Rec", config={},
+                    interval_s=60, cooldown_s=60, priority="urgent", confirm_failures=3,
+                )
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                hub.workers = [{"worker_id": "w1", "online": False, "active_jobs": []}]
+                r1 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(r1["immediate"], [])
+                # Worker reconnects and job-x is gone -> must emit post-recovery job_done notice
+                hub.workers = [{"worker_id": "w1", "online": True, "active_jobs": []}]
+                r2 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(len(r2["immediate"]), 1)
+                self.assertTrue(r2["immediate"][0]["payload"].get("recovered_from_offline"))
+            finally:
+                st.close()
 
 
 if __name__ == "__main__":

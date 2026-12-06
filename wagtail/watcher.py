@@ -857,20 +857,27 @@ class UnifiedWatcher:
                             "payload": {"worker_id": wid, "online": True},
                         }
                     )
-            # Only report job completion when the worker stayed online across both snapshots.
-            if old_online and cur_online:
+            # Report job completion: normal finish if stayed online; post-recovery notice if gone after reconnect.
+            if cur_online and old_jobs:
                 cur_jobs_set = set(cur.get("active_jobs") or [])
                 finished = sorted(set(old_jobs) - cur_jobs_set)
                 for jid in finished:
+                    if old_online:
+                        title = f"[集群] {wid} 后台任务结束"
+                        summary = f"任务 {jid} 已从 active_jobs 结束（可用 remote_job_status 查终态）"
+                    else:
+                        title = f"[集群] {wid} 恢复后原任务已结束"
+                        summary = f"节点恢复上线后，原任务 {jid} 已不在 active_jobs（可能于离线期间结束，可用 remote_job_status 核实终态）"
                     events.append(
                         {
                             "dedup_key": f"worker:{wid}:job_done:{jid}",
-                            "title": f"[集群] {wid} 后台任务结束",
-                            "summary": f"任务 {jid} 已从 active_jobs 结束（可用 remote_job_status 查终态）",
+                            "title": title,
+                            "summary": summary,
                             "url": None,
                             "payload": {
                                 "worker_id": wid,
                                 "job_id": jid,
+                                "recovered_from_offline": not old_online,
                                 "investigate": bool(rule.get("investigate_on_alert")),
                             },
                         }
@@ -1265,7 +1272,8 @@ class UnifiedWatcher:
 
         tz = ZoneInfo(self.tz_name)
         cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
-        date_str = cur.strftime("%Y-%m-%d")
+        weekday_cn = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[cur.weekday()]
+        date_str = f"{cur.strftime('%Y-%m-%d')} {weekday_cn}"
         slot_label = "午报" if slot == "midday" else "晚报"
         slot_time = self.midday_time if slot == "midday" else self.evening_time
 
@@ -1316,7 +1324,8 @@ class UnifiedWatcher:
     ) -> tuple[str, list[str]]:
         tz = ZoneInfo(self.tz_name)
         cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
-        date_str = cur.strftime("%Y-%m-%d")
+        weekday_cn = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[cur.weekday()]
+        date_str = f"{cur.strftime('%Y-%m-%d')} {weekday_cn}"
         queued = self.store.list_events(status="queued_digest", limit=50)
         aihot_evs = [ev for ev in queued if (ev.get("payload") or {}).get("source_kind") == "aihot_items"]
         other_evs = [ev for ev in queued if (ev.get("payload") or {}).get("source_kind") != "aihot_items"]

@@ -304,6 +304,25 @@ class TelegramAPI:
         except Exception:
             pass
 
+    def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
+        try:
+            self._call("setMyCommands", {"commands": commands}, timeout_s=10.0)
+            return True
+        except Exception:
+            return False
+
+
+DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "watch", "description": "查看后台 0-LLM 雷达规则"},
+    {"command": "brief", "description": "预览早报（支持 midday / evening）"},
+    {"command": "drill", "description": "五机只读体检与运维会诊"},
+    {"command": "sessions", "description": "查看活跃工作会话"},
+    {"command": "think", "description": "单轮升级聪明档模型思考"},
+    {"command": "status", "description": "查看当前模型与会话状态"},
+    {"command": "new", "description": "清空当前短对话上下文"},
+    {"command": "help", "description": "查看可用命令与说明"},
+]
+
 
 class WagtailTelegramBot:
     """Connects Telegram updates to ``WagtailBrain`` with strict owner allowlist & HITL buttons."""
@@ -476,8 +495,11 @@ class WagtailTelegramBot:
                 chat_id,
                 "Wagtail 常驻大脑已就绪。\n"
                 "可用命令：\n"
-                "- 直接发消息：日常常驻模型（Qwen3.8-Flash）\n"
+                "- 直接发消息：日常常驻模型\n"
                 "- /think <问题>：单轮升级到聪明档模型\n"
+                "- /watch：查看后台 0-LLM 雷达规则\n"
+                "- /brief [midday|evening]：预览早报/午报/晚报\n"
+                "- /drill [说明]：五机只读体检与运维会诊\n"
                 "- /sessions：查看当前活跃 Logical Sessions\n"
                 "- /new：清空当前短对话上下文\n"
                 "- /status：查看当前模型与会话状态",
@@ -577,16 +599,55 @@ class WagtailTelegramBot:
             return None
         return None
 
+    def _deliver_batch_to_chats(
+        self,
+        batch_key: str,
+        text: str,
+        *,
+        pending_approval: dict | None = None,
+    ) -> bool:
+        """Deliver a message to all notify_chat_ids with per-chat persistence so retries never duplicate."""
+        store = self.brain.watcher.store
+        meta_key = f"delivered_chats:{batch_key}"
+        raw_done = store.get_meta(meta_key, "") or ""
+        done_ids: set[int] = set()
+        if raw_done:
+            try:
+                done_ids = {int(x) for x in json.loads(raw_done)}
+            except Exception:
+                done_ids = set()
+
+        all_ok = True
+        for cid in sorted(self.notify_chat_ids):
+            if cid in done_ids:
+                continue
+            try:
+                self._send_reply(cid, text, pending_approval=pending_approval)
+                done_ids.add(cid)
+                store.set_meta(meta_key, json.dumps(sorted(done_ids)))
+            except Exception as exc:
+                all_ok = False
+                print(
+                    f"[telegram_bot] delivery error chat={cid} batch={batch_key} (will retry): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        if all_ok and raw_done:
+            store.set_meta(meta_key, "")
+        return all_ok
+
     def _deliver_ops_events(self, ops_events: list[dict]) -> int:
         watcher = self.brain.watcher
         ev_ids = [e["id"] for e in ops_events]
+        batch_key = "ops:" + ",".join(sorted(ev_ids))
         try:
             raw_ops = watcher.format_immediate_alert(ops_events)
             ops_text, pending = self.brain.investigate_ops_incident(raw_ops, double_check=True)
-            for cid in sorted(self.notify_chat_ids):
-                self._send_reply(cid, ops_text, pending_approval=pending)
-            watcher.store.mark_events_sent(ev_ids)
-            return len(ev_ids)
+            if self._deliver_batch_to_chats(batch_key, ops_text, pending_approval=pending):
+                watcher.store.mark_events_sent(ev_ids)
+                return len(ev_ids)
+            return 0
         except Exception as exc:
             print(f"[telegram_bot] ops alert delivery error (will retry): {exc}", file=sys.stderr, flush=True)
             return 0
@@ -620,10 +681,11 @@ class WagtailTelegramBot:
                     alert_text = watcher.format_immediate_alert(normal_events)
                     if self.polish_notifications:
                         alert_text = self.brain.polish_notification(alert_text, kind="alert")
-                    for cid in sorted(self.notify_chat_ids):
-                        self._send_reply(cid, alert_text)
-                    watcher.store.mark_events_sent([e["id"] for e in normal_events])
-                    sent_immediate += len(normal_events)
+                    ev_ids = [e["id"] for e in normal_events]
+                    batch_key = "alert:" + ",".join(sorted(ev_ids))
+                    if self._deliver_batch_to_chats(batch_key, alert_text):
+                        watcher.store.mark_events_sent(ev_ids)
+                        sent_immediate += len(normal_events)
                 except Exception as exc:
                     print(f"[telegram_bot] normal alert delivery error (will retry): {exc}", file=sys.stderr, flush=True)
 
@@ -645,11 +707,10 @@ class WagtailTelegramBot:
                 try:
                     if self.polish_notifications:
                         brief_text = self.brain.polish_notification(brief_text, kind=slot)
-                    for cid in sorted(self.notify_chat_ids):
-                        self._send_reply(cid, brief_text)
-                    watcher.store.mark_events_sent(ev_ids)
-                    watcher.mark_brief_sent(slot, today)
-                    sent_slots.append(slot)
+                    if self._deliver_batch_to_chats(f"brief:{slot}:{today}", brief_text):
+                        watcher.store.mark_events_sent(ev_ids)
+                        watcher.mark_brief_sent(slot, today)
+                        sent_slots.append(slot)
                 except Exception as exc:
                     print(f"[telegram_bot] brief delivery error ({slot}, will retry): {exc}", file=sys.stderr, flush=True)
             else:
@@ -675,6 +736,8 @@ class WagtailTelegramBot:
     def run_forever(self, *, poll_timeout: int = 25) -> None:
         offset: int | None = None
         me = self.api.get_me()
+        if hasattr(self.api, "set_my_commands"):
+            self.api.set_my_commands(DEFAULT_BOT_COMMANDS)
         print(
             f"[telegram_bot] logged in as @{me.get('username', '?')} "
             f"allowed_users={sorted(self.allowed_user_ids)} watcher={self.enable_watcher}",
