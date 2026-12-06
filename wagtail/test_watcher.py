@@ -427,6 +427,70 @@ class TestUnifiedWatcher(unittest.TestCase):
             finally:
                 brain.close()
 
+    def test_ops_confirm_failures_debounce_and_dual_model_investigation(self) -> None:
+        class _FakeTG:
+            def __init__(self) -> None:
+                self.sent: list[tuple[int, str]] = []
+
+            def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None):
+                self.sent.append((chat_id, text))
+                return {"message_id": len(self.sent)}
+
+        hub = _FakeHub([{"worker_id": "nju-beast", "online": True, "active_jobs": []}])
+        calls = {"resident": 0, "smart": 0}
+
+        def fake_resident(messages, tools=None):
+            calls["resident"] += 1
+            return {"role": "assistant", "content": "初判：nju-beast 连续离线，建议检查 tailscale 与计划任务。"}
+
+        def fake_smart(messages, tools=None):
+            calls["smart"] += 1
+            return {"role": "assistant", "content": "复核确认：中风险，无数据丢失，建议人工确认重启。"}
+
+        daytime = dt.datetime(2026, 12, 6, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(
+                hub=hub,  # type: ignore[arg-type]
+                state_dir=td,
+                chat_fn=fake_resident,
+                smart_chat_fn=fake_smart,
+            )
+            api = _FakeTG()
+            bot = WagtailTelegramBot(api, brain, allowed_user_ids={1001}, enable_watcher=True)  # type: ignore[arg-type]
+            try:
+                brain.watcher.mark_brief_sent("morning", "2026-12-06")
+                brain.watcher.mark_brief_sent("midday", "2026-12-06")
+                brain.watch_store.upsert_rule(
+                    rule_id="ops-cluster",
+                    kind="cluster_workers",
+                    name="Cluster Ops",
+                    config={},
+                    interval_s=60,
+                    cooldown_s=60,
+                    priority="urgent",
+                    confirm_failures=3,
+                    investigate_on_alert=True,
+                )
+                # Baseline
+                bot.tick_watcher(now_ts=1000.0, now_dt=daytime)
+                # Offline 1st & 2nd round -> debounced, 0 alerts, 0 LLM calls
+                hub.workers = [{"worker_id": "nju-beast", "online": False, "active_jobs": []}]
+                r1 = bot.tick_watcher(now_ts=1100.0, now_dt=daytime)
+                r2 = bot.tick_watcher(now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(r1["sent_immediate"], 0)
+                self.assertEqual(r2["sent_immediate"], 0)
+                self.assertEqual(calls["resident"], 0)
+
+                # Offline 3rd round -> crosses confirm_failures=3 -> triggers dual-model investigation
+                r3 = bot.tick_watcher(now_ts=1300.0, now_dt=daytime)
+                self.assertEqual(r3["sent_immediate"], 1)
+                self.assertEqual(calls["resident"], 1)
+                self.assertEqual(calls["smart"], 1)
+                self.assertIn("Wagtail 双模型运维会诊", api.sent[-1][1])
+                self.assertIn("复核确认", api.sent[-1][1])
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

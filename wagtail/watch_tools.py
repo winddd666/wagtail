@@ -33,6 +33,8 @@ class WatchTools:
         cooldown_s: int | None = None,
         priority: str | None = None,
         enabled: bool | None = None,
+        confirm_failures: int | None = None,
+        investigate_on_alert: bool | None = None,
         status: str | None = None,
         limit: int = 20,
     ) -> str:
@@ -55,6 +57,8 @@ class WatchTools:
                             "cooldown_s": r["cooldown_s"],
                             "priority": r["priority"],
                             "enabled": r["enabled"],
+                            "confirm_failures": r["confirm_failures"],
+                            "investigate_on_alert": r["investigate_on_alert"],
                             "has_baseline": r["state"] is not None,
                             "last_checked_at": r["last_checked_at"],
                             "last_error": r["last_error"],
@@ -79,6 +83,8 @@ class WatchTools:
                     cooldown_s=cooldown_s if cooldown_s is not None else 1800,
                     priority=priority or "normal",
                     enabled=True if enabled is None else bool(enabled),
+                    confirm_failures=confirm_failures if confirm_failures is not None else 1,
+                    investigate_on_alert=False if investigate_on_alert is None else bool(investigate_on_alert),
                 )
                 return {"ok": True, "rule": rule}
 
@@ -158,6 +164,16 @@ class WatchTools:
                     ),
                     "enabled": Parameter(
                         "Whether rule is enabled on upsert.",
+                        kind="boolean",
+                        required=False,
+                    ),
+                    "confirm_failures": Parameter(
+                        "Consecutive failures required before firing (default 1; set 3 for ops debounce).",
+                        kind="integer",
+                        required=False,
+                    ),
+                    "investigate_on_alert": Parameter(
+                        "If true, run resident read-only investigation + smart Critic double-check before alerting.",
                         kind="boolean",
                         required=False,
                     ),

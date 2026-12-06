@@ -170,6 +170,62 @@ class WagtailBrain:
         except Exception:
             return text
 
+    def investigate_ops_incident(
+        self,
+        incident_text: str,
+        *,
+        session_id: str = "ops-triage",
+        double_check: bool = True,
+    ) -> tuple[str, dict | None]:
+        """Run read-only ops investigation via resident brain, then double-check via smart Critic tier."""
+        raw = (incident_text or "").strip()
+        if not raw:
+            return raw, None
+        triage_prompt = (
+            "收到一条经防抖确认的运维事件：\n"
+            f"{raw}\n\n"
+            "请你作为一级运维执行严格只读排查：\n"
+            "1. 调用 list_workers / host_metrics / remote_job_status / remote_job_logs（仅限只读工具，严禁直接修改生产状态）；\n"
+            "2. 给出 3 行以内的初步根因、关键证据与建议的下一步动作（若需变更只给建议，不擅自执行）。"
+        )
+        try:
+            reply = self.turn(session_id, triage_prompt, tier="resident")
+            draft = (reply.text or "").strip()
+            pending = reply.pending_approval
+        except Exception:
+            return raw, None
+
+        if not draft:
+            return raw, pending
+
+        if not double_check:
+            return draft, pending
+
+        # Second-opinion Critic review on smart tier (heterogeneous model double-check)
+        critic_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "你是保守派 SRE 复核官（Critic）。请审阅一级运维的排查结论，输出给不熟悉运维细节的机主看：\n"
+                    "1. 核对结论是否有真实证据支撑，标出任何推测或不确定处；\n"
+                    "2. 给出风险评级（低风险可观测 / 中风险可逆 / 高风险需人工拍板）；\n"
+                    "3. 用不超过 6 行简洁中文输出最终交接卡，包含：现象、已查证据、风险评级与建议动作。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"【原始告警】\n{raw}\n\n【一级排查草稿】\n{draft}",
+            },
+        ]
+        try:
+            critic_resp = self._call_model(critic_msgs, None, tier="smart")
+            reviewed = str(critic_resp.get("content") or "").strip()
+            if reviewed:
+                return f"**Wagtail 双模型运维会诊**\n{reviewed}", pending
+        except Exception:
+            pass
+        return f"**Wagtail 运维初判（单模型）**\n{draft}", pending
+
     def turn(self, session_id: str, user_text: str, *, tier: str = "resident") -> BrainReply:
         eff_tier = tier
         eff_text = user_text

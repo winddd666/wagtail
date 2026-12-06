@@ -245,6 +245,8 @@ class WatchStore:
                 cooldown_s INTEGER NOT NULL DEFAULT 1800,
                 priority TEXT NOT NULL DEFAULT 'normal',
                 enabled INTEGER NOT NULL DEFAULT 1,
+                confirm_failures INTEGER NOT NULL DEFAULT 1,
+                investigate_on_alert INTEGER NOT NULL DEFAULT 0,
                 state_json TEXT,
                 last_checked_at REAL,
                 last_alerted_at REAL,
@@ -276,6 +278,12 @@ class WatchStore:
             """
         )
         self._conn.commit()
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(watch_rules)").fetchall()}
+        if "confirm_failures" not in cols:
+            self._conn.execute("ALTER TABLE watch_rules ADD COLUMN confirm_failures INTEGER NOT NULL DEFAULT 1")
+        if "investigate_on_alert" not in cols:
+            self._conn.execute("ALTER TABLE watch_rules ADD COLUMN investigate_on_alert INTEGER NOT NULL DEFAULT 0")
+        self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -291,6 +299,8 @@ class WatchStore:
             "cooldown_s": int(row["cooldown_s"]),
             "priority": row["priority"],
             "enabled": bool(row["enabled"]),
+            "confirm_failures": int(row["confirm_failures"]),
+            "investigate_on_alert": bool(row["investigate_on_alert"]),
             "state": json.loads(row["state_json"]) if row["state_json"] else None,
             "last_checked_at": row["last_checked_at"],
             "last_alerted_at": row["last_alerted_at"],
@@ -311,6 +321,8 @@ class WatchStore:
         cooldown_s: int = 1800,
         priority: str = "normal",
         enabled: bool = True,
+        confirm_failures: int = 1,
+        investigate_on_alert: bool = False,
     ) -> dict[str, Any]:
         rid = _clean_rule_id(rule_id)
         if kind not in VALID_KINDS:
@@ -321,6 +333,8 @@ class WatchStore:
             raise ValueError("config must be a dict")
         interval_val = max(MIN_INTERVAL_S, int(interval_s))
         cooldown_val = max(0, int(cooldown_s))
+        confirm_val = max(1, int(confirm_failures))
+        investigate_val = int(bool(investigate_on_alert))
         now_iso = _iso_utc()
         cfg_json = json.dumps(config, ensure_ascii=False, separators=(",", ":"))
         with self._lock:
@@ -329,10 +343,14 @@ class WatchStore:
                 self._conn.execute(
                     """
                     INSERT INTO watch_rules
-                    (id, kind, name, config_json, interval_s, cooldown_s, priority, enabled, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, kind, name, config_json, interval_s, cooldown_s, priority, enabled,
+                     confirm_failures, investigate_on_alert, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (rid, kind, name.strip() or rid, cfg_json, interval_val, cooldown_val, priority, int(enabled), now_iso, now_iso),
+                    (
+                        rid, kind, name.strip() or rid, cfg_json, interval_val, cooldown_val,
+                        priority, int(enabled), confirm_val, investigate_val, now_iso, now_iso,
+                    ),
                 )
             else:
                 # Reset baseline if config changed meaningfully
@@ -342,19 +360,27 @@ class WatchStore:
                         """
                         UPDATE watch_rules
                         SET kind=?, name=?, config_json=?, interval_s=?, cooldown_s=?, priority=?, enabled=?,
+                            confirm_failures=?, investigate_on_alert=?,
                             state_json=NULL, last_error=NULL, consecutive_errors=0, updated_at=?
                         WHERE id=?
                         """,
-                        (kind, name.strip() or rid, cfg_json, interval_val, cooldown_val, priority, int(enabled), now_iso, rid),
+                        (
+                            kind, name.strip() or rid, cfg_json, interval_val, cooldown_val,
+                            priority, int(enabled), confirm_val, investigate_val, now_iso, rid,
+                        ),
                     )
                 else:
                     self._conn.execute(
                         """
                         UPDATE watch_rules
-                        SET kind=?, name=?, interval_s=?, cooldown_s=?, priority=?, enabled=?, updated_at=?
+                        SET kind=?, name=?, interval_s=?, cooldown_s=?, priority=?, enabled=?,
+                            confirm_failures=?, investigate_on_alert=?, updated_at=?
                         WHERE id=?
                         """,
-                        (kind, name.strip() or rid, interval_val, cooldown_val, priority, int(enabled), now_iso, rid),
+                        (
+                            kind, name.strip() or rid, interval_val, cooldown_val,
+                            priority, int(enabled), confirm_val, investigate_val, now_iso, rid,
+                        ),
                     )
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM watch_rules WHERE id = ?", (rid,)).fetchone()
@@ -733,9 +759,12 @@ class UnifiedWatcher:
             }
 
         prev = (rule.get("state") or {}).get("workers") if isinstance(rule.get("state"), dict) else None
+        prev_streaks = dict((rule.get("state") or {}).get("offline_streaks") or {}) if isinstance(rule.get("state"), dict) else {}
         if prev is None:
-            return {"workers": current}, []
+            return {"workers": current, "offline_streaks": {}}, []
 
+        confirm_n = max(1, int(rule.get("confirm_failures") or 1))
+        new_streaks: dict[str, int] = {}
         events: list[dict[str, Any]] = []
         all_ids = sorted(set(prev.keys()) | set(current.keys()))
         for wid in all_ids:
@@ -743,17 +772,37 @@ class UnifiedWatcher:
             cur = current.get(wid) or {"online": False, "active_jobs": []}
             old_online = bool(old.get("online"))
             cur_online = bool(cur.get("online"))
-            if old and old_online != cur_online:
-                state_word = "恢复上线" if cur_online else "离线"
-                events.append(
-                    {
-                        "dedup_key": f"worker:{wid}:online:{cur_online}:{int(_now_ts() // 300)}",
-                        "title": f"[集群] 节点 {wid} {state_word}",
-                        "summary": f"worker={wid} online={old_online}→{cur_online}",
-                        "url": None,
-                        "payload": {"worker_id": wid, "online": cur_online},
-                    }
-                )
+            prev_streak = int(prev_streaks.get(wid) or 0)
+
+            if not cur_online:
+                streak = prev_streak + 1
+                new_streaks[wid] = streak
+                if streak == confirm_n:
+                    events.append(
+                        {
+                            "dedup_key": f"worker:{wid}:offline:{int(_now_ts() // 300)}",
+                            "title": f"[集群] 节点 {wid} 连续 {streak} 轮离线",
+                            "summary": f"worker={wid} 已连续 {streak} 次探测离线（阈值 {confirm_n}）",
+                            "url": None,
+                            "payload": {
+                                "worker_id": wid,
+                                "online": False,
+                                "consecutive_failures": streak,
+                                "investigate": bool(rule.get("investigate_on_alert")),
+                            },
+                        }
+                    )
+            else:
+                if prev_streak >= confirm_n or (confirm_n == 1 and old and not old_online):
+                    events.append(
+                        {
+                            "dedup_key": f"worker:{wid}:online:{int(_now_ts() // 300)}",
+                            "title": f"[集群] 节点 {wid} 恢复上线",
+                            "summary": f"worker={wid} 已恢复在线（此前连续离线 {prev_streak} 轮）",
+                            "url": None,
+                            "payload": {"worker_id": wid, "online": True},
+                        }
+                    )
             old_jobs = set(old.get("active_jobs") or [])
             cur_jobs = set(cur.get("active_jobs") or [])
             finished = sorted(old_jobs - cur_jobs)
@@ -764,10 +813,14 @@ class UnifiedWatcher:
                         "title": f"[集群] {wid} 后台任务结束",
                         "summary": f"任务 {jid} 已从 active_jobs 结束（可用 remote_job_status 查终态）",
                         "url": None,
-                        "payload": {"worker_id": wid, "job_id": jid},
+                        "payload": {
+                            "worker_id": wid,
+                            "job_id": jid,
+                            "investigate": bool(rule.get("investigate_on_alert")),
+                        },
                     }
                 )
-        return {"workers": current}, events
+        return {"workers": current, "offline_streaks": new_streaks}, events
 
     def _scan_rss(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         cfg = rule["config"]

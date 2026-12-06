@@ -445,6 +445,17 @@ class WagtailTelegramBot:
             self._send_reply(chat_id, brief)
             return True
 
+        if text.startswith("/drill"):
+            drill_note = text[len("/drill"):].strip() or "演练测试：请对当前五机集群做一次无害只读体检，并由复核官输出双模型运维交接卡。"
+            self._send_reply(chat_id, "🧪 正在执行真实只读运维排查 + 双模型复核演练…")
+            report, pending = self.brain.investigate_ops_incident(
+                drill_note,
+                session_id=f"{sid}-drill",
+                double_check=True,
+            )
+            self._send_reply(chat_id, report, pending_approval=pending)
+            return True
+
         if text in ("/start", "/help"):
             self._send_reply(
                 chat_id,
@@ -558,11 +569,22 @@ class WagtailTelegramBot:
         immediate = res.get("immediate") or []
         sent_immediate = 0
         if immediate:
-            alert_text = watcher.format_immediate_alert(immediate)
-            if self.polish_notifications:
-                alert_text = self.brain.polish_notification(alert_text, kind="alert")
-            for cid in sorted(self.notify_chat_ids):
-                self._send_reply(cid, alert_text)
+            ops_events = [e for e in immediate if (e.get("payload") or {}).get("investigate")]
+            normal_events = [e for e in immediate if not (e.get("payload") or {}).get("investigate")]
+
+            if normal_events:
+                alert_text = watcher.format_immediate_alert(normal_events)
+                if self.polish_notifications:
+                    alert_text = self.brain.polish_notification(alert_text, kind="alert")
+                for cid in sorted(self.notify_chat_ids):
+                    self._send_reply(cid, alert_text)
+
+            if ops_events:
+                raw_ops = watcher.format_immediate_alert(ops_events)
+                ops_text, pending = self.brain.investigate_ops_incident(raw_ops, double_check=True)
+                for cid in sorted(self.notify_chat_ids):
+                    self._send_reply(cid, ops_text, pending_approval=pending)
+
             watcher.store.mark_events_sent([e["id"] for e in immediate])
             sent_immediate = len(immediate)
 
