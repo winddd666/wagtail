@@ -71,20 +71,26 @@ class WatchTools:
             if act == "upsert":
                 if not rule_id or not kind:
                     raise ValueError("upsert requires rule_id and kind")
-                cfg = json.loads(config_json) if config_json else {}
-                if not isinstance(cfg, dict):
-                    raise ValueError("config_json must decode to a JSON object")
+                existing = st.get_rule(rule_id)
+                if config_json is not None and config_json != "":
+                    cfg = json.loads(config_json)
+                    if not isinstance(cfg, dict):
+                        raise ValueError("config_json must decode to a JSON object")
+                elif existing is not None:
+                    cfg = dict(existing["config"])
+                else:
+                    cfg = {}
                 rule = st.upsert_rule(
                     rule_id=rule_id,
                     kind=kind,
-                    name=name or rule_id,
+                    name=name if name else (existing["name"] if existing else rule_id),
                     config=cfg,
-                    interval_s=interval_s if interval_s is not None else 300,
-                    cooldown_s=cooldown_s if cooldown_s is not None else 1800,
-                    priority=priority or "normal",
-                    enabled=True if enabled is None else bool(enabled),
-                    confirm_failures=confirm_failures if confirm_failures is not None else 1,
-                    investigate_on_alert=False if investigate_on_alert is None else bool(investigate_on_alert),
+                    interval_s=interval_s if interval_s is not None else (existing["interval_s"] if existing else 300),
+                    cooldown_s=cooldown_s if cooldown_s is not None else (existing["cooldown_s"] if existing else 1800),
+                    priority=priority if priority else (existing["priority"] if existing else "normal"),
+                    enabled=(existing["enabled"] if existing else True) if enabled is None else bool(enabled),
+                    confirm_failures=confirm_failures if confirm_failures is not None else (existing["confirm_failures"] if existing else 1),
+                    investigate_on_alert=(existing["investigate_on_alert"] if existing else False) if investigate_on_alert is None else bool(investigate_on_alert),
                 )
                 return {"ok": True, "rule": rule}
 

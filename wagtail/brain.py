@@ -170,6 +170,13 @@ class WagtailBrain:
         except Exception:
             return text
 
+    def _has_independent_smart_tier(self) -> bool:
+        if self.smart_chat_fn is not None:
+            return True
+        if self.smart_llm_profile is not None:
+            return True
+        return resolve_llm_profile("smart") is not None
+
     def investigate_ops_incident(
         self,
         incident_text: str,
@@ -177,7 +184,7 @@ class WagtailBrain:
         session_id: str = "ops-triage",
         double_check: bool = True,
     ) -> tuple[str, dict | None]:
-        """Run read-only ops investigation via resident brain, then double-check via smart Critic tier."""
+        """Run strictly read-only ops investigation via resident brain, then double-check via smart Critic tier."""
         raw = (incident_text or "").strip()
         if not raw:
             return raw, None
@@ -189,7 +196,7 @@ class WagtailBrain:
             "2. 给出 3 行以内的初步根因、关键证据与建议的下一步动作（若需变更只给建议，不擅自执行）。"
         )
         try:
-            reply = self.turn(session_id, triage_prompt, tier="resident")
+            reply = self.turn(session_id, triage_prompt, tier="resident", readonly_ops=True)
             draft = (reply.text or "").strip()
             pending = reply.pending_approval
         except Exception:
@@ -201,7 +208,8 @@ class WagtailBrain:
         if not double_check:
             return draft, pending
 
-        # Second-opinion Critic review on smart tier (heterogeneous model double-check)
+        # Second-opinion Critic review on smart tier (heterogeneous model double-check when configured)
+        independent_smart = self._has_independent_smart_tier()
         critic_msgs = [
             {
                 "role": "system",
@@ -221,12 +229,42 @@ class WagtailBrain:
             critic_resp = self._call_model(critic_msgs, None, tier="smart")
             reviewed = str(critic_resp.get("content") or "").strip()
             if reviewed:
-                return f"**Wagtail 双模型运维会诊**\n{reviewed}", pending
+                heading = "**Wagtail 双模型运维会诊**" if independent_smart else "**Wagtail 运维复核（单模型同档复检）**"
+                return f"{heading}\n{reviewed}", pending
         except Exception:
             pass
         return f"**Wagtail 运维初判（单模型）**\n{draft}", pending
 
-    def turn(self, session_id: str, user_text: str, *, tier: str = "resident") -> BrainReply:
+    READONLY_OPS_TOOLS = frozenset({
+        "list_workers",
+        "host_metrics",
+        "remote_job_status",
+        "remote_job_logs",
+        "remote_job_inspect",
+        "remote_read_file",
+        "read_tool_result",
+    })
+
+    def _build_registry(self, ctx: RequestContext, *, readonly_ops: bool = False) -> tuple[ToolRegistry, MultiMachineTools]:
+        mm_tools = MultiMachineTools(
+            self.hub,
+            allow_direct_named_tasks=False if readonly_ops else self.allow_direct_named_tasks,
+        )
+        if readonly_ops:
+            allowed = [t for t in [*mm_tools.tools(), ctx.result_tool()] if t.name in self.READONLY_OPS_TOOLS]
+            return ToolRegistry(allowed), mm_tools
+        core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
+        watch_tools = WatchTools(self.watcher)
+        return ToolRegistry([
+            *mm_tools.tools(),
+            *core_tools.tools(),
+            *watch_tools.tools(),
+            *self.skills.tools(),
+            *self.memory.tools(),
+            ctx.result_tool(),
+        ]), mm_tools
+
+    def turn(self, session_id: str, user_text: str, *, tier: str = "resident", readonly_ops: bool = False) -> BrainReply:
         eff_tier = tier
         eff_text = user_text
         for prefix in ("/think ", "/smart "):
@@ -239,18 +277,8 @@ class WagtailBrain:
         sid = state["session_id"]
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
-        mm_tools = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
-        core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
-        watch_tools = WatchTools(self.watcher)
         ctx = RequestContext(self.tool_output_chars)
-        registry = ToolRegistry([
-            *mm_tools.tools(),
-            *core_tools.tools(),
-            *watch_tools.tools(),
-            *self.skills.tools(),
-            *self.memory.tools(),
-            ctx.result_tool(),
-        ])
+        registry, mm_tools = self._build_registry(ctx, readonly_ops=readonly_ops)
         schemas = registry.schemas()
         events = EventSink()
 

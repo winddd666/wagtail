@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import os
@@ -319,6 +320,7 @@ class WagtailTelegramBot:
         notify_chat_ids: set[int] | None = None,
         polish_notifications: bool = True,
         calendar_summary_fn=None,
+        async_ops: bool = False,
     ):
         if not allowed_user_ids:
             raise ValueError("allowed_user_ids must contain at least one owner user ID")
@@ -331,8 +333,12 @@ class WagtailTelegramBot:
         self.watcher_tick_s = max(10.0, float(watcher_tick_s))
         self.polish_notifications = bool(polish_notifications)
         self._calendar_summary_fn = calendar_summary_fn
+        self.async_ops = bool(async_ops)
         self._chat_session_epoch: dict[int, int] = {}
         self._watcher_stop = threading.Event()
+        self._ops_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wagtail-ops")
+        self._ops_lock = threading.Lock()
+        self._ops_inflight_ids: set[str] = set()
 
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)
@@ -437,12 +443,21 @@ class WagtailTelegramBot:
                 self._send_reply(chat_id, "\n".join(lines))
             return True
 
-        if text in ("/brief", "/digest"):
-            cal_text = self._fetch_today_calendar_summary()
-            brief, _ = self.brain.watcher.build_morning_brief(calendar_summary=cal_text)
+        if text in ("/brief", "/digest") or text.startswith("/brief ") or text.startswith("/digest "):
+            parts = text.split(maxsplit=1)
+            slot = parts[1].strip().lower() if len(parts) > 1 else "morning"
+            if slot not in ("morning", "midday", "evening"):
+                self._send_reply(chat_id, "用法：`/brief`（早报预览）、`/brief midday`（午报预览）、`/brief evening`（晚报预览）")
+                return True
+            cal_text = self._fetch_today_calendar_summary() if slot == "morning" else None
+            brief, _ = self.brain.watcher.build_brief(slot, calendar_summary=cal_text)
+            if not brief:
+                slot_cn = "午报" if slot == "midday" else "晚报"
+                self._send_reply(chat_id, f"📋 当前无满足条件的增量候选，定时{slot_cn}将保持静音（手动预览，不消费队列）。")
+                return True
             if self.polish_notifications:
-                brief = self.brain.polish_notification(brief, kind="morning")
-            self._send_reply(chat_id, brief)
+                brief = self.brain.polish_notification(brief, kind=slot)
+            self._send_reply(chat_id, f"📋 手动预览（不消费定时队列）\n\n{brief}")
             return True
 
         if text.startswith("/drill"):
@@ -562,49 +577,89 @@ class WagtailTelegramBot:
             return None
         return None
 
-    def tick_watcher(self, *, now_ts: float | None = None, now_dt=None) -> dict:
-        """Execute one passive watcher tick + morning/midday/evening brief checks."""
+    def _deliver_ops_events(self, ops_events: list[dict]) -> int:
+        watcher = self.brain.watcher
+        ev_ids = [e["id"] for e in ops_events]
+        try:
+            raw_ops = watcher.format_immediate_alert(ops_events)
+            ops_text, pending = self.brain.investigate_ops_incident(raw_ops, double_check=True)
+            for cid in sorted(self.notify_chat_ids):
+                self._send_reply(cid, ops_text, pending_approval=pending)
+            watcher.store.mark_events_sent(ev_ids)
+            return len(ev_ids)
+        except Exception as exc:
+            print(f"[telegram_bot] ops alert delivery error (will retry): {exc}", file=sys.stderr, flush=True)
+            return 0
+        finally:
+            with self._ops_lock:
+                for eid in ev_ids:
+                    self._ops_inflight_ids.discard(eid)
+
+    def tick_watcher(self, *, now_ts: float | None = None, now_dt=None, async_ops: bool | None = None) -> dict:
+        """Execute one passive watcher tick + reliable outbox delivery + brief slot checks."""
         watcher = self.brain.watcher
         res = watcher.poll_due(now_ts=now_ts, now_dt=now_dt)
-        immediate = res.get("immediate") or []
+        use_async_ops = self.async_ops if async_ops is None else bool(async_ops)
+
+        # Outbox pattern: always drain all unsent pending_immediate events from SQLite (survives send failures & restarts)
+        with self._ops_lock:
+            inflight = set(self._ops_inflight_ids)
+        pending_immediate = [
+            e for e in watcher.store.list_pending_immediate(limit=50)
+            if e["id"] not in inflight
+        ]
+
         sent_immediate = 0
-        if immediate:
-            ops_events = [e for e in immediate if (e.get("payload") or {}).get("investigate")]
-            normal_events = [e for e in immediate if not (e.get("payload") or {}).get("investigate")]
+        ops_dispatched_async = 0
+        if pending_immediate:
+            ops_events = [e for e in pending_immediate if (e.get("payload") or {}).get("investigate")]
+            normal_events = [e for e in pending_immediate if not (e.get("payload") or {}).get("investigate")]
 
             if normal_events:
-                alert_text = watcher.format_immediate_alert(normal_events)
-                if self.polish_notifications:
-                    alert_text = self.brain.polish_notification(alert_text, kind="alert")
-                for cid in sorted(self.notify_chat_ids):
-                    self._send_reply(cid, alert_text)
+                try:
+                    alert_text = watcher.format_immediate_alert(normal_events)
+                    if self.polish_notifications:
+                        alert_text = self.brain.polish_notification(alert_text, kind="alert")
+                    for cid in sorted(self.notify_chat_ids):
+                        self._send_reply(cid, alert_text)
+                    watcher.store.mark_events_sent([e["id"] for e in normal_events])
+                    sent_immediate += len(normal_events)
+                except Exception as exc:
+                    print(f"[telegram_bot] normal alert delivery error (will retry): {exc}", file=sys.stderr, flush=True)
 
             if ops_events:
-                raw_ops = watcher.format_immediate_alert(ops_events)
-                ops_text, pending = self.brain.investigate_ops_incident(raw_ops, double_check=True)
-                for cid in sorted(self.notify_chat_ids):
-                    self._send_reply(cid, ops_text, pending_approval=pending)
-
-            watcher.store.mark_events_sent([e["id"] for e in immediate])
-            sent_immediate = len(immediate)
+                with self._ops_lock:
+                    for e in ops_events:
+                        self._ops_inflight_ids.add(e["id"])
+                if use_async_ops:
+                    self._ops_executor.submit(self._deliver_ops_events, ops_events)
+                    ops_dispatched_async += len(ops_events)
+                else:
+                    sent_immediate += self._deliver_ops_events(ops_events)
 
         sent_slots: list[str] = []
         for slot, today in watcher.due_brief_slots(now_dt=now_dt):
             cal_text = self._fetch_today_calendar_summary() if slot == "morning" else None
             brief_text, ev_ids = watcher.build_brief(slot, now_dt=now_dt, calendar_summary=cal_text)
             if brief_text:
-                if self.polish_notifications:
-                    brief_text = self.brain.polish_notification(brief_text, kind=slot)
-                for cid in sorted(self.notify_chat_ids):
-                    self._send_reply(cid, brief_text)
-                watcher.store.mark_events_sent(ev_ids)
-                sent_slots.append(slot)
-            # Mark slot processed for today even if midday/evening was silent (no qualifying items)
-            watcher.mark_brief_sent(slot, today)
+                try:
+                    if self.polish_notifications:
+                        brief_text = self.brain.polish_notification(brief_text, kind=slot)
+                    for cid in sorted(self.notify_chat_ids):
+                        self._send_reply(cid, brief_text)
+                    watcher.store.mark_events_sent(ev_ids)
+                    watcher.mark_brief_sent(slot, today)
+                    sent_slots.append(slot)
+                except Exception as exc:
+                    print(f"[telegram_bot] brief delivery error ({slot}, will retry): {exc}", file=sys.stderr, flush=True)
+            else:
+                # Mark slot processed for today even if midday/evening was silent (no qualifying items)
+                watcher.mark_brief_sent(slot, today)
 
         return {
             "checked": res.get("checked", 0),
             "sent_immediate": sent_immediate,
+            "ops_dispatched_async": ops_dispatched_async,
             "sent_brief": "morning" in sent_slots,
             "sent_slots": sent_slots,
         }
@@ -612,7 +667,7 @@ class WagtailTelegramBot:
     def _watcher_loop(self) -> None:
         while not self._watcher_stop.is_set():
             try:
-                self.tick_watcher()
+                self.tick_watcher(async_ops=True)
             except Exception as exc:
                 print(f"[telegram_bot] watcher tick error: {exc}", file=sys.stderr, flush=True)
             self._watcher_stop.wait(self.watcher_tick_s)
@@ -653,6 +708,7 @@ class WagtailTelegramBot:
             self._watcher_stop.set()
             if watcher_thread is not None:
                 watcher_thread.join(timeout=2.0)
+            self._ops_executor.shutdown(wait=False)
 
 
 def main(argv: list[str] | None = None) -> int:

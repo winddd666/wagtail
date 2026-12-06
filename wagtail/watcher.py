@@ -129,12 +129,15 @@ def denoise_html(raw_html: str, *, strip_numbers: bool = False) -> str:
     return text
 
 
+MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB guard against oversized responses / zip bombs
+
+
 def _decode_http_body(raw: bytes, content_encoding: str) -> str:
     if "gzip" in (content_encoding or "").lower():
         try:
             raw = gzip.decompress(raw)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise ValueError(f"invalid gzip response body: {exc}") from exc
     return raw.decode("utf-8", errors="replace")
 
 
@@ -157,13 +160,19 @@ def _default_http_get_ex(
     req = urllib.request.Request(url, headers=hdrs, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read()
+            raw = resp.read(MAX_HTTP_BODY_BYTES + 1)
+            if len(raw) > MAX_HTTP_BODY_BYTES:
+                raise ValueError(f"HTTP response exceeded {MAX_HTTP_BODY_BYTES} bytes limit")
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), _decode_http_body(raw, resp_headers.get("content-encoding", "")), resp_headers
     except urllib.error.HTTPError as exc:
-        raw = exc.read()
+        raw = exc.read(MAX_HTTP_BODY_BYTES)
         resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
-        return int(exc.code), _decode_http_body(raw, resp_headers.get("content-encoding", "")), resp_headers
+        try:
+            body_text = _decode_http_body(raw, resp_headers.get("content-encoding", ""))
+        except ValueError:
+            body_text = raw.decode("utf-8", errors="replace")
+        return int(exc.code), body_text, resp_headers
 
 
 def _parse_feed_entries(xml_text: str, max_items: int = 20) -> list[dict[str, str]]:
@@ -542,6 +551,31 @@ class WatchStore:
             )
             self._conn.commit()
 
+    def list_pending_immediate(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Outbox query: return oldest unsent pending_immediate events for reliable delivery."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM watch_events WHERE delivery_status = 'pending_immediate' "
+                "ORDER BY created_at ASC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "rule_id": r["rule_id"],
+                "dedup_key": r["dedup_key"],
+                "priority": r["priority"],
+                "title": r["title"],
+                "summary": r["summary"],
+                "url": r["url"],
+                "payload": json.loads(r["payload_json"]) if r["payload_json"] else {},
+                "delivery_status": r["delivery_status"],
+                "created_at": r["created_at"],
+                "sent_at": r["sent_at"],
+            }
+            for r in rows
+        ]
+
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         with self._lock:
             row = self._conn.execute("SELECT value FROM watch_meta WHERE key = ?", (key,)).fetchone()
@@ -573,6 +607,7 @@ class UnifiedWatcher:
         midday_time: str | None = DEFAULT_MIDDAY_TIME,
         evening_time: str | None = DEFAULT_EVENING_TIME,
         midday_min_score: int = DEFAULT_MIDDAY_MIN_SCORE,
+        brief_grace_minutes: int = 90,
     ):
         self.store = store
         self.hub = hub
@@ -586,6 +621,17 @@ class UnifiedWatcher:
         self.midday_time = midday_time
         self.evening_time = evening_time
         self.midday_min_score = int(midday_min_score)
+        self.brief_grace_minutes = max(5, int(brief_grace_minutes))
+        self._rule_locks_guard = threading.Lock()
+        self._rule_locks: dict[str, threading.Lock] = {}
+
+    def _get_rule_lock(self, rule_id: str) -> threading.Lock:
+        with self._rule_locks_guard:
+            lock = self._rule_locks.get(rule_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._rule_locks[rule_id] = lock
+            return lock
 
     def _fetch(
         self,
@@ -760,24 +806,31 @@ class UnifiedWatcher:
 
         prev = (rule.get("state") or {}).get("workers") if isinstance(rule.get("state"), dict) else None
         prev_streaks = dict((rule.get("state") or {}).get("offline_streaks") or {}) if isinstance(rule.get("state"), dict) else {}
-        if prev is None:
-            return {"workers": current, "offline_streaks": {}}, []
-
         confirm_n = max(1, int(rule.get("confirm_failures") or 1))
+        if prev is None:
+            # Pre-seed offline_streaks for already-offline workers so baseline-offline does not alert on next tick.
+            init_streaks = {wid: confirm_n for wid, info in current.items() if not info.get("online")}
+            return {"workers": current, "offline_streaks": init_streaks}, []
+
         new_streaks: dict[str, int] = {}
+        next_workers: dict[str, dict[str, Any]] = {}
         events: list[dict[str, Any]] = []
         all_ids = sorted(set(prev.keys()) | set(current.keys()))
         for wid in all_ids:
             old = prev.get(wid) or {}
-            cur = current.get(wid) or {"online": False, "active_jobs": []}
             old_online = bool(old.get("online"))
-            cur_online = bool(cur.get("online"))
+            old_jobs = list(old.get("active_jobs") or [])
+            cur_present = wid in current
+            cur = current.get(wid) or {"online": False, "active_jobs": old_jobs}
+            cur_online = bool(cur.get("online")) if cur_present else False
             prev_streak = int(prev_streaks.get(wid) or 0)
 
             if not cur_online:
                 streak = prev_streak + 1
                 new_streaks[wid] = streak
-                if streak == confirm_n:
+                # Preserve last known active_jobs while offline/missing so transient drops never forge job_done.
+                next_workers[wid] = {"online": False, "active_jobs": old_jobs}
+                if prev_streak < confirm_n <= streak:
                     events.append(
                         {
                             "dedup_key": f"worker:{wid}:offline:{int(_now_ts() // 300)}",
@@ -793,6 +846,7 @@ class UnifiedWatcher:
                         }
                     )
             else:
+                next_workers[wid] = {"online": True, "active_jobs": list(cur.get("active_jobs") or [])}
                 if prev_streak >= confirm_n or (confirm_n == 1 and old and not old_online):
                     events.append(
                         {
@@ -803,24 +857,25 @@ class UnifiedWatcher:
                             "payload": {"worker_id": wid, "online": True},
                         }
                     )
-            old_jobs = set(old.get("active_jobs") or [])
-            cur_jobs = set(cur.get("active_jobs") or [])
-            finished = sorted(old_jobs - cur_jobs)
-            for jid in finished:
-                events.append(
-                    {
-                        "dedup_key": f"worker:{wid}:job_done:{jid}",
-                        "title": f"[集群] {wid} 后台任务结束",
-                        "summary": f"任务 {jid} 已从 active_jobs 结束（可用 remote_job_status 查终态）",
-                        "url": None,
-                        "payload": {
-                            "worker_id": wid,
-                            "job_id": jid,
-                            "investigate": bool(rule.get("investigate_on_alert")),
-                        },
-                    }
-                )
-        return {"workers": current, "offline_streaks": new_streaks}, events
+            # Only report job completion when the worker stayed online across both snapshots.
+            if old_online and cur_online:
+                cur_jobs_set = set(cur.get("active_jobs") or [])
+                finished = sorted(set(old_jobs) - cur_jobs_set)
+                for jid in finished:
+                    events.append(
+                        {
+                            "dedup_key": f"worker:{wid}:job_done:{jid}",
+                            "title": f"[集群] {wid} 后台任务结束",
+                            "summary": f"任务 {jid} 已从 active_jobs 结束（可用 remote_job_status 查终态）",
+                            "url": None,
+                            "payload": {
+                                "worker_id": wid,
+                                "job_id": jid,
+                                "investigate": bool(rule.get("investigate_on_alert")),
+                            },
+                        }
+                    )
+        return {"workers": next_workers, "offline_streaks": new_streaks}, events
 
     def _scan_rss(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         cfg = rule["config"]
@@ -1035,72 +1090,77 @@ class UnifiedWatcher:
         now_ts: float | None = None,
         now_dt: dt.datetime | None = None,
     ) -> dict[str, Any]:
-        ts = _now_ts() if now_ts is None else now_ts
-        kind = rule["kind"]
-        try:
-            if kind == "github_issues":
-                new_state, raw_events = self._scan_github_issues(rule)
-            elif kind == "github_prs":
-                new_state, raw_events = self._scan_github_prs(rule)
-            elif kind == "cluster_workers":
-                new_state, raw_events = self._scan_cluster_workers(rule)
-            elif kind == "rss":
-                new_state, raw_events = self._scan_rss(rule)
-            elif kind == "webpage":
-                new_state, raw_events = self._scan_webpage(rule)
-            elif kind == "aihot_resets":
-                new_state, raw_events = self._scan_aihot_resets(rule)
-            elif kind == "aihot_items":
-                new_state, raw_events = self._scan_aihot_items(rule)
-            else:
-                raise ValueError(f"unsupported watcher kind: {kind!r}")
-        except Exception as exc:
-            self.store.update_rule_scan(rule["id"], state=None, checked_at=ts, error=str(exc))
-            return {"rule_id": rule["id"], "ok": False, "error": str(exc), "immediate": [], "queued": []}
+        rule_id = rule["id"]
+        with self._get_rule_lock(rule_id):
+            fresh = self.store.get_rule(rule_id)
+            if fresh is not None:
+                rule = fresh
+            ts = _now_ts() if now_ts is None else now_ts
+            kind = rule["kind"]
+            try:
+                if kind == "github_issues":
+                    new_state, raw_events = self._scan_github_issues(rule)
+                elif kind == "github_prs":
+                    new_state, raw_events = self._scan_github_prs(rule)
+                elif kind == "cluster_workers":
+                    new_state, raw_events = self._scan_cluster_workers(rule)
+                elif kind == "rss":
+                    new_state, raw_events = self._scan_rss(rule)
+                elif kind == "webpage":
+                    new_state, raw_events = self._scan_webpage(rule)
+                elif kind == "aihot_resets":
+                    new_state, raw_events = self._scan_aihot_resets(rule)
+                elif kind == "aihot_items":
+                    new_state, raw_events = self._scan_aihot_items(rule)
+                else:
+                    raise ValueError(f"unsupported watcher kind: {kind!r}")
+            except Exception as exc:
+                self.store.update_rule_scan(rule["id"], state=None, checked_at=ts, error=str(exc))
+                return {"rule_id": rule["id"], "ok": False, "error": str(exc), "immediate": [], "queued": []}
 
-        quiet = is_quiet_hours(now_dt, tz_name=self.tz_name, quiet_start=self.quiet_start, quiet_end=self.quiet_end)
-        last_alerted = float(rule["last_alerted_at"] or 0.0)
-        in_cooldown = last_alerted > 0.0 and (ts - last_alerted) < int(rule["cooldown_s"])
-        prio = rule["priority"]
+            quiet = is_quiet_hours(now_dt, tz_name=self.tz_name, quiet_start=self.quiet_start, quiet_end=self.quiet_end)
+            last_alerted = float(rule["last_alerted_at"] or 0.0)
+            in_cooldown = last_alerted > 0.0 and (ts - last_alerted) < int(rule["cooldown_s"])
+            prio = rule["priority"]
 
-        immediate: list[dict[str, Any]] = []
-        queued: list[dict[str, Any]] = []
-        alerted_ts: float | None = None
+            immediate: list[dict[str, Any]] = []
+            queued: list[dict[str, Any]] = []
+            alerted_ts: float | None = None
 
-        for ev in raw_events:
-            if prio == "digest_only":
-                dstatus = "queued_digest"
-            elif prio == "urgent":
-                dstatus = "pending_immediate"
-            else:
-                dstatus = "queued_digest" if (quiet or in_cooldown) else "pending_immediate"
+            for ev in raw_events:
+                if prio == "digest_only":
+                    dstatus = "queued_digest"
+                elif prio == "urgent":
+                    dstatus = "pending_immediate"
+                else:
+                    dstatus = "queued_digest" if (quiet or in_cooldown) else "pending_immediate"
 
-            saved = self.store.record_event(
-                rule_id=rule["id"],
-                dedup_key=ev["dedup_key"],
-                priority=prio,
-                title=ev["title"],
-                summary=ev["summary"],
-                url=ev.get("url"),
-                payload=ev.get("payload") or {},
-                delivery_status=dstatus,
-            )
-            if saved is None:
-                continue
-            if dstatus == "pending_immediate":
-                immediate.append(saved)
-                alerted_ts = ts
-            else:
-                queued.append(saved)
+                saved = self.store.record_event(
+                    rule_id=rule["id"],
+                    dedup_key=ev["dedup_key"],
+                    priority=prio,
+                    title=ev["title"],
+                    summary=ev["summary"],
+                    url=ev.get("url"),
+                    payload=ev.get("payload") or {},
+                    delivery_status=dstatus,
+                )
+                if saved is None:
+                    continue
+                if dstatus == "pending_immediate":
+                    immediate.append(saved)
+                    alerted_ts = ts
+                else:
+                    queued.append(saved)
 
-        self.store.update_rule_scan(rule["id"], state=new_state, checked_at=ts, alerted_at=alerted_ts)
-        return {
-            "rule_id": rule["id"],
-            "ok": True,
-            "baseline_initialized": rule.get("state") is None,
-            "immediate": immediate,
-            "queued": queued,
-        }
+            self.store.update_rule_scan(rule["id"], state=new_state, checked_at=ts, alerted_at=alerted_ts)
+            return {
+                "rule_id": rule["id"],
+                "ok": True,
+                "baseline_initialized": rule.get("state") is None,
+                "immediate": immediate,
+                "queued": queued,
+            }
 
     def poll_due(
         self,
@@ -1152,9 +1212,11 @@ class UnifiedWatcher:
         return "\n\n".join(lines)
 
     def due_brief_slots(self, now_dt: dt.datetime | None = None) -> list[tuple[str, str]]:
-        """Return list of (slot_name, YYYY-MM-DD) due right now and not yet sent today."""
+        """Return at most the latest due (slot_name, YYYY-MM-DD) within grace window, respecting quiet hours."""
         tz = ZoneInfo(self.tz_name)
         cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
+        if is_quiet_hours(cur, tz_name=self.tz_name, quiet_start=self.quiet_start, quiet_end=self.quiet_end):
+            return []
         today = cur.strftime("%Y-%m-%d")
         cur_min = cur.hour * 60 + cur.minute
         slots: list[tuple[str, str | None, str]] = [
@@ -1162,14 +1224,23 @@ class UnifiedWatcher:
             ("midday", self.midday_time, "last_midday_brief_date"),
             ("evening", self.evening_time, "last_evening_brief_date"),
         ]
-        due: list[tuple[str, str]] = []
+        in_window: list[tuple[str, str]] = []
         for slot_name, hhmm, meta_key in slots:
             if not hhmm:
                 continue
+            if self.store.get_meta(meta_key, "") == today:
+                continue
             sh, sm = _parse_hhmm(hhmm)
-            if cur_min >= (sh * 60 + sm) and self.store.get_meta(meta_key, "") != today:
-                due.append((slot_name, today))
-        return due
+            delay_min = cur_min - (sh * 60 + sm)
+            if delay_min < 0:
+                continue
+            if delay_min > self.brief_grace_minutes:
+                # Stale missed slot after restart/downtime: mark skipped so it never bursts later.
+                self.store.set_meta(meta_key, today)
+                continue
+            in_window.append((slot_name, today))
+        # Only return the latest due slot in window to avoid multi-brief bursts.
+        return in_window[-1:] if in_window else []
 
     def mark_brief_sent(self, slot: str, date_str: str) -> None:
         self.store.set_meta(f"last_{slot}_brief_date", date_str)

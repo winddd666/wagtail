@@ -114,16 +114,16 @@ class TestUnifiedWatcher(unittest.TestCase):
             )
             watcher.poll_due(force=True, now_ts=1000.0, now_dt=night)
 
-            # Simulate worker offline + job finished during quiet hours
+            # Simulate worker offline during quiet hours (must NOT falsely emit job_done for offline worker)
             hub.workers = [
                 {"worker_id": "nju-beast", "online": False, "active_jobs": []},
                 {"worker_id": "vps-dmit", "online": True, "active_jobs": []},
             ]
             r2 = watcher.poll_due(force=True, now_ts=1400.0, now_dt=night)
             # Urgent rule fires immediately even at 23:50; normal rule queues for 09:00 digest
-            self.assertEqual(len(r2["immediate"]), 2)
+            self.assertEqual(len(r2["immediate"]), 1)
             self.assertTrue(all(e["rule_id"] == "cluster-urgent" for e in r2["immediate"]))
-            self.assertEqual(len(r2["queued"]), 2)
+            self.assertEqual(len(r2["queued"]), 1)
             self.assertTrue(all(e["rule_id"] == "cluster-normal" for e in r2["queued"]))
 
             # Morning brief at 08:59 -> not yet; at 09:00 -> yes, and includes queued events
@@ -132,7 +132,7 @@ class TestUnifiedWatcher(unittest.TestCase):
             due_9am, today = watcher.should_send_morning_brief(dt.datetime(2026, 12, 7, 9, 0, tzinfo=SH_TZ))
             self.assertTrue(due_9am)
             brief, ev_ids = watcher.build_morning_brief(now_dt=dt.datetime(2026, 12, 7, 9, 0, tzinfo=SH_TZ))
-            self.assertEqual(len(ev_ids), 2)
+            self.assertEqual(len(ev_ids), 1)
             self.assertIn("Wagtail 早报（2026-12-07 09:00）", brief)
             self.assertIn("nju-beast", brief)
             store.mark_events_sent(ev_ids)
@@ -488,6 +488,173 @@ class TestUnifiedWatcher(unittest.TestCase):
                 self.assertEqual(calls["smart"], 1)
                 self.assertIn("Wagtail 双模型运维会诊", api.sent[-1][1])
                 self.assertIn("复核确认", api.sent[-1][1])
+            finally:
+                brain.close()
+
+    def test_outbox_retries_pending_immediate_after_send_failure(self) -> None:
+        class _FlakyTG:
+            def __init__(self) -> None:
+                self.fail = True
+                self.sent: list[tuple[int, str]] = []
+
+            def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None):
+                if self.fail:
+                    raise RuntimeError("Telegram 429")
+                self.sent.append((chat_id, text))
+                return {"message_id": len(self.sent)}
+
+        hub = _FakeHub([{"worker_id": "w1", "online": True, "active_jobs": []}])
+        daytime = dt.datetime(2026, 12, 6, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(hub=hub, state_dir=td, chat_fn=lambda m, tools=None: {"role": "assistant", "content": "ok"})  # type: ignore[arg-type]
+            api = _FlakyTG()
+            bot = WagtailTelegramBot(api, brain, allowed_user_ids={1001}, enable_watcher=True, polish_notifications=False)  # type: ignore[arg-type]
+            try:
+                brain.watcher.mark_brief_sent("morning", "2026-12-06")
+                brain.watcher.mark_brief_sent("midday", "2026-12-06")
+                brain.watch_store.upsert_rule(
+                    rule_id="c1", kind="cluster_workers", name="C1", config={}, interval_s=60, cooldown_s=60, priority="urgent"
+                )
+                bot.tick_watcher(now_ts=1000.0, now_dt=daytime)
+                hub.workers = [{"worker_id": "w1", "online": False, "active_jobs": []}]
+                # First delivery attempt fails -> event must remain pending_immediate in outbox
+                r_fail = bot.tick_watcher(now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(r_fail["sent_immediate"], 0)
+                self.assertEqual(len(brain.watch_store.list_pending_immediate()), 1)
+                # Next tick recovers and delivers without losing the event
+                api.fail = False
+                r_ok = bot.tick_watcher(now_ts=1120.0, now_dt=daytime)
+                self.assertEqual(r_ok["sent_immediate"], 1)
+                self.assertEqual(len(brain.watch_store.list_pending_immediate()), 0)
+                self.assertEqual(len(api.sent), 1)
+            finally:
+                brain.close()
+
+    def test_brief_slots_respect_quiet_hours_and_grace_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, tz_name="Asia/Shanghai", brief_time="09:00", midday_time="12:30", evening_time="18:30")
+            try:
+                # 23:40 is inside quiet hours -> must return empty
+                self.assertEqual(w.due_brief_slots(dt.datetime(2026, 12, 6, 23, 40, tzinfo=SH_TZ)), [])
+                # 19:00 fresh boot -> morning/midday are stale (>90m grace), only evening is returned
+                due = w.due_brief_slots(dt.datetime(2026, 12, 6, 19, 0, tzinfo=SH_TZ))
+                self.assertEqual(due, [("evening", "2026-12-06")])
+            finally:
+                st.close()
+
+    def test_cluster_offline_preserves_jobs_and_baseline_offline_no_false_alert(self) -> None:
+        hub = _FakeHub([
+            {"worker_id": "w-down", "online": False, "active_jobs": []},
+            {"worker_id": "w-busy", "online": True, "active_jobs": ["job-1"]},
+        ])
+        daytime = dt.datetime(2026, 12, 6, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, hub=hub)
+            try:
+                st.upsert_rule(
+                    rule_id="c2", kind="cluster_workers", name="C2", config={},
+                    interval_s=60, cooldown_s=60, priority="urgent", confirm_failures=3,
+                )
+                # Baseline with w-down already offline
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                # Round 1: w-busy transiently disappears (offline), w-down still offline -> NO job_done & NO alert for w-down
+                hub.workers = [{"worker_id": "w-down", "online": False, "active_jobs": []}]
+                r1 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(r1["immediate"], [])
+                # w-busy recovers with job-1 still running -> still no job_done
+                hub.workers = [
+                    {"worker_id": "w-down", "online": False, "active_jobs": []},
+                    {"worker_id": "w-busy", "online": True, "active_jobs": ["job-1"]},
+                ]
+                r2 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(r2["immediate"], [])
+                # w-busy stays online and job-1 actually finishes -> now job_done fires once
+                hub.workers = [
+                    {"worker_id": "w-down", "online": False, "active_jobs": []},
+                    {"worker_id": "w-busy", "online": True, "active_jobs": []},
+                ]
+                r3 = w.poll_due(force=True, now_ts=1300.0, now_dt=daytime)
+                self.assertEqual(len(r3["immediate"]), 1)
+                self.assertIn("job_done", r3["immediate"][0]["dedup_key"])
+            finally:
+                st.close()
+
+    def test_ops_investigation_enforces_readonly_tool_registry(self) -> None:
+        hub = _FakeHub([{"worker_id": "w1", "online": False, "active_jobs": []}])
+        seen_tool_names: list[set[str]] = []
+
+        def fake_resident(messages, tools=None):
+            if tools is not None:
+                seen_tool_names.append({t["function"]["name"] for t in tools})
+            return {"role": "assistant", "content": "初判：节点离线。"}
+
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(hub=hub, state_dir=td, chat_fn=fake_resident, allow_direct_named_tasks=True)  # type: ignore[arg-type]
+            try:
+                report, _ = brain.investigate_ops_incident("节点 w1 离线", double_check=True)
+                self.assertTrue(seen_tool_names)
+                names = seen_tool_names[0]
+                self.assertIn("list_workers", names)
+                self.assertNotIn("remote_shell", names)
+                self.assertNotIn("run_remote_task", names)
+                self.assertNotIn("cancel_remote_job", names)
+                self.assertNotIn("watch_manage", names)
+                # When no independent smart tier is configured, heading must not falsely claim dual-model
+                if not brain._has_independent_smart_tier():
+                    self.assertIn("单模型同档复检", report)
+            finally:
+                brain.close()
+
+    def test_decode_http_body_rejects_corrupt_gzip(self) -> None:
+        from .watcher import _decode_http_body
+
+        with self.assertRaises(ValueError):
+            _decode_http_body(b"not-a-valid-gzip-stream", "gzip")
+
+    def test_watch_manage_upsert_partial_update_preserves_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st)
+            wt = WatchTools(w)
+            tool = wt.tools()[0]
+            try:
+                tool.handler(
+                    action="upsert", rule_id="r-part", kind="cluster_workers",
+                    name="Ops", interval_s=120, cooldown_s=600, priority="urgent",
+                    confirm_failures=3, investigate_on_alert=True,
+                )
+                # Partial update: only change interval_s -> must preserve confirm_failures=3, priority=urgent, investigate=True
+                out = json.loads(tool.handler(action="upsert", rule_id="r-part", kind="cluster_workers", interval_s=90))
+                self.assertEqual(out["rule"]["interval_s"], 90)
+                self.assertEqual(out["rule"]["confirm_failures"], 3)
+                self.assertEqual(out["rule"]["priority"], "urgent")
+                self.assertTrue(out["rule"]["investigate_on_alert"])
+            finally:
+                st.close()
+
+    def test_brief_preview_command_supports_morning_midday_evening(self) -> None:
+        class _FakeTG:
+            def __init__(self) -> None:
+                self.sent: list[tuple[int, str]] = []
+
+            def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None):
+                self.sent.append((chat_id, text))
+                return {"message_id": len(self.sent)}
+
+        hub = _FakeHub([])
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(hub=hub, state_dir=td, chat_fn=lambda m, tools=None: {"role": "assistant", "content": "ok"})  # type: ignore[arg-type]
+            api = _FakeTG()
+            bot = WagtailTelegramBot(api, brain, allowed_user_ids={1001}, enable_watcher=True, polish_notifications=False)  # type: ignore[arg-type]
+            try:
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/brief"}})
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/brief midday"}})
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/brief evening"}})
+                self.assertIn("手动预览", api.sent[0][1])
+                self.assertIn("静音", api.sent[1][1])
+                self.assertIn("静音", api.sent[2][1])
             finally:
                 brain.close()
 
