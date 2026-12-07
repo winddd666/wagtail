@@ -1215,6 +1215,7 @@ class TestUnifiedWatcher(unittest.TestCase):
                 worker_tools_factory=lambda: ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_worker_http),
             )
             brain.watcher._http_get = fake_gh  # type: ignore[assignment]
+            brain.watcher._http_get_ex = None
             api = _FakeTG()
             bot = WagtailTelegramBot(
                 api, brain, allowed_user_ids={1001}, notify_chat_ids={1001},
@@ -1301,8 +1302,121 @@ class TestUnifiedWatcher(unittest.TestCase):
                     }
                 })
                 self.assertEqual(len(dispatched_calls), 6)
+
+                # Confirm mode must NOT overwrite an active pending_approval (defer without marking dedup)
+                st_cur = brain.sessions.load("tg-1001")
+                st_cur["pending_approval"] = {"approval_id": "apr-manual-busy", "kind": "hub", "action": "job_start", "worker_id": "w1", "params": {}}
+                brain.sessions.save(st_cur)
+                pr_list.append({
+                    "number": 14, "title": "Busy confirm PR", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "4444444444"},
+                    "updated_at": "2026-12-07T02:10:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/14",
+                })
+                t4 = bot.tick_watcher(now_ts=1400.0, now_dt=daytime)
+                self.assertEqual(t4["auto_dispatched"], 0)
+                self.assertEqual(brain.sessions.load("tg-1001")["pending_approval"]["approval_id"], "apr-manual-busy")
             finally:
                 brain.close()
+
+    def test_targeted_github_prs_issues_commits_gitlab_iid_and_dot_r3_guards(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_obj = {
+            "number": 777, "title": "Explore discovery", "state": "open", "merged": False,
+            "draft": False, "user": {"login": "winddd666"}, "head": {"sha": "1111111111"},
+            "updated_at": "2026-12-07T01:00:00Z", "html_url": "https://github.com/cwuom/NeriPlayer/pull/777",
+        }
+        pr_comments: list[dict] = []
+        issue_obj = {
+            "number": 4010, "title": "scx_lavd EM", "state": "open", "labels": [],
+            "comments": 2, "updated_at": "2026-12-07T01:00:00Z", "html_url": "https://github.com/sched-ext/scx/issues/4010",
+        }
+        commits_list = [
+            {"sha": "aaaaaaaaaaaa", "commit": {"message": "init", "author": {"name": "xzq"}}, "parents": [{"sha": "0"}], "html_url": "https://github.com/winddd666/wagtail/commit/aaa"},
+        ]
+        gl_mr = {
+            "iid": 694, "title": "realtek 3274:9011", "author": {"username": "xzq"},
+            "state": "opened", "draft": False, "sha": "1234567890", "user_notes_count": 3,
+            "updated_at": "2026-12-07T01:00:00Z", "web_url": "https://gitlab.freedesktop.org/libfprint/libfprint/-/merge_requests/694",
+        }
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            if "/pulls/777/reviews" in url:
+                return 200, "[]"
+            if "/issues/777/comments" in url:
+                return 200, json.dumps(pr_comments)
+            if "/pulls/777" in url:
+                return 200, json.dumps(pr_obj)
+            if "/issues/4010" in url:
+                return 200, json.dumps(issue_obj)
+            if "/commits?" in url:
+                return 200, json.dumps(commits_list)
+            if "/merge_requests/694" in url:
+                return 200, json.dumps(gl_mr)
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="np-pr", kind="github_prs", name="NP PR",
+                    config={
+                        "repo": "cwuom/NeriPlayer", "numbers": [777], "track_reviews": True,
+                        "auto_dispatch": {"workers": ["qbot", "dot"], "mode": "confrim", "command_authors": ["winddd666"]},
+                    },
+                    interval_s=60, cooldown_s=0,
+                )
+                st.upsert_rule(
+                    rule_id="scx-iss", kind="github_issues", name="SCX Iss",
+                    config={"repo": "sched-ext/scx", "numbers": [4010]},
+                    interval_s=60, cooldown_s=0,
+                )
+                st.upsert_rule(
+                    rule_id="wt-cmts", kind="github_commits", name="WT Commits",
+                    config={"repo": "winddd666/wagtail", "branch": "main"},
+                    interval_s=60, cooldown_s=0,
+                )
+                st.upsert_rule(
+                    rule_id="gl-694", kind="gitlab_mrs", name="GL 694",
+                    config={"base_url": "https://gitlab.freedesktop.org", "project": "libfprint/libfprint", "iids": [694]},
+                    interval_s=60, cooldown_s=0,
+                )
+                # Baseline
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+
+                # Mutate all 4 + test /review dott typo guard & unknown mode fail-closed
+                pr_obj["state"] = "closed"
+                pr_obj["merged"] = True
+                pr_obj["updated_at"] = "2026-12-07T02:00:00Z"
+                pr_comments.append({"id": 901, "created_at": "2026-12-07T02:00:00Z", "user": {"login": "winddd666"}, "body": "/review dott"})
+                issue_obj["comments"] = 3
+                issue_obj["state"] = "closed"
+                issue_obj["updated_at"] = "2026-12-07T02:00:00Z"
+                commits_list.insert(0, {
+                    "sha": "bbbbbbbbbbbb", "commit": {"message": "Merge pull request #4", "author": {"name": "xzq"}},
+                    "parents": [{"sha": "a"}, {"sha": "c"}], "html_url": "https://github.com/winddd666/wagtail/commit/bbb",
+                })
+                gl_mr["user_notes_count"] = 4
+                gl_mr["state"] = "merged"
+
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                titles = [e["title"] for e in r2["immediate"]]
+                self.assertTrue(any("已合并 (merged)" in t for t in titles))
+                self.assertTrue(any("Issue #4010 状态更新" in t for t in titles))
+                self.assertTrue(any("合并提交 bbbbbbb" in t for t in titles))
+                self.assertTrue(any("MR !694 更新" in t for t in titles))
+                # /review dott typo must NOT trigger auto_dispatch
+                self.assertEqual(w.plan_auto_dispatches(r2["immediate"], now_dt=daytime), [])
+                # Unknown mode 'confrim' must fail closed to 'confirm'
+                fake_open_ev = {
+                    "rule_id": "np-pr",
+                    "payload": {"event_type": "pr_open", "repo": "cwuom/NeriPlayer", "pr_number": 888, "head_sha": "abc", "author": "winddd666"},
+                }
+                plans = w.plan_auto_dispatches([fake_open_ev], now_dt=daytime)
+                self.assertEqual(len(plans), 1)
+                self.assertEqual(plans[0]["mode"], "confirm")
+            finally:
+                st.close()
 
 
 if __name__ == "__main__":

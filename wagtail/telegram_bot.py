@@ -761,6 +761,15 @@ class WagtailTelegramBot:
                     }
                 )
             else:
+                # Never overwrite an active pending_approval in any target chat (defer without marking dedup)
+                busy_chats = []
+                for cid in sorted(self.notify_chat_ids):
+                    st_chk = self.brain.sessions.load(self._session_id_for_chat(cid))
+                    if st_chk.get("pending_approval") is not None:
+                        busy_chats.append(cid)
+                if busy_chats:
+                    continue
+
                 aid = f"wdisp-{uuid.uuid4().hex[:12]}"
                 pending = {
                     "approval_id": aid,
