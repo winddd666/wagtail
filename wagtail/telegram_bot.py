@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import os
@@ -264,13 +265,23 @@ class TelegramAPI:
         *,
         reply_markup: dict | None = None,
         parse_mode: str | None = None,
+        disable_notification: bool = False,
     ) -> dict:
         payload: dict = {"chat_id": int(chat_id), "text": text}
         if parse_mode:
             payload["parse_mode"] = parse_mode
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
+        if disable_notification:
+            payload["disable_notification"] = True
         return self._call("sendMessage", payload, timeout_s=20.0).get("result") or {}
+
+    def delete_message(self, chat_id: int, message_id: int) -> bool:
+        try:
+            self._call("deleteMessage", {"chat_id": int(chat_id), "message_id": int(message_id)}, timeout_s=10.0)
+            return True
+        except Exception:
+            return False
 
     def edit_message_text(
         self,
@@ -303,6 +314,25 @@ class TelegramAPI:
         except Exception:
             pass
 
+    def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
+        try:
+            self._call("setMyCommands", {"commands": commands}, timeout_s=10.0)
+            return True
+        except Exception:
+            return False
+
+
+DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "watch", "description": "查看后台 0-LLM 雷达规则"},
+    {"command": "brief", "description": "预览早报（支持 midday / evening）"},
+    {"command": "drill", "description": "五机只读体检与运维会诊"},
+    {"command": "sessions", "description": "查看活跃工作会话"},
+    {"command": "think", "description": "单轮升级聪明档模型思考"},
+    {"command": "status", "description": "查看当前模型与会话状态"},
+    {"command": "new", "description": "清空当前短对话上下文"},
+    {"command": "help", "description": "查看可用命令与说明"},
+]
+
 
 class WagtailTelegramBot:
     """Connects Telegram updates to ``WagtailBrain`` with strict owner allowlist & HITL buttons."""
@@ -314,14 +344,30 @@ class WagtailTelegramBot:
         *,
         allowed_user_ids: set[int],
         session_prefix: str = "tg",
+        enable_watcher: bool = False,
+        watcher_tick_s: float = 60.0,
+        notify_chat_ids: set[int] | None = None,
+        polish_notifications: bool = True,
+        calendar_summary_fn=None,
+        async_ops: bool = False,
     ):
         if not allowed_user_ids:
             raise ValueError("allowed_user_ids must contain at least one owner user ID")
         self.api = api
         self.brain = brain
         self.allowed_user_ids = {int(uid) for uid in allowed_user_ids}
+        self.notify_chat_ids = {int(cid) for cid in (notify_chat_ids or allowed_user_ids)}
         self.session_prefix = session_prefix
+        self.enable_watcher = bool(enable_watcher)
+        self.watcher_tick_s = max(10.0, float(watcher_tick_s))
+        self.polish_notifications = bool(polish_notifications)
+        self._calendar_summary_fn = calendar_summary_fn
+        self.async_ops = bool(async_ops)
         self._chat_session_epoch: dict[int, int] = {}
+        self._watcher_stop = threading.Event()
+        self._ops_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wagtail-ops")
+        self._ops_lock = threading.Lock()
+        self._ops_inflight_ids: set[str] = set()
 
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)
@@ -414,13 +460,57 @@ class WagtailTelegramBot:
         chat_id = int(chat_id)
         sid = self._session_id_for_chat(chat_id)
 
+        if text in ("/watch", "/watches"):
+            rules = self.brain.watcher.store.list_rules()
+            if not rules:
+                self._send_reply(chat_id, "当前未配置任何 Watcher 规则。你可以直接让我用 `watch_manage` 添加规则。")
+            else:
+                lines = [f"**Watcher 规则（{len(rules)} 条）**"]
+                for r in rules:
+                    st_icon = "🟢" if r["enabled"] else "⏸"
+                    err = f" ⚠️err={r['consecutive_errors']}" if r["consecutive_errors"] else ""
+                    lines.append(f"- {st_icon} `{r['id']}` ({r['kind']}, {r['priority']}, {r['interval_s']}s){err}")
+                self._send_reply(chat_id, "\n".join(lines))
+            return True
+
+        if text in ("/brief", "/digest") or text.startswith("/brief ") or text.startswith("/digest "):
+            parts = text.split(maxsplit=1)
+            slot = parts[1].strip().lower() if len(parts) > 1 else "morning"
+            if slot not in ("morning", "midday", "evening"):
+                self._send_reply(chat_id, "用法：`/brief`（早报预览）、`/brief midday`（午报预览）、`/brief evening`（晚报预览）")
+                return True
+            cal_text = self._fetch_today_calendar_summary() if slot == "morning" else None
+            brief, _ = self.brain.watcher.build_brief(slot, calendar_summary=cal_text)
+            if not brief:
+                slot_cn = "午报" if slot == "midday" else "晚报"
+                self._send_reply(chat_id, f"📋 当前无满足条件的增量候选，定时{slot_cn}将保持静音（手动预览，不消费队列）。")
+                return True
+            if self.polish_notifications:
+                brief = self.brain.polish_notification(brief, kind=slot)
+            self._send_reply(chat_id, f"📋 手动预览（不消费定时队列）\n\n{brief}")
+            return True
+
+        if text.startswith("/drill"):
+            drill_note = text[len("/drill"):].strip() or "演练测试：请对当前五机集群做一次无害只读体检，并由复核官输出双模型运维交接卡。"
+            self._send_reply(chat_id, "🧪 正在执行真实只读运维排查 + 双模型复核演练…")
+            report, pending = self.brain.investigate_ops_incident(
+                drill_note,
+                session_id=f"{sid}-drill",
+                double_check=True,
+            )
+            self._send_reply(chat_id, report, pending_approval=pending)
+            return True
+
         if text in ("/start", "/help"):
             self._send_reply(
                 chat_id,
                 "Wagtail 常驻大脑已就绪。\n"
                 "可用命令：\n"
-                "- 直接发消息：日常常驻模型（Qwen3.8-Flash）\n"
+                "- 直接发消息：日常常驻模型\n"
                 "- /think <问题>：单轮升级到聪明档模型\n"
+                "- /watch：查看后台 0-LLM 雷达规则\n"
+                "- /brief [midday|evening]：预览早报/午报/晚报\n"
+                "- /drill [说明]：五机只读体检与运维会诊\n"
                 "- /sessions：查看当前活跃 Logical Sessions\n"
                 "- /new：清空当前短对话上下文\n"
                 "- /status：查看当前模型与会话状态",
@@ -473,27 +563,38 @@ class WagtailTelegramBot:
             )
             typing_thread.start()
         try:
-            ph = self.api.send_message(chat_id, "思考中…")
+            try:
+                ph = self.api.send_message(chat_id, "思考中…", disable_notification=True)
+            except TypeError:
+                ph = self.api.send_message(chat_id, "思考中…")
             if isinstance(ph, dict) and ph.get("message_id") is not None:
                 placeholder_id = int(ph["message_id"])
         except Exception:
             placeholder_id = None
 
+        def _clear_placeholder() -> None:
+            if placeholder_id is not None and hasattr(self.api, "delete_message"):
+                try:
+                    self.api.delete_message(chat_id, placeholder_id)
+                except Exception:
+                    pass
+
         try:
             reply = self.brain.turn(sid, text, allow_calendar=chat.get("type") == "private")
         except Exception as exc:
             stop_typing.set()
-            self._send_reply(chat_id, f"执行出错：{exc}", replace_message_id=placeholder_id)
+            _clear_placeholder()
+            self._send_reply(chat_id, f"执行出错：{exc}")
             return True
         finally:
             stop_typing.set()
             if typing_thread is not None:
                 typing_thread.join(timeout=0.2)
+        _clear_placeholder()
         self._send_reply(
             chat_id,
             reply.text,
             pending_approval=reply.pending_approval,
-            replace_message_id=placeholder_id,
         )
         return True
 
@@ -501,32 +602,200 @@ class WagtailTelegramBot:
         while not stop_event.wait(4.0):
             self.api.send_chat_action(chat_id, "typing")
 
+    def _fetch_today_calendar_summary(self) -> str | None:
+        if self._calendar_summary_fn is not None:
+            try:
+                out = self._calendar_summary_fn()
+                return str(out).strip() if out else None
+            except Exception:
+                return None
+        try:
+            from .calendar_tools import configured_calendar_tools
+
+            ctools = configured_calendar_tools()
+            for tool in ctools:
+                if tool.name == "calendar_today":
+                    raw = tool.handler()
+                    return str(raw).strip() if raw else None
+        except Exception:
+            return None
+        return None
+
+    def _deliver_batch_to_chats(
+        self,
+        batch_key: str,
+        text: str,
+        *,
+        pending_approval: dict | None = None,
+    ) -> bool:
+        """Deliver a message to all notify_chat_ids with per-chat persistence so retries never duplicate."""
+        store = self.brain.watcher.store
+        meta_key = f"delivered_chats:{batch_key}"
+        raw_done = store.get_meta(meta_key, "") or ""
+        done_ids: set[int] = set()
+        if raw_done:
+            try:
+                done_ids = {int(x) for x in json.loads(raw_done)}
+            except Exception:
+                done_ids = set()
+
+        all_ok = True
+        for cid in sorted(self.notify_chat_ids):
+            if cid in done_ids:
+                continue
+            try:
+                self._send_reply(cid, text, pending_approval=pending_approval)
+                done_ids.add(cid)
+            except Exception as exc:
+                all_ok = False
+                print(
+                    f"[telegram_bot] delivery error chat={cid} batch={batch_key} (will retry): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        if all_ok:
+            if raw_done:
+                store.set_meta(meta_key, "")
+        elif done_ids:
+            store.set_meta(meta_key, json.dumps(sorted(done_ids)))
+        return all_ok
+
+    def _deliver_ops_events(self, ops_events: list[dict]) -> int:
+        watcher = self.brain.watcher
+        ev_ids = [e["id"] for e in ops_events]
+        batch_key = "ops:" + ",".join(sorted(ev_ids))
+        try:
+            raw_ops = watcher.format_immediate_alert(ops_events)
+            ops_text, pending = self.brain.investigate_ops_incident(raw_ops, double_check=True)
+            if self._deliver_batch_to_chats(batch_key, ops_text, pending_approval=pending):
+                watcher.store.mark_events_sent(ev_ids)
+                return len(ev_ids)
+            return 0
+        except Exception as exc:
+            print(f"[telegram_bot] ops alert delivery error (will retry): {exc}", file=sys.stderr, flush=True)
+            return 0
+        finally:
+            with self._ops_lock:
+                for eid in ev_ids:
+                    self._ops_inflight_ids.discard(eid)
+
+    def tick_watcher(self, *, now_ts: float | None = None, now_dt=None, async_ops: bool | None = None) -> dict:
+        """Execute one passive watcher tick + reliable outbox delivery + brief slot checks."""
+        watcher = self.brain.watcher
+        res = watcher.poll_due(now_ts=now_ts, now_dt=now_dt)
+        use_async_ops = self.async_ops if async_ops is None else bool(async_ops)
+
+        # Outbox pattern: always drain all unsent pending_immediate events from SQLite (survives send failures & restarts)
+        with self._ops_lock:
+            inflight = set(self._ops_inflight_ids)
+        pending_immediate = [
+            e for e in watcher.store.list_pending_immediate(limit=50)
+            if e["id"] not in inflight
+        ]
+
+        sent_immediate = 0
+        ops_dispatched_async = 0
+        if pending_immediate:
+            ops_events = [e for e in pending_immediate if (e.get("payload") or {}).get("investigate")]
+            normal_events = [e for e in pending_immediate if not (e.get("payload") or {}).get("investigate")]
+
+            if normal_events:
+                try:
+                    alert_text = watcher.format_immediate_alert(normal_events)
+                    if self.polish_notifications:
+                        alert_text = self.brain.polish_notification(alert_text, kind="alert")
+                    ev_ids = [e["id"] for e in normal_events]
+                    batch_key = "alert:" + ",".join(sorted(ev_ids))
+                    if self._deliver_batch_to_chats(batch_key, alert_text):
+                        watcher.store.mark_events_sent(ev_ids)
+                        sent_immediate += len(normal_events)
+                except Exception as exc:
+                    print(f"[telegram_bot] normal alert delivery error (will retry): {exc}", file=sys.stderr, flush=True)
+
+            if ops_events:
+                with self._ops_lock:
+                    for e in ops_events:
+                        self._ops_inflight_ids.add(e["id"])
+                if use_async_ops:
+                    self._ops_executor.submit(self._deliver_ops_events, ops_events)
+                    ops_dispatched_async += len(ops_events)
+                else:
+                    sent_immediate += self._deliver_ops_events(ops_events)
+
+        sent_slots: list[str] = []
+        for slot, today in watcher.due_brief_slots(now_dt=now_dt):
+            cal_text = self._fetch_today_calendar_summary() if slot == "morning" else None
+            brief_text, ev_ids = watcher.build_brief(slot, now_dt=now_dt, calendar_summary=cal_text)
+            if brief_text:
+                try:
+                    if self.polish_notifications:
+                        brief_text = self.brain.polish_notification(brief_text, kind=slot)
+                    if self._deliver_batch_to_chats(f"brief:{slot}:{today}", brief_text):
+                        watcher.store.mark_events_sent(ev_ids)
+                        watcher.mark_brief_sent(slot, today)
+                        sent_slots.append(slot)
+                except Exception as exc:
+                    print(f"[telegram_bot] brief delivery error ({slot}, will retry): {exc}", file=sys.stderr, flush=True)
+            else:
+                # Mark slot processed for today even if midday/evening was silent (no qualifying items)
+                watcher.mark_brief_sent(slot, today)
+
+        return {
+            "checked": res.get("checked", 0),
+            "sent_immediate": sent_immediate,
+            "ops_dispatched_async": ops_dispatched_async,
+            "sent_brief": "morning" in sent_slots,
+            "sent_slots": sent_slots,
+        }
+
+    def _watcher_loop(self) -> None:
+        while not self._watcher_stop.is_set():
+            try:
+                self.tick_watcher(async_ops=True)
+            except Exception as exc:
+                print(f"[telegram_bot] watcher tick error: {exc}", file=sys.stderr, flush=True)
+            self._watcher_stop.wait(self.watcher_tick_s)
+
     def run_forever(self, *, poll_timeout: int = 25) -> None:
         offset: int | None = None
         me = self.api.get_me()
+        if hasattr(self.api, "set_my_commands"):
+            self.api.set_my_commands(DEFAULT_BOT_COMMANDS)
         print(
             f"[telegram_bot] logged in as @{me.get('username', '?')} "
-            f"allowed_users={sorted(self.allowed_user_ids)}",
+            f"allowed_users={sorted(self.allowed_user_ids)} watcher={self.enable_watcher}",
             file=sys.stderr,
             flush=True,
         )
-        while True:
-            try:
-                updates = self.api.get_updates(offset=offset, timeout=poll_timeout)
-                for upd in updates:
-                    uid = upd.get("update_id")
-                    if isinstance(uid, int):
-                        offset = uid + 1
-                    try:
-                        self.handle_update(upd)
-                    except Exception as exc:
-                        print(f"[telegram_bot] update handling error: {exc}", file=sys.stderr, flush=True)
-            except KeyboardInterrupt:
-                print("\n[telegram_bot] shutting down", file=sys.stderr, flush=True)
-                return
-            except Exception as exc:
-                print(f"[telegram_bot] poll error: {exc}", file=sys.stderr, flush=True)
-                time.sleep(3.0)
+        watcher_thread: threading.Thread | None = None
+        if self.enable_watcher:
+            self._watcher_stop.clear()
+            watcher_thread = threading.Thread(target=self._watcher_loop, name="wagtail-watcher", daemon=True)
+            watcher_thread.start()
+        try:
+            while True:
+                try:
+                    updates = self.api.get_updates(offset=offset, timeout=poll_timeout)
+                    for upd in updates:
+                        uid = upd.get("update_id")
+                        if isinstance(uid, int):
+                            offset = uid + 1
+                        try:
+                            self.handle_update(upd)
+                        except Exception as exc:
+                            print(f"[telegram_bot] update handling error: {exc}", file=sys.stderr, flush=True)
+                except KeyboardInterrupt:
+                    print("\n[telegram_bot] shutting down", file=sys.stderr, flush=True)
+                    return
+                except Exception as exc:
+                    print(f"[telegram_bot] poll error: {exc}", file=sys.stderr, flush=True)
+                    time.sleep(3.0)
+        finally:
+            self._watcher_stop.set()
+            if watcher_thread is not None:
+                watcher_thread.join(timeout=2.0)
+            self._ops_executor.shutdown(wait=False)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -549,6 +818,24 @@ def main(argv: list[str] | None = None) -> int:
         "--require-approval-for-named-tasks",
         action="store_true",
         help="Disable direct remote_shell/run_remote_task and require approval for all mutations",
+    )
+    parser.add_argument(
+        "--enable-watcher",
+        action="store_true",
+        default=os.environ.get("WAGTAIL_ENABLE_WATCHER", "").strip().lower() in ("1", "true", "yes"),
+        help="Enable background 0-LLM Unified Watcher loop and scheduled morning brief",
+    )
+    parser.add_argument("--watcher-tick-s", type=float, default=60.0)
+    parser.add_argument("--brief-time", default=os.environ.get("WAGTAIL_BRIEF_TIME", "09:00"))
+    parser.add_argument("--midday-time", default=os.environ.get("WAGTAIL_MIDDAY_TIME", "12:30"))
+    parser.add_argument("--evening-time", default=os.environ.get("WAGTAIL_EVENING_TIME", "18:30"))
+    parser.add_argument("--midday-min-score", type=int, default=int(os.environ.get("WAGTAIL_MIDDAY_MIN_SCORE", "82")))
+    parser.add_argument("--quiet-start", default=os.environ.get("WAGTAIL_QUIET_START", "23:30"))
+    parser.add_argument("--quiet-end", default=os.environ.get("WAGTAIL_QUIET_END", "08:00"))
+    parser.add_argument(
+        "--no-llm-polish",
+        action="store_true",
+        help="Send raw 0-LLM watcher alerts/briefs without resident LLM polishing",
     )
     args = parser.parse_args(argv)
 
@@ -589,8 +876,21 @@ def main(argv: list[str] | None = None) -> int:
         allow_direct_named_tasks=not args.require_approval_for_named_tasks,
         max_calls=args.max_calls,
     )
+    brain.watcher.brief_time = args.brief_time
+    brain.watcher.midday_time = args.midday_time or None
+    brain.watcher.evening_time = args.evening_time or None
+    brain.watcher.midday_min_score = args.midday_min_score
+    brain.watcher.quiet_start = args.quiet_start
+    brain.watcher.quiet_end = args.quiet_end
     api = TelegramAPI(token)
-    bot = WagtailTelegramBot(api, brain, allowed_user_ids=allowed)
+    bot = WagtailTelegramBot(
+        api,
+        brain,
+        allowed_user_ids=allowed,
+        enable_watcher=args.enable_watcher,
+        watcher_tick_s=args.watcher_tick_s,
+        polish_notifications=not args.no_llm_polish,
+    )
     try:
         bot.run_forever()
         return 0

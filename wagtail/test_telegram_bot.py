@@ -19,6 +19,7 @@ class _FakeTGAPI:
     def __init__(self):
         self.sent: list[dict] = []
         self.edited: list[dict] = []
+        self.deleted: list[tuple[int, int]] = []
         self.actions: list[tuple[int, str]] = []
         self.callbacks: list[tuple[str, str]] = []
 
@@ -29,10 +30,22 @@ class _FakeTGAPI:
         *,
         reply_markup: dict | None = None,
         parse_mode: str | None = None,
+        disable_notification: bool = False,
     ) -> dict:
         mid = len(self.sent) + 1
-        self.sent.append({"message_id": mid, "chat_id": chat_id, "text": text, "reply_markup": reply_markup, "parse_mode": parse_mode})
+        self.sent.append({
+            "message_id": mid,
+            "chat_id": chat_id,
+            "text": text,
+            "reply_markup": reply_markup,
+            "parse_mode": parse_mode,
+            "disable_notification": disable_notification,
+        })
         return {"message_id": mid}
+
+    def delete_message(self, chat_id: int, message_id: int) -> bool:
+        self.deleted.append((chat_id, message_id))
+        return True
 
     def edit_message_text(
         self,
@@ -127,9 +140,16 @@ class TelegramBotUnitTests(unittest.TestCase):
                     bot.handle_update({"message": {"from": {"id": 10001}, "chat": {"id": 10001}, "text": "/think plan"}})
                 )
                 self.assertEqual(calls, [("resident", "hello"), ("smart", "plan")])
-                self.assertEqual(api.sent[-2]["text"], "daily answer")
+                self.assertEqual(api.sent[-4]["text"], "思考中…")
+                self.assertTrue(api.sent[-4]["disable_notification"])
+                self.assertEqual(api.sent[-3]["text"], "daily answer")
+                self.assertFalse(api.sent[-3]["disable_notification"])
+                self.assertEqual(api.sent[-2]["text"], "思考中…")
+                self.assertTrue(api.sent[-2]["disable_notification"])
                 self.assertEqual(api.sent[-1]["text"], "smart answer")
-                self.assertEqual(len(api.edited), 2)
+                self.assertFalse(api.sent[-1]["disable_notification"])
+                self.assertEqual(len(api.deleted), 2)
+                self.assertEqual(len(api.edited), 0)
                 self.assertTrue(any(act == "typing" for _, act in api.actions))
             finally:
                 brain.close()

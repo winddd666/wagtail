@@ -26,6 +26,8 @@ from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile  # noqa: E4
 from .protocol import load_token_file  # noqa: E402
 from .session import MemoryStore, SessionStore  # noqa: E402
 from .skills import SkillStore  # noqa: E402
+from .watch_tools import WatchTools  # noqa: E402
+from .watcher import UnifiedWatcher, WatchStore  # noqa: E402
 
 DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
 
@@ -46,6 +48,7 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Wagtail（运行于自研 nano
    - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`。
    - 读白名单机器文件用 `remote_read_file`；搜文件前先用 `context_index` / `remote_list_files` 锁定具体子目录再 `remote_grep`，避免直接对大根目录全盘正则扫描；若节点返回 `worker_busy` 勿反复重试。
    - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
+   - 管理主动雷达监控（GitHub Issue/PR、集群节点、RSS、网页变动与早报）用 `watch_manage`。
 {approval_section}
 4. Logical Session 与按需记忆（防唠叨纪律）：
    - 需要跨会话衔接时先用 `context_index` 看轻量元数据，再按需 `session_manage` / `memory_manage`；闲聊或单步问答绝不创建 Session，开启/恢复多步项目前先简短向用户确认。
@@ -85,6 +88,8 @@ class WagtailBrain:
         self.state_dir = pathlib.Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.core = WagtailCoreStore(self.state_dir)
+        self.watch_store = WatchStore(self.state_dir)
+        self.watcher = UnifiedWatcher(self.watch_store, hub=self.hub, core_store=self.core)
         self.memory = MemoryStore(self.state_dir)
         self.sessions = SessionStore(self.state_dir)
         self.skills = SkillStore(skills_dir or DEFAULT_SKILLS_DIR)
@@ -98,6 +103,7 @@ class WagtailBrain:
         self.tool_output_chars = tool_output_chars
 
     def close(self) -> None:
+        self.watch_store.close()
         self.core.close()
 
     def _build_system_prompt(self, session_summary: str) -> str:
@@ -135,7 +141,147 @@ class WagtailBrain:
         fn = self._resolve_chat_fn(tier=tier)
         return fn(messages, tools=schemas)
 
-    def turn(self, session_id: str, user_text: str, *, tier: str = "resident", allow_calendar: bool = True) -> BrainReply:
+    def polish_notification(self, raw_text: str, *, kind: str = "alert") -> str:
+        """Pass a 0-LLM alert/brief through one lightweight resident-LLM polish step; fallback to raw_text on any error."""
+        text = (raw_text or "").strip()
+        if not text:
+            return text
+        prompt_map = {
+            "alert": "下面是一条 0-LLM 雷达捕获的即时事件原文。请用极简、自然的中文重新组织成易读短提醒（合并同类项、突出行动点），严禁编造任何未出现的数字/时间/链接，必须保留所有关键 URL。",
+            "morning": "下面是一份 0-LLM 拼接的 09:00 早报原文。请整理成一份清爽、有重点的中文早报（严格保留原文给出的日期与星期、全部课程时间/地点、活跃会话和关键链接，禁止自行推算或改写星期，去掉机械措辞，控制在 12 行以内），严禁编造事实。",
+            "midday": "下面是一份 0-LLM 拼接的 12:30 午报增量原文。请精炼成 3–6 行高信号中文简报，保留原文关键链接，严禁编造事实。",
+            "evening": "下面是一份 0-LLM 拼接的 18:30 晚报增量原文。请精炼成 3–6 行高信号中文简报，保留原文关键链接，严禁编造事实。",
+        }
+        sys_parts = [
+            "你是个人助手 Wagtail 的消息编辑。原则：简洁克制、不唠叨、只基于提供的原文改写、绝不编造事实或丢弃链接。"
+        ]
+        if self.extra_system_prompt:
+            sys_parts.append(self.extra_system_prompt)
+        always_rules = self.core.load_always_rules_block()
+        if always_rules:
+            sys_parts.append(always_rules)
+        msgs = [
+            {"role": "system", "content": "\n\n".join(sys_parts)},
+            {"role": "user", "content": f"{prompt_map.get(kind, prompt_map['alert'])}\n\n---\n{text}"},
+        ]
+        try:
+            resp = self._call_model(msgs, None, tier="resident")
+            polished = str(resp.get("content") or "").strip()
+            return polished if polished else text
+        except Exception:
+            return text
+
+    def _has_independent_smart_tier(self) -> bool:
+        if self.smart_chat_fn is not None:
+            return True
+        if self.smart_llm_profile is not None:
+            return True
+        return resolve_llm_profile("smart") is not None
+
+    def investigate_ops_incident(
+        self,
+        incident_text: str,
+        *,
+        session_id: str = "ops-triage",
+        double_check: bool = True,
+    ) -> tuple[str, dict | None]:
+        """Run strictly read-only ops investigation via resident brain, then double-check via smart Critic tier."""
+        raw = (incident_text or "").strip()
+        if not raw:
+            return raw, None
+        triage_prompt = (
+            "收到一条经防抖确认的运维事件：\n"
+            f"{raw}\n\n"
+            "请你作为一级运维执行严格只读排查：\n"
+            "1. 调用 list_workers / host_metrics / remote_job_status / remote_job_logs（仅限只读工具，严禁直接修改生产状态）；\n"
+            "2. 给出 3 行以内的初步根因、关键证据与建议的下一步动作（若需变更只给建议，不擅自执行）。"
+        )
+        try:
+            reply = self.turn(session_id, triage_prompt, tier="resident", readonly_ops=True)
+            draft = (reply.text or "").strip()
+            pending = reply.pending_approval
+        except Exception:
+            return raw, None
+
+        if not draft:
+            return raw, pending
+
+        if not double_check:
+            return draft, pending
+
+        # Second-opinion Critic review on smart tier (heterogeneous model double-check when configured)
+        independent_smart = self._has_independent_smart_tier()
+        critic_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "你是保守派 SRE 复核官（Critic）。请审阅一级运维的排查结论，输出给不熟悉运维细节的机主看：\n"
+                    "1. 核对结论是否有真实证据支撑，标出任何推测或不确定处；\n"
+                    "2. 给出风险评级（低风险可观测 / 中风险可逆 / 高风险需人工拍板）；\n"
+                    "3. 用不超过 6 行简洁中文输出最终交接卡，包含：现象、已查证据、风险评级与建议动作。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"【原始告警】\n{raw}\n\n【一级排查草稿】\n{draft}",
+            },
+        ]
+        try:
+            critic_resp = self._call_model(critic_msgs, None, tier="smart")
+            reviewed = str(critic_resp.get("content") or "").strip()
+            if reviewed:
+                heading = "**Wagtail 双模型运维会诊**" if independent_smart else "**Wagtail 运维复核（单模型同档复检）**"
+                return f"{heading}\n{reviewed}", pending
+        except Exception:
+            pass
+        return f"**Wagtail 运维初判（单模型）**\n{draft}", pending
+
+    READONLY_OPS_TOOLS = frozenset({
+        "list_workers",
+        "host_metrics",
+        "remote_job_status",
+        "remote_job_logs",
+        "remote_job_inspect",
+        "remote_read_file",
+        "read_tool_result",
+    })
+
+    def _build_registry(
+        self,
+        ctx: RequestContext,
+        *,
+        readonly_ops: bool = False,
+        allow_calendar: bool = True,
+    ) -> tuple[ToolRegistry, MultiMachineTools]:
+        mm_tools = MultiMachineTools(
+            self.hub,
+            allow_direct_named_tasks=False if readonly_ops else self.allow_direct_named_tasks,
+        )
+        if readonly_ops:
+            allowed = [t for t in [*mm_tools.tools(), ctx.result_tool()] if t.name in self.READONLY_OPS_TOOLS]
+            return ToolRegistry(allowed), mm_tools
+        core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
+        watch_tools = WatchTools(self.watcher)
+        calendar_tools = configured_calendar_tools() if allow_calendar else []
+        return ToolRegistry([
+            *mm_tools.tools(),
+            *core_tools.tools(),
+            *watch_tools.tools(),
+            *calendar_tools,
+            *self.skills.tools(),
+            *self.memory.tools(),
+            ctx.result_tool(),
+        ]), mm_tools
+
+    def turn(
+        self,
+        session_id: str,
+        user_text: str,
+        *,
+        tier: str = "resident",
+        readonly_ops: bool = False,
+        allow_calendar: bool = True,
+    ) -> BrainReply:
         eff_tier = tier
         eff_text = user_text
         for prefix in ("/think ", "/smart "):
@@ -148,18 +294,8 @@ class WagtailBrain:
         sid = state["session_id"]
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
-        mm_tools = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
-        core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
-        calendar_tools = configured_calendar_tools() if allow_calendar else []
         ctx = RequestContext(self.tool_output_chars)
-        registry = ToolRegistry([
-            *mm_tools.tools(),
-            *core_tools.tools(),
-            *calendar_tools,
-            *self.skills.tools(),
-            *self.memory.tools(),
-            ctx.result_tool(),
-        ])
+        registry, mm_tools = self._build_registry(ctx, readonly_ops=readonly_ops, allow_calendar=allow_calendar)
         schemas = registry.schemas()
         events = EventSink()
 
