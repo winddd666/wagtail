@@ -265,13 +265,23 @@ class TelegramAPI:
         *,
         reply_markup: dict | None = None,
         parse_mode: str | None = None,
+        disable_notification: bool = False,
     ) -> dict:
         payload: dict = {"chat_id": int(chat_id), "text": text}
         if parse_mode:
             payload["parse_mode"] = parse_mode
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
+        if disable_notification:
+            payload["disable_notification"] = True
         return self._call("sendMessage", payload, timeout_s=20.0).get("result") or {}
+
+    def delete_message(self, chat_id: int, message_id: int) -> bool:
+        try:
+            self._call("deleteMessage", {"chat_id": int(chat_id), "message_id": int(message_id)}, timeout_s=10.0)
+            return True
+        except Exception:
+            return False
 
     def edit_message_text(
         self,
@@ -542,6 +552,7 @@ class WagtailTelegramBot:
             self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
             return True
 
+        placeholder_id: int | None = None
         stop_typing = threading.Event()
         typing_thread: threading.Thread | None = None
         if hasattr(self.api, "send_chat_action"):
@@ -550,17 +561,35 @@ class WagtailTelegramBot:
                 target=self._keep_typing, args=(chat_id, stop_typing), daemon=True
             )
             typing_thread.start()
+        try:
+            try:
+                ph = self.api.send_message(chat_id, "思考中…", disable_notification=True)
+            except TypeError:
+                ph = self.api.send_message(chat_id, "思考中…")
+            if isinstance(ph, dict) and ph.get("message_id") is not None:
+                placeholder_id = int(ph["message_id"])
+        except Exception:
+            placeholder_id = None
+
+        def _clear_placeholder() -> None:
+            if placeholder_id is not None and hasattr(self.api, "delete_message"):
+                try:
+                    self.api.delete_message(chat_id, placeholder_id)
+                except Exception:
+                    pass
 
         try:
             reply = self.brain.turn(sid, text)
         except Exception as exc:
             stop_typing.set()
+            _clear_placeholder()
             self._send_reply(chat_id, f"执行出错：{exc}")
             return True
         finally:
             stop_typing.set()
             if typing_thread is not None:
                 typing_thread.join(timeout=0.2)
+        _clear_placeholder()
         self._send_reply(
             chat_id,
             reply.text,
@@ -616,7 +645,6 @@ class WagtailTelegramBot:
             try:
                 self._send_reply(cid, text, pending_approval=pending_approval)
                 done_ids.add(cid)
-                store.set_meta(meta_key, json.dumps(sorted(done_ids)))
             except Exception as exc:
                 all_ok = False
                 print(
@@ -625,8 +653,11 @@ class WagtailTelegramBot:
                     flush=True,
                 )
 
-        if all_ok and raw_done:
-            store.set_meta(meta_key, "")
+        if all_ok:
+            if raw_done:
+                store.set_meta(meta_key, "")
+        elif done_ids:
+            store.set_meta(meta_key, json.dumps(sorted(done_ids)))
         return all_ok
 
     def _deliver_ops_events(self, ops_events: list[dict]) -> int:
