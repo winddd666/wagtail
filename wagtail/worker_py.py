@@ -25,6 +25,9 @@ from .protocol import (  # noqa: E402
     DEFAULT_POLL_TIMEOUT_S,
     DEFAULT_RING_BYTES,
     MAX_LOG_READ_BYTES,
+    TMUX_INTERRUPT_KEYS,
+    TMUX_SESSION_RE,
+    TMUX_TARGET_RE,
     load_token_file,
     read_host_metrics,
     validate_server_url,
@@ -52,6 +55,62 @@ _DANGEROUS_SHELL_RES = (
     re.compile(r":\s*\(\s*\)\s*\{"),
     re.compile(r"(?:\.ssh/id_|\bowner\.passphrase\b|\badmin\.token\b|\bca\.key\b)"),
 )
+_TMUX_MUTATION_SHELL_RE = re.compile(
+    r"(?:^|[;&|()\s])(?:/[^\s]*/)?tmux\b[^\n;|&]*\b"
+    r"(?:new-session|new|send-keys|send|kill-session|kill-pane|kill-window|kill-server|"
+    r"respawn-pane|respawn-window|pipe-pane|load-buffer|paste-buffer)\b"
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_SECRET_REDACT_RES = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bre_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}"),
+)
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", text or "").replace("\r\n", "\n").replace("\r", "\n")
+    for idx, pat in enumerate(_SECRET_REDACT_RES):
+        if idx == 4:
+            cleaned = pat.sub(r"\1<REDACTED>", cleaned)
+        else:
+            cleaned = pat.sub("<REDACTED>", cleaned)
+    return cleaned
+
+
+def _detect_git_branch(path_str: str) -> str | None:
+    if not path_str:
+        return None
+    try:
+        cur = pathlib.Path(path_str)
+    except Exception:
+        return None
+    for _ in range(5):
+        git_entry = cur / ".git"
+        try:
+            if git_entry.is_dir():
+                head_file = git_entry / "HEAD"
+            elif git_entry.is_file():
+                raw_gitdir = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                if not raw_gitdir.startswith("gitdir:"):
+                    return None
+                gdir = pathlib.Path(raw_gitdir.split(":", 1)[1].strip())
+                head_file = (gdir if gdir.is_absolute() else (cur / gdir)) / "HEAD"
+            else:
+                head_file = None
+            if head_file is not None and head_file.is_file():
+                ref = head_file.read_text(encoding="utf-8", errors="replace").strip()
+                if ref.startswith("ref: refs/heads/"):
+                    return ref[len("ref: refs/heads/"):]
+                return ref[:10] if ref else None
+        except OSError:
+            return None
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
 
 
 def _resolve_http_proxy(scheme: str, host: str, proxy_url: str | None = None) -> tuple[str, int] | None:
@@ -183,6 +242,8 @@ class PythonWorker:
         poll_timeout_s: int = DEFAULT_POLL_TIMEOUT_S,
         allow_insecure_http: bool = False,
         ca_cert: str | pathlib.Path | None = None,
+        enable_tmux: bool | None = None,
+        tmux_socket: str | None = None,
     ):
         if tier not in ("tier1", "tier2"):
             raise ValueError(f"PythonWorker expects tier1 or tier2, got {tier!r}")
@@ -207,6 +268,8 @@ class PythonWorker:
         self.workspace_dir = pathlib.Path(workspace_dir).resolve()
         self.ring_bytes = ring_bytes
         self.poll_timeout_s = poll_timeout_s
+        self.enable_tmux = (policy_mode == "sandbox_exec") if enable_tmux is None else bool(enable_tmux)
+        self.tmux_socket = (tmux_socket or "").strip() or None
 
         self._clients = [
             PersistentHTTPClient(
@@ -565,6 +628,10 @@ class PythonWorker:
         for pat in _DANGEROUS_SHELL_RES:
             if pat.search(command):
                 raise PermissionError("policy_denied: dangerous or secret-reading shell pattern blocked")
+        if _TMUX_MUTATION_SHELL_RE.search(command):
+            raise PermissionError(
+                "policy_denied: mutating tmux commands in shell_exec are blocked; use HITL propose_tmux_action"
+            )
 
         if cwd:
             run_cwd = pathlib.Path(cwd).expanduser().resolve()
@@ -612,6 +679,277 @@ class PythonWorker:
             "cwd": str(run_cwd),
             "duration_ms": dur_ms,
         }
+
+    def _require_tmux(self) -> list[str]:
+        if not self.enable_tmux or self.policy_mode != "sandbox_exec":
+            raise PermissionError("policy_denied: tmux operations require sandbox_exec worker with enable_tmux=True")
+        tmux_bin = shutil.which("tmux")
+        if not tmux_bin:
+            raise RuntimeError("tmux binary is not installed on this worker")
+        base = [tmux_bin]
+        if self.tmux_socket:
+            base.extend(["-L", self.tmux_socket, "-f", "/dev/null"])
+        return base
+
+    def _run_tmux_cmd(self, args: list[str], *, timeout_s: float = 5.0) -> subprocess.CompletedProcess[str]:
+        base = self._require_tmux()
+        return subprocess.run(
+            [*base, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+
+    @staticmethod
+    def _is_no_tmux_server(stderr_text: str) -> bool:
+        low = (stderr_text or "").lower()
+        return (
+            "no server running" in low
+            or "error connecting to" in low
+            or "no current client" in low
+        )
+
+    def _tmux_list(self, session: str | None = None) -> dict:
+        fmt = (
+            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t"
+            "#{pane_active}\t#{window_active}\t#{session_attached}\t#{pane_pid}\t"
+            "#{pane_width}x#{pane_height}\t#{window_activity}\t#{pane_current_command}\t#{pane_current_path}"
+        )
+        if session is not None:
+            clean_sess = session.strip()
+            if not TMUX_SESSION_RE.fullmatch(clean_sess):
+                raise ValueError(f"invalid tmux session name: {session!r}")
+            args = ["list-panes", "-s", "-t", f"={clean_sess}", "-F", fmt]
+        else:
+            args = ["list-panes", "-a", "-F", fmt]
+        proc = self._run_tmux_cmd(args)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            if self._is_no_tmux_server(err):
+                return {"running": False, "panes": []}
+            if session is not None and "can't find session" in err.lower():
+                return {"running": True, "session": session.strip(), "panes": []}
+            raise RuntimeError(f"tmux list-panes failed: {err[:240]}")
+
+        panes: list[dict] = []
+        sessions_seen: set[str] = set()
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split("\t", 12)
+            if len(parts) < 13:
+                continue
+            (
+                sname,
+                widx_s,
+                wname,
+                pidx_s,
+                pid_tag,
+                p_active_s,
+                w_active_s,
+                attached_s,
+                os_pid_s,
+                geom,
+                activity_s,
+                cmd_name,
+                cur_path,
+            ) = parts
+            sessions_seen.add(sname)
+            try:
+                widx = int(widx_s)
+            except ValueError:
+                widx = 0
+            try:
+                pidx = int(pidx_s)
+            except ValueError:
+                pidx = 0
+            panes.append({
+                "target": f"{sname}:{widx}.{pidx}",
+                "pane_id": pid_tag,
+                "session": sname,
+                "window_index": widx,
+                "window_name": wname,
+                "pane_index": pidx,
+                "active": (p_active_s == "1" and w_active_s == "1"),
+                "attached": int(attached_s) if attached_s.isdigit() else 0,
+                "pid": int(os_pid_s) if os_pid_s.isdigit() else None,
+                "size": geom,
+                "last_activity": int(activity_s) if activity_s.isdigit() else None,
+                "command": cmd_name,
+                "cwd": cur_path,
+                "git_branch": _detect_git_branch(cur_path),
+            })
+        return {
+            "running": True,
+            "session_count": len(sessions_seen),
+            "pane_count": len(panes),
+            "panes": panes,
+        }
+
+    def _tmux_capture(self, target: str, lines: int = 80, max_bytes: int = 12288) -> dict:
+        clean_target = (target or "").strip()
+        if not TMUX_TARGET_RE.fullmatch(clean_target):
+            raise ValueError(f"invalid tmux target: {target!r}")
+        line_count = max(1, min(400, int(lines)))
+        byte_cap = max(256, min(32768, int(max_bytes)))
+        proc = self._run_tmux_cmd(["capture-pane", "-p", "-J", "-S", f"-{line_count}", "-t", clean_target])
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"tmux capture-pane ({clean_target}) failed: {err[:240]}")
+
+        sanitized = _sanitize_terminal_text(proc.stdout or "")
+        # Trim trailing blank lines that empty tmux rows produce
+        stripped_lines = sanitized.splitlines()
+        while stripped_lines and not stripped_lines[-1].strip():
+            stripped_lines.pop()
+        joined = "\n".join(stripped_lines)
+        encoded = joined.encode("utf-8")
+        truncated = len(encoded) > byte_cap
+        if truncated:
+            tail_text = encoded[-byte_cap:].decode("utf-8", errors="ignore")
+            nl_idx = tail_text.find("\n")
+            if 0 <= nl_idx < 120:
+                tail_text = tail_text[nl_idx + 1:]
+            joined = tail_text
+        return {
+            "target": clean_target,
+            "lines_requested": line_count,
+            "truncated": truncated,
+            "content": joined,
+        }
+
+    def _resolve_tmux_cwd(self, cwd: str | None) -> pathlib.Path:
+        if cwd and cwd.strip():
+            raw_p = pathlib.Path(cwd.strip()).expanduser()
+            run_cwd = (raw_p if raw_p.is_absolute() else (self.workspace_dir / raw_p)).resolve()
+        else:
+            run_cwd = self.workspace_dir
+        if ".ssh" in run_cwd.parts:
+            raise PermissionError("policy_denied: sensitive cwd blocked")
+        if self.allowed_roots and not any(run_cwd == r or r in run_cwd.parents for r in self.allowed_roots):
+            raise PermissionError(f"policy_denied: cwd outside allowed_roots: {run_cwd}")
+        if not run_cwd.is_dir():
+            raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
+        return run_cwd
+
+    def _tmux_new(
+        self,
+        session: str,
+        command: str | None = None,
+        cwd: str | None = None,
+        window_name: str | None = None,
+    ) -> dict:
+        clean_sess = (session or "").strip()
+        if not TMUX_SESSION_RE.fullmatch(clean_sess):
+            raise ValueError(f"invalid tmux session name: {session!r}")
+        if command:
+            if "\r" in command or "\n" in command or "\x00" in command:
+                raise ValueError("tmux_new command must be single-line")
+            for pat in _DANGEROUS_SHELL_RES:
+                if pat.search(command):
+                    raise PermissionError("policy_denied: dangerous or secret-reading shell pattern blocked")
+        run_cwd = self._resolve_tmux_cwd(cwd)
+
+        chk = self._run_tmux_cmd(["has-session", "-t", f"={clean_sess}"])
+        if chk.returncode == 0:
+            raise ValueError(f"tmux session already exists: {clean_sess}")
+
+        new_args = ["new-session", "-d", "-s", clean_sess, "-c", str(run_cwd)]
+        if window_name and window_name.strip():
+            clean_win = window_name.strip()
+            if not TMUX_SESSION_RE.fullmatch(clean_win):
+                raise ValueError(f"invalid window_name: {window_name!r}")
+            new_args.extend(["-n", clean_win])
+        proc = self._run_tmux_cmd(new_args)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"tmux new-session failed: {err[:240]}")
+
+        pane_info = self._tmux_list(session=clean_sess)
+        first_target = (
+            pane_info["panes"][0]["target"]
+            if pane_info.get("panes")
+            else f"{clean_sess}:0.0"
+        )
+        if command and command.strip():
+            self._tmux_send(first_target, command.strip(), press_enter=True)
+        else:
+            time.sleep(0.1)
+        snap = self._tmux_capture(first_target, lines=30, max_bytes=4096)
+        return {
+            "created": True,
+            "session": clean_sess,
+            "target": first_target,
+            "cwd": str(run_cwd),
+            "command": command.strip() if command else None,
+            "preview": snap["content"],
+        }
+
+    def _tmux_send(self, target: str, text: str, press_enter: bool = True) -> dict:
+        clean_target = (target or "").strip()
+        if not TMUX_TARGET_RE.fullmatch(clean_target):
+            raise ValueError(f"invalid tmux target: {target!r}")
+        if not text or "\r" in text or "\n" in text or "\x00" in text:
+            raise ValueError("tmux_send text must be a non-empty single-line string")
+        for pat in _DANGEROUS_SHELL_RES:
+            if pat.search(text):
+                raise PermissionError("policy_denied: dangerous or secret-reading shell pattern blocked")
+
+        p1 = self._run_tmux_cmd(["send-keys", "-t", clean_target, "-l", "--", text])
+        if p1.returncode != 0:
+            err = (p1.stderr or p1.stdout or "").strip()
+            raise RuntimeError(f"tmux send-keys ({clean_target}) failed: {err[:240]}")
+        if press_enter:
+            p2 = self._run_tmux_cmd(["send-keys", "-t", clean_target, "Enter"])
+            if p2.returncode != 0:
+                err = (p2.stderr or p2.stdout or "").strip()
+                raise RuntimeError(f"tmux send-keys Enter ({clean_target}) failed: {err[:240]}")
+        time.sleep(0.2)
+        snap = self._tmux_capture(clean_target, lines=30, max_bytes=4096)
+        return {
+            "sent": True,
+            "target": clean_target,
+            "press_enter": bool(press_enter),
+            "preview": snap["content"],
+        }
+
+    def _tmux_interrupt(self, target: str, key: str = "C-c") -> dict:
+        clean_target = (target or "").strip()
+        if not TMUX_TARGET_RE.fullmatch(clean_target):
+            raise ValueError(f"invalid tmux target: {target!r}")
+        clean_key = (key or "C-c").strip()
+        if clean_key not in TMUX_INTERRUPT_KEYS:
+            raise ValueError(f"unsupported interrupt key: {key!r}")
+        proc = self._run_tmux_cmd(["send-keys", "-t", clean_target, clean_key])
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"tmux interrupt ({clean_target}) failed: {err[:240]}")
+        time.sleep(0.15)
+        snap = self._tmux_capture(clean_target, lines=25, max_bytes=4096)
+        return {
+            "interrupted": True,
+            "target": clean_target,
+            "key": clean_key,
+            "preview": snap["content"],
+        }
+
+    def _tmux_kill(self, target: str, scope: str = "session") -> dict:
+        clean_target = (target or "").strip()
+        if not TMUX_TARGET_RE.fullmatch(clean_target):
+            raise ValueError(f"invalid tmux target: {target!r}")
+        clean_scope = (scope or "session").strip()
+        if clean_scope == "pane":
+            proc = self._run_tmux_cmd(["kill-pane", "-t", clean_target])
+        elif clean_scope == "session":
+            if not TMUX_SESSION_RE.fullmatch(clean_target):
+                raise ValueError("tmux_kill with scope='session' requires a plain session name")
+            proc = self._run_tmux_cmd(["kill-session", "-t", f"={clean_target}"])
+        else:
+            raise ValueError(f"invalid tmux_kill scope: {scope!r}")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"tmux kill-{clean_scope} ({clean_target}) failed: {err[:240]}")
+        return {"killed": True, "target": clean_target, "scope": clean_scope}
 
     def execute_task(self, task: dict) -> tuple[bool, dict | None, str]:
         ttype = task.get("type", "")
@@ -730,6 +1068,63 @@ class PythonWorker:
                     snap = self.jobs.snapshot(jid)
                 return True, snap, ""
 
+            if ttype == "tmux_list":
+                return True, self._tmux_list(params.get("session")), ""
+
+            if ttype == "tmux_capture":
+                return (
+                    True,
+                    self._tmux_capture(
+                        params["target"],
+                        params.get("lines", 80),
+                        params.get("max_bytes", 12288),
+                    ),
+                    "",
+                )
+
+            if ttype == "tmux_new":
+                return (
+                    True,
+                    self._tmux_new(
+                        params["session"],
+                        params.get("command"),
+                        params.get("cwd"),
+                        params.get("window_name"),
+                    ),
+                    "",
+                )
+
+            if ttype == "tmux_send":
+                return (
+                    True,
+                    self._tmux_send(
+                        params["target"],
+                        params["text"],
+                        params.get("press_enter", True),
+                    ),
+                    "",
+                )
+
+            if ttype == "tmux_interrupt":
+                return (
+                    True,
+                    self._tmux_interrupt(
+                        params["target"],
+                        params.get("key", "C-c"),
+                    ),
+                    "",
+                )
+
+            if ttype == "tmux_kill":
+                return (
+                    True,
+                    self._tmux_kill(
+                        params["target"],
+                        params.get("scope", "session"),
+                    ),
+                    "",
+                )
+
             return False, None, f"unsupported task type: {ttype}"
         except Exception as exc:
             return False, None, f"{type(exc).__name__}: {exc}"
@@ -742,6 +1137,15 @@ class PythonWorker:
             caps.extend(["job_start", "job_cancel"])
         if self.policy_mode == "sandbox_exec":
             caps.append("shell_exec")
+            if self.enable_tmux and shutil.which("tmux"):
+                caps.extend([
+                    "tmux_list",
+                    "tmux_capture",
+                    "tmux_new",
+                    "tmux_send",
+                    "tmux_interrupt",
+                    "tmux_kill",
+                ])
         if self.tier == "tier2":
             caps.append("gpu_metrics")
         payload = {
@@ -876,6 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
         poll_timeout_s=int(cfg.get("poll_timeout_s", DEFAULT_POLL_TIMEOUT_S)),
         allow_insecure_http=args.allow_insecure_loopback or bool(cfg.get("allow_insecure_loopback", False)),
         ca_cert=args.ca_cert or cfg.get("ca_cert"),
+        enable_tmux=cfg.get("enable_tmux"),
     )
     stop_ev = threading.Event()
     try:

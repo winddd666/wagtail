@@ -30,7 +30,7 @@ import uuid
 from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
-from .protocol import load_token_file
+from .protocol import TMUX_TARGET_RE, load_token_file
 
 
 TG_API_BASE = "https://api.telegram.org"
@@ -324,6 +324,9 @@ class TelegramAPI:
 
 
 DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "tmux", "description": "查看主力机活跃 tmux 窗格或绑定窗格输出"},
+    {"command": "bind", "description": "绑定当前对话到指定 tmux 窗格 (worker:target)"},
+    {"command": "unbind", "description": "解除当前对话绑定的 tmux 窗格"},
     {"command": "watch", "description": "查看后台 0-LLM 雷达规则"},
     {"command": "brief", "description": "预览早报（支持 midday / evening）"},
     {"command": "drill", "description": "五机只读体检与运维会诊"},
@@ -373,6 +376,121 @@ class WagtailTelegramBot:
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)
         return f"{self.session_prefix}-{chat_id}" if epoch == 0 else f"{self.session_prefix}-{chat_id}-{epoch}"
+
+    def _get_bound_tmux(self, chat_id: int, sid: str) -> dict | None:
+        st = self.brain.sessions.load(sid)
+        bound = st.get("bound_tmux")
+        if isinstance(bound, dict) and bound.get("worker_id") and bound.get("target"):
+            return bound
+        raw = self.brain.watch_store.get_meta(f"tg_bound_tmux:{chat_id}", "") or ""
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("worker_id") and parsed.get("target"):
+                    st["bound_tmux"] = parsed
+                    self.brain.sessions.save(st)
+                    return parsed
+            except Exception:
+                pass
+        return None
+
+    def _set_bound_tmux(self, chat_id: int, sid: str, bound: dict | None) -> None:
+        st = self.brain.sessions.load(sid)
+        st["bound_tmux"] = bound
+        self.brain.sessions.save(st)
+        self.brain.watch_store.set_meta(
+            f"tg_bound_tmux:{chat_id}",
+            json.dumps(bound, ensure_ascii=False) if bound else "",
+        )
+
+    def _handle_tmux_command(self, chat_id: int, sid: str, arg_text: str) -> None:
+        parts = [p for p in arg_text.split() if p]
+        bound = self._get_bound_tmux(chat_id, sid)
+        # /tmux <worker_id> <target> -> direct capture preview
+        if len(parts) >= 2:
+            wid, target = parts[0], parts[1]
+            if not TMUX_TARGET_RE.fullmatch(target):
+                self._send_reply(chat_id, "用法：`/tmux [worker_id] [target]`（target 示例：`dev:0.0` 或 `%1`）")
+                return
+            try:
+                res = self.brain.hub.run_readonly_task(wid, "tmux_capture", {"target": target, "lines": 40, "max_bytes": 6144})
+            except Exception as exc:
+                self._send_reply(chat_id, f"抓取 `{wid}` → `{target}` 失败：{exc}")
+                return
+            if res.get("status") != "completed":
+                self._send_reply(chat_id, f"抓取 `{wid}` → `{target}` 未完成：{res.get('error') or res.get('status')}")
+                return
+            content = ((res.get("result") or {}).get("content") or "(空窗格)").strip()
+            self._send_reply(chat_id, f"🖥 **`{wid}` → `{target}` 最近输出**\n```text\n{content[-3000:]}\n```")
+            return
+
+        # List tmux panes across specified worker or all online tmux-capable workers
+        try:
+            workers = self.brain.hub.list_workers()
+        except Exception as exc:
+            self._send_reply(chat_id, f"读取节点列表失败：{exc}")
+            return
+
+        if len(parts) == 1:
+            target_workers = [w for w in workers if w.get("worker_id") == parts[0]]
+            if not target_workers:
+                self._send_reply(chat_id, f"未找到节点 `{parts[0]}`。")
+                return
+        else:
+            target_workers = [
+                w for w in workers
+                if "tmux_list" in (w.get("capabilities") or []) or w.get("policy_mode") == "sandbox_exec"
+            ]
+
+        if not target_workers:
+            self._send_reply(chat_id, "当前没有已声明 `tmux` 能力的主力节点。")
+            return
+
+        lines = ["🖥 **主力机 tmux 终端概览**"]
+        if bound:
+            lines.append(f"📌 当前绑定：`{bound['worker_id']}:{bound['target']}`（发 `/unbind` 可解绑）")
+        for w in target_workers:
+            wid = str(w.get("worker_id") or "?")
+            if not w.get("online"):
+                lines.append(f"\n• **`{wid}`**：离线")
+                continue
+            if w.get("capabilities") and "tmux_list" not in (w.get("capabilities") or []):
+                lines.append(f"\n• **`{wid}`**：未启用 `tmux_list` 能力")
+                continue
+            try:
+                res = self.brain.hub.run_readonly_task(wid, "tmux_list", {}, wait_s=8.0)
+            except Exception as exc:
+                lines.append(f"\n• **`{wid}`**：查询失败（{exc}）")
+                continue
+            if res.get("status") != "completed":
+                lines.append(f"\n• **`{wid}`**：{res.get('error') or res.get('status')}")
+                continue
+            data = res.get("result") or {}
+            panes = data.get("panes") or []
+            if not data.get("running") or not panes:
+                lines.append(f"\n• **`{wid}`**：无运行中的 tmux 会话")
+                continue
+            lines.append(f"\n• **`{wid}`**（{len(panes)} 个窗格）：")
+            for p in panes[:16]:
+                br = f" @ `{p['git_branch']}`" if p.get("git_branch") else ""
+                att = " [attached]" if p.get("attached") else ""
+                lines.append(
+                    f"  - `{p['target']}` (`{p.get('pane_id', '')}`) `{p.get('command', '?')}` — `{p.get('cwd', '')}`{br}{att}"
+                )
+        if bound and not parts:
+            try:
+                cap = self.brain.hub.run_readonly_task(
+                    bound["worker_id"],
+                    "tmux_capture",
+                    {"target": bound["target"], "lines": 25, "max_bytes": 4096},
+                    wait_s=8.0,
+                )
+                if cap.get("status") == "completed":
+                    tail_txt = ((cap.get("result") or {}).get("content") or "(空窗格)").strip()
+                    lines.append(f"\n**📌 绑定窗格 `{bound['worker_id']}:{bound['target']}` 实时尾部**\n```text\n{tail_txt[-1800:]}\n```")
+            except Exception:
+                pass
+        self._send_reply(chat_id, "\n".join(lines))
 
     def _send_reply(
         self,
@@ -504,6 +622,70 @@ class WagtailTelegramBot:
             self._send_reply(chat_id, report, pending_approval=pending)
             return True
 
+        if text == "/tmux" or text.startswith("/tmux "):
+            arg = text[len("/tmux"):].strip()
+            self._handle_tmux_command(chat_id, sid, arg)
+            return True
+
+        if text in ("/unbind", "/bind clear", "/bind off"):
+            self._set_bound_tmux(chat_id, sid, None)
+            self._send_reply(chat_id, "已解除当前对话的 tmux 窗格绑定。")
+            return True
+
+        if text == "/bind" or text.startswith("/bind "):
+            spec = text[len("/bind"):].strip()
+            if not spec:
+                cur = self._get_bound_tmux(chat_id, sid)
+                if cur:
+                    self._send_reply(
+                        chat_id,
+                        f"当前已绑定：`{cur['worker_id']}:{cur['target']}`\n"
+                        "发 `/tmux` 可直接看实时输出，发 `/unbind` 解除绑定。",
+                    )
+                else:
+                    self._send_reply(
+                        chat_id,
+                        "当前未绑定 tmux 窗格。\n用法：`/bind <worker_id>:<target>`（例如 `/bind nju-beast:scx:0.0` 或 `/bind laptop-arch:%0`）",
+                    )
+                return True
+            if ":" in spec and not spec.startswith("%"):
+                wid, target = spec.split(":", 1)
+            else:
+                parts = spec.split(maxsplit=1)
+                wid, target = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+            wid, target = wid.strip(), target.strip()
+            if not wid or not TMUX_TARGET_RE.fullmatch(target):
+                self._send_reply(
+                    chat_id,
+                    "格式错误。用法：`/bind <worker_id>:<target>`（例如 `/bind nju-beast:scx:0.0` 或 `/bind laptop-arch:%0`）",
+                )
+                return True
+            try:
+                workers = {w.get("worker_id"): w for w in self.brain.hub.list_workers()}
+            except Exception:
+                workers = {}
+            if workers and wid in workers:
+                w_info = workers[wid]
+                if w_info.get("tier") == "tier0" or (
+                    w_info.get("capabilities") and "tmux_capture" not in (w_info.get("capabilities") or [])
+                ):
+                    self._send_reply(chat_id, f"节点 `{wid}` 未启用 tmux 能力（仅限 `nju-beast` / `laptop-arch` 等主力节点）。")
+                    return True
+            bound_obj = {"worker_id": wid, "target": target}
+            self._set_bound_tmux(chat_id, sid, bound_obj)
+            msg_lines = [f"📌 已将当前对话绑定到 `{wid}` → `{target}`。"]
+            try:
+                cap = self.brain.hub.run_readonly_task(wid, "tmux_capture", {"target": target, "lines": 20, "max_bytes": 3072}, wait_s=8.0)
+                if cap.get("status") == "completed":
+                    preview = ((cap.get("result") or {}).get("content") or "(空窗格)").strip()
+                    msg_lines.append(f"```text\n{preview[-1500:]}\n```")
+                else:
+                    msg_lines.append(f"（提示：当前暂未抓到该窗格实时输出：{cap.get('error') or cap.get('status')}）")
+            except Exception as exc:
+                msg_lines.append(f"（提示：实时预览暂不可用：{exc}）")
+            self._send_reply(chat_id, "\n".join(msg_lines))
+            return True
+
         if text in ("/start", "/help"):
             self._send_reply(
                 chat_id,
@@ -511,6 +693,8 @@ class WagtailTelegramBot:
                 "可用命令：\n"
                 "- 直接发消息：日常常驻模型\n"
                 "- /think <问题>：单轮升级到聪明档模型\n"
+                "- /tmux [节点] [窗格]：查看主力机 tmux 会话与实时输出\n"
+                "- /bind <节点>:<窗格>：绑定当前对话到指定 tmux 窗格（/unbind 解绑）\n"
                 "- /watch：查看后台 0-LLM 雷达规则\n"
                 "- /brief [midday|evening]：预览早报/午报/晚报\n"
                 "- /drill [说明]：五机只读体检与运维会诊\n"
@@ -528,10 +712,12 @@ class WagtailTelegramBot:
         if text == "/status":
             res_prof = self.brain.llm_profile or resolve_llm_profile("resident")
             smart_prof = self.brain.smart_llm_profile or resolve_llm_profile("smart")
+            bound = self._get_bound_tmux(chat_id, sid)
             lines = [
                 f"短会话: {sid}",
                 f"常驻模型: {res_prof.model if res_prof else 'default'}",
                 f"聪明档模型: {smart_prof.model if smart_prof else 'same as resident'}",
+                f"绑定 tmux: {bound['worker_id'] + ':' + bound['target'] if bound else '未绑定'}",
             ]
             self._send_reply(chat_id, "\n".join(lines))
             return True
@@ -582,6 +768,7 @@ class WagtailTelegramBot:
                 except Exception:
                     pass
 
+        self._get_bound_tmux(chat_id, sid)
         try:
             reply = self.brain.turn(sid, text, allow_calendar=chat.get("type") == "private")
         except Exception as exc:

@@ -422,6 +422,11 @@ class ControlPlaneState:
                 raise LookupError(f"unknown worker_id: {worker_id}")
             if self.workers[worker_id]["revoked"]:
                 raise PermissionError(f"worker {worker_id} is revoked")
+            if task_type.startswith("tmux_"):
+                w_rec = self.workers[worker_id]
+                w_caps = w_rec.get("capabilities") or []
+                if w_rec.get("tier") == "tier0" or (w_caps and task_type not in w_caps):
+                    raise PermissionError(f"worker {worker_id} does not support {task_type}")
             if require_approval and not approved:
                 aid = "apr-" + uuid.uuid4().hex[:12]
                 now = time.time()

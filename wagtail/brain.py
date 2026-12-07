@@ -34,10 +34,12 @@ DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
 
 _APPROVAL_PROMPT_STRICT = """3. 变更审批边界（铁律）：
    - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
+   - 任何修改主力机 `tmux` 会话的操作（`tmux_new` / `tmux_send` / `tmux_interrupt` / `tmux_kill`）都只能调用 `propose_tmux_action` 提交待确认申请。
    - 提交后立即结束工具调用，向用户列出待确认动作并请用户回复 `ok`（或 `cancel` 取消）。只有收到系统返回的真实执行结果后，才能说明操作已执行。"""
 
 _APPROVAL_PROMPT_DIRECT = """3. 远程命令与变更边界：
    - 在 `sandbox_exec` 节点（如 `nju-beast`、`laptop-arch`）做只读诊断、查进程、跑状态/额度 CLI（如 `magpie`、`nvidia-smi`、`ps`）时，直接调用 `remote_shell` 执行，不要反复向用户索要 `ok`；本地安全墙会自动拦截危险或读取凭据的命令。
+   - 查看 `nju-beast` / `laptop-arch` 上的交互式终端状态直接调用只读 `tmux_list` 与 `tmux_capture`（Tier-0 VPS 不支持 tmux）；但任何新建 `tmux` 会话、向窗格发命令（`tmux_send`）、发 `C-c` 中断（`tmux_interrupt`）或关闭窗格/会话（`tmux_kill`）**必须**调用 `propose_tmux_action` 走人工确认（`remote_shell` 会硬性拦截写操作 tmux 命令）。
    - 在 Tier-0 VPS 节点上直接使用 `host_metrics` 和白名单 `run_remote_task`。
    - 仅对高风险破坏性变更或用户明确要求先确认的操作才需停下来请用户确认。"""
 
@@ -46,7 +48,7 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Wagtail（运行于自研 nano
 1. 事实纪律：只陈述工具实际返回的在线状态、指标、日志、调用栈和文件内容；严禁编造数字或未调用工具的内容。
 2. 工具使用：
    - 查集群概览用 `list_workers`，查单机指标/GPU/服务用 `host_metrics`（多个只读调用会并发执行）。
-   - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`。
+   - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`；查主力机（`nju-beast` / `laptop-arch`）上的活跃 `tmux` 终端用 `tmux_list` / `tmux_capture`，托管控制用 `propose_tmux_action`。
    - 读白名单机器文件用 `remote_read_file`；搜文件前先用 `context_index` / `remote_list_files` 锁定具体子目录再 `remote_grep`，避免直接对大根目录全盘正则扫描；若节点返回 `worker_busy` 勿反复重试。
    - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
    - 管理主动雷达监控（GitHub Issue/PR、集群节点、RSS、网页变动与早报）用 `watch_manage`。
@@ -109,7 +111,7 @@ class WagtailBrain:
         self.watch_store.close()
         self.core.close()
 
-    def _build_system_prompt(self, session_summary: str) -> str:
+    def _build_system_prompt(self, session_summary: str, *, bound_tmux: dict | None = None) -> str:
         approval_section = _APPROVAL_PROMPT_DIRECT if self.allow_direct_named_tasks else _APPROVAL_PROMPT_STRICT
         parts = [_BASE_SYSTEM_PROMPT.format(approval_section=approval_section)]
         if self.extra_system_prompt:
@@ -117,6 +119,12 @@ class WagtailBrain:
         always_rules = self.core.load_always_rules_block()
         if always_rules:
             parts.append("\n## 核心行为规则（always）\n" + always_rules)
+        if isinstance(bound_tmux, dict) and bound_tmux.get("worker_id") and bound_tmux.get("target"):
+            parts.append(
+                "\n## 当前绑定的 tmux 终端窗格\n"
+                f"- 默认目标：`{bound_tmux['worker_id']}` → `{bound_tmux['target']}`\n"
+                "- 当用户提到“看看终端/跑到哪了/发条命令/停掉它”且未另指其他机器或窗格时，默认对该绑定窗格调用 `tmux_capture` 或 `propose_tmux_action`。"
+            )
         if session_summary:
             parts.append("\n## 本会话较早轮次压缩摘要\n" + session_summary)
         return "\n".join(parts)
@@ -246,6 +254,8 @@ class WagtailBrain:
         "remote_job_logs",
         "remote_job_inspect",
         "remote_read_file",
+        "tmux_list",
+        "tmux_capture",
         "read_tool_result",
     })
 
@@ -307,7 +317,13 @@ class WagtailBrain:
         events = EventSink()
 
         messages: list[dict] = [
-            {"role": "system", "content": self._build_system_prompt(state.get("summary") or "")},
+            {
+                "role": "system",
+                "content": self._build_system_prompt(
+                    state.get("summary") or "",
+                    bound_tmux=state.get("bound_tmux"),
+                ),
+            },
             *list(state.get("recent_turns") or []),
             {"role": "user", "content": eff_text},
         ]
@@ -398,7 +414,13 @@ class WagtailBrain:
                 for t in tool_trace[-12:]
             ]
             synth_msgs = [
-                {"role": "system", "content": self._build_system_prompt(state.get("summary") or "")},
+                {
+                    "role": "system",
+                    "content": self._build_system_prompt(
+                        state.get("summary") or "",
+                        bound_tmux=state.get("bound_tmux"),
+                    ),
+                },
                 {
                     "role": "user",
                     "content": (

@@ -1,0 +1,356 @@
+"""Unit and end-to-end integration tests for tmux perception & HITL session management."""
+from __future__ import annotations
+
+import json
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+from wagtail.brain import WagtailBrain
+from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
+from wagtail.hub_tools import HubClient
+from wagtail.protocol import MUTATING_TASK_TYPES, validate_task_payload
+from wagtail.telegram_bot import WagtailTelegramBot
+from wagtail.worker_py import PythonWorker, _detect_git_branch, _sanitize_terminal_text
+
+
+class _FakeTG:
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str, dict | None]] = []
+        self.cb_acks: list[str] = []
+
+    def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None, disable_notification=False):
+        self.sent.append((chat_id, text, reply_markup))
+        return {"message_id": len(self.sent)}
+
+    def delete_message(self, chat_id: int, message_id: int):
+        return True
+
+    def send_chat_action(self, chat_id: int, action: str = "typing"):
+        return None
+
+    def answer_callback_query(self, cb_id: str, text: str = ""):
+        self.cb_acks.append(text)
+
+
+class TmuxProtocolAndPolicyTests(unittest.TestCase):
+    def test_validate_task_payload_blocks_option_injection_and_multiline_smuggling(self) -> None:
+        self.assertIn("tmux_new", MUTATING_TASK_TYPES)
+        self.assertIn("tmux_send", MUTATING_TASK_TYPES)
+        self.assertIn("tmux_interrupt", MUTATING_TASK_TYPES)
+        self.assertIn("tmux_kill", MUTATING_TASK_TYPES)
+        self.assertNotIn("tmux_list", MUTATING_TASK_TYPES)
+        self.assertNotIn("tmux_capture", MUTATING_TASK_TYPES)
+
+        for bad_target in ("-t", "--help", ";rm -rf /", "dev\n0", ""):
+            with self.assertRaises(ValueError):
+                validate_task_payload("tmux_capture", {"target": bad_target})
+            with self.assertRaises(ValueError):
+                validate_task_payload("tmux_send", {"target": bad_target, "text": "ls"})
+
+        for bad_sess in ("-s", ".hidden", "a:b", "a/b", ""):
+            with self.assertRaises(ValueError):
+                validate_task_payload("tmux_new", {"session": bad_sess})
+
+        # Multiline smuggling rejected in tmux_new and tmux_send
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_send", {"target": "dev:0.0", "text": "echo a\necho b"})
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_new", {"session": "dev", "command": "echo a\recho b"})
+
+        # Unsupported interrupt key rejected
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_interrupt", {"target": "dev:0.0", "key": "rm"})
+
+        # Session kill requires plain session name
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_kill", {"target": "dev:0.0", "scope": "session"})
+        clean_pane_kill = validate_task_payload("tmux_kill", {"target": "dev:0.0"})
+        self.assertEqual(clean_pane_kill["scope"], "pane")
+
+    def test_sanitizer_redacts_secrets_and_strips_ansi_and_detects_git_branch(self) -> None:
+        raw = "\x1b[32mOK\x1b[0m token=sk-1234567890abcdefghijklmnop pat=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        cleaned = _sanitize_terminal_text(raw)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("sk-1234567890", cleaned)
+        self.assertNotIn("ghp_ABCDEF", cleaned)
+        self.assertNotIn("eyJhbGciOi", cleaned)
+        self.assertIn("Bearer <REDACTED>", cleaned)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "proj"
+            (repo / ".git").mkdir(parents=True)
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/feat/tmux-session-management\n", encoding="utf-8")
+            sub = repo / "src" / "deep"
+            sub.mkdir(parents=True)
+            self.assertEqual(_detect_git_branch(str(sub)), "feat/tmux-session-management")
+
+    def test_tier0_and_non_sandbox_workers_reject_tmux_and_shell_blocks_tmux_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = ControlPlaneState(state_dir=td)
+            state.enroll_worker("vps-dmit")
+            state.register_worker("vps-dmit", {
+                "tier": "tier0",
+                "policy_mode": "named_tasks",
+                "capabilities": ["host_metrics", "job_status"],
+                "named_tasks": [],
+            })
+            with self.assertRaises(PermissionError):
+                state.request_task("vps-dmit", "tmux_list", {})
+            with self.assertRaises(PermissionError):
+                state.request_task("vps-dmit", "tmux_new", {"session": "test"})
+
+            # Non-sandbox PythonWorker refuses tmux; sandbox_exec PythonWorker blocks mutating tmux via shell_exec
+            w_obs = PythonWorker(
+                server_url="http://127.0.0.1:19999",
+                worker_id="obs",
+                token="tok",
+                tier="tier1",
+                policy_mode="named_tasks",
+                allow_insecure_http=True,
+            )
+            try:
+                ok, _, err = w_obs.execute_task({"type": "tmux_list", "params": {}})
+                self.assertFalse(ok)
+                self.assertIn("policy_denied", err)
+            finally:
+                w_obs.close()
+
+            w_sbx = PythonWorker(
+                server_url="http://127.0.0.1:19999",
+                worker_id="beast",
+                token="tok",
+                tier="tier2",
+                policy_mode="sandbox_exec",
+                allowed_roots=[td],
+                workspace_dir=td,
+                allow_insecure_http=True,
+            )
+            try:
+                for bypass_cmd in (
+                    "tmux send-keys -t dev ls Enter",
+                    "echo hi; /usr/bin/tmux new-session -d -s sneaky",
+                    "tmux kill-session -t dev",
+                ):
+                    ok, _, err = w_sbx.execute_task({"type": "shell_exec", "params": {"command": bypass_cmd}})
+                    self.assertFalse(ok, msg=bypass_cmd)
+                    self.assertIn("propose_tmux_action", err)
+
+                # Outside allowed_roots cwd blocked in tmux_new
+                outside = pathlib.Path(td).parent
+                ok_cwd, _, err_cwd = w_sbx.execute_task(
+                    {"type": "tmux_new", "params": {"session": "badcwd", "cwd": str(outside)}}
+                )
+                self.assertFalse(ok_cwd)
+                self.assertIn("allowed_roots", err_cwd)
+            finally:
+                w_sbx.close()
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux binary not installed")
+class TmuxEndToEndIntegrationTests(unittest.TestCase):
+    def test_hitl_tmux_lifecycle_and_telegram_bind_commands(self) -> None:
+        sock = f"wagtail-ut-{uuid.uuid4().hex[:10]}"
+        tmux_bin = shutil.which("tmux")
+        assert tmux_bin is not None
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            ws = base / "workspace"
+            (ws / ".git").mkdir(parents=True)
+            (ws / ".git" / "HEAD").write_text("ref: refs/heads/feat/scx-lab\n", encoding="utf-8")
+
+            cp_state = ControlPlaneState(state_dir=base / "hub")
+            worker_token = cp_state.enroll_worker("nju-beast")
+            srv = ControlPlaneServer("127.0.0.1", 0, state=cp_state).start()
+
+            worker = PythonWorker(
+                server_url=srv.base_url,
+                worker_id="nju-beast",
+                token=worker_token,
+                tier="tier2",
+                policy_mode="sandbox_exec",
+                allowed_roots=[ws],
+                workspace_dir=ws,
+                poll_timeout_s=2,
+                allow_insecure_http=True,
+                tmux_socket=sock,
+            )
+            stop_ev = threading.Event()
+            w_thread = threading.Thread(target=worker.run_forever, args=(stop_ev,), daemon=True)
+            w_thread.start()
+
+            hub = HubClient([srv.base_url], cp_state.admin_token)
+            # Wait briefly for worker registration
+            for _ in range(30):
+                wlist = hub.list_workers()
+                if wlist and wlist[0].get("online") and "tmux_list" in (wlist[0].get("capabilities") or []):
+                    break
+                time.sleep(0.05)
+
+            step = {"mode": "new", "n": 0}
+            seen_system_prompts: list[str] = []
+
+            def fake_chat(messages, tools=None):
+                if messages and messages[0].get("role") == "system":
+                    seen_system_prompts.append(messages[0]["content"])
+                step["n"] += 1
+                if step["mode"] == "new" and step["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc-1",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_tmux_action",
+                                "arguments": json.dumps({
+                                    "worker_id": "nju-beast",
+                                    "action": "tmux_new",
+                                    "session": "scx-lab",
+                                    "command": "echo READY_TMUX_42 && echo sk-1234567890abcdefghijklmnop",
+                                    "reason": "创建 scx 实验 tmux 会话",
+                                }),
+                            },
+                        }],
+                    }
+                if step["mode"] == "send" and step["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc-2",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_tmux_action",
+                                "arguments": json.dumps({
+                                    "worker_id": "nju-beast",
+                                    "action": "tmux_send",
+                                    "target": "scx-lab:0.0",
+                                    "text": "echo SECOND_CMD_OK",
+                                    "reason": "在绑定窗格运行下一步验证",
+                                }),
+                            },
+                        }],
+                    }
+                if step["mode"] == "kill" and step["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc-3",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_tmux_action",
+                                "arguments": json.dumps({
+                                    "worker_id": "nju-beast",
+                                    "action": "tmux_kill",
+                                    "target": "scx-lab",
+                                    "scope": "session",
+                                    "reason": "清理测试会话",
+                                }),
+                            },
+                        }],
+                    }
+                return {"role": "assistant", "content": "操作完成。"}
+
+            brain = WagtailBrain(
+                hub=hub,
+                state_dir=base / "brain",
+                chat_fn=fake_chat,
+                allow_direct_named_tasks=True,  # Even with direct mode on, tmux mutations MUST require HITL!
+            )
+            api = _FakeTG()
+            bot = WagtailTelegramBot(api, brain, allowed_user_ids={1001}, polish_notifications=False)  # type: ignore[arg-type]
+
+            try:
+                # 1. Before approval: no tmux server running
+                init_list = hub.run_readonly_task("nju-beast", "tmux_list", {})
+                self.assertFalse(init_list["result"]["running"])
+
+                bot.handle_update({"message": {"chat": {"id": 1001, "type": "private"}, "from": {"id": 1001}, "text": "建一个 scx-lab 会话"}})
+                card = api.sent[-1]
+                self.assertIsNotNone(card[2])
+                cb_approve = card[2]["inline_keyboard"][0][0]["callback_data"]
+                # Still NOT created before owner approves!
+                pre_list = hub.run_readonly_task("nju-beast", "tmux_list", {})
+                self.assertFalse(pre_list["result"]["running"])
+
+                # 2. Owner approves -> session created, command runs, secret redacted in capture
+                bot.handle_update({
+                    "callback_query": {
+                        "id": "cb-1",
+                        "from": {"id": 1001},
+                        "data": cb_approve,
+                        "message": {"chat": {"id": 1001}},
+                    }
+                })
+                # Poll briefly until shell echoes READY_TMUX_42
+                cap_content = ""
+                for _ in range(25):
+                    cap = hub.run_readonly_task("nju-beast", "tmux_capture", {"target": "scx-lab:0.0", "lines": 40})
+                    cap_content = cap["result"]["content"]
+                    if "READY_TMUX_42" in cap_content:
+                        break
+                    time.sleep(0.1)
+                self.assertIn("READY_TMUX_42", cap_content)
+                self.assertNotIn("sk-1234567890abcdefghijklmnop", cap_content)
+
+                live_list = hub.run_readonly_task("nju-beast", "tmux_list", {})
+                self.assertTrue(live_list["result"]["running"])
+                pane0 = live_list["result"]["panes"][0]
+                self.assertEqual(pane0["session"], "scx-lab")
+                self.assertEqual(pane0["git_branch"], "feat/scx-lab")
+
+                # 3. Telegram /bind + /new persistence + /tmux overview + bound prompt injection
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/bind nju-beast:scx-lab:0.0"}})
+                self.assertIn("已将当前对话绑定到", api.sent[-1][1])
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/new"}})
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/tmux"}})
+                self.assertIn("scx-lab:0.0", api.sent[-1][1])
+                self.assertIn("实时尾部", api.sent[-1][1])
+
+                # 4. HITL tmux_send on bound pane
+                step["mode"] = "send"
+                step["n"] = 0
+                seen_system_prompts.clear()
+                bot.handle_update({"message": {"chat": {"id": 1001, "type": "private"}, "from": {"id": 1001}, "text": "跑下一步"}})
+                self.assertTrue(any("nju-beast" in p and "scx-lab:0.0" in p for p in seen_system_prompts))
+                cb_send = api.sent[-1][2]["inline_keyboard"][0][0]["callback_data"]
+                bot.handle_update({
+                    "callback_query": {"id": "cb-2", "from": {"id": 1001}, "data": cb_send, "message": {"chat": {"id": 1001}}}
+                })
+                for _ in range(25):
+                    cap2 = hub.run_readonly_task("nju-beast", "tmux_capture", {"target": "scx-lab:0.0", "lines": 40})
+                    if "SECOND_CMD_OK" in cap2["result"]["content"]:
+                        break
+                    time.sleep(0.1)
+                self.assertIn("SECOND_CMD_OK", cap2["result"]["content"])
+
+                # 5. HITL tmux_kill cleans up session + /unbind clears binding
+                step["mode"] = "kill"
+                step["n"] = 0
+                bot.handle_update({"message": {"chat": {"id": 1001, "type": "private"}, "from": {"id": 1001}, "text": "关掉 scx-lab"}})
+                cb_kill = api.sent[-1][2]["inline_keyboard"][0][0]["callback_data"]
+                bot.handle_update({
+                    "callback_query": {"id": "cb-3", "from": {"id": 1001}, "data": cb_kill, "message": {"chat": {"id": 1001}}}
+                })
+                after_kill = hub.run_readonly_task("nju-beast", "tmux_list", {})
+                self.assertEqual(after_kill["result"]["panes"], [])
+
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/unbind"}})
+                self.assertIn("已解除", api.sent[-1][1])
+            finally:
+                stop_ev.set()
+                w_thread.join(timeout=3.0)
+                srv.close()
+                brain.close()
+                subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

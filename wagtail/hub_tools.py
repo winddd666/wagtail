@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 
 from tool_registry import Parameter, Tool
+from .protocol import TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE
 
 DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluster"
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
@@ -318,6 +319,116 @@ class MultiMachineTools:
     def _remote_job_inspect(self, worker_id: str, job_id: str) -> str:
         return self._call_readonly(worker_id, "job_inspect", {"job_id": job_id})
 
+    def _tmux_list(self, worker_id: str, session: str | None = None) -> str:
+        params: dict = {}
+        if session is not None and session.strip():
+            clean_s = session.strip()
+            if not TMUX_SESSION_RE.fullmatch(clean_s):
+                return "错误：session 名称格式非法（仅限字母、数字、_、.、-，且不能以符号开头）。"
+            params["session"] = clean_s
+        return self._call_readonly(worker_id, "tmux_list", params)
+
+    def _tmux_capture(
+        self,
+        worker_id: str,
+        target: str,
+        lines: int = 80,
+        max_bytes: int = 12288,
+    ) -> str:
+        clean_t = (target or "").strip()
+        if not TMUX_TARGET_RE.fullmatch(clean_t):
+            return "错误：target 格式非法（示例：'dev'、'dev:0.0' 或 '%1'）。"
+        clamped_lines = max(1, min(400, int(lines)))
+        clamped_bytes = max(256, min(32768, int(max_bytes)))
+        return self._call_readonly(
+            worker_id,
+            "tmux_capture",
+            {"target": clean_t, "lines": clamped_lines, "max_bytes": clamped_bytes},
+        )
+
+    def _propose_tmux_action(
+        self,
+        worker_id: str,
+        action: str,
+        reason: str,
+        target: str | None = None,
+        session: str | None = None,
+        command: str | None = None,
+        text: str | None = None,
+        cwd: str | None = None,
+        window_name: str | None = None,
+        press_enter: bool = True,
+        key: str = "C-c",
+        scope: str | None = None,
+    ) -> str:
+        act = (action or "").strip()
+        if act not in ("tmux_new", "tmux_send", "tmux_interrupt", "tmux_kill"):
+            return "错误：action 只能是 tmux_new、tmux_send、tmux_interrupt 或 tmux_kill。"
+        clean_reason = (reason or "").strip()
+        if not clean_reason:
+            return "错误：必须提供清晰的操作理由 reason。"
+
+        params: dict = {}
+        if act == "tmux_new":
+            clean_s = (session or "").strip()
+            if not TMUX_SESSION_RE.fullmatch(clean_s):
+                return "错误：tmux_new 必须提供合法的 session 名称（如 'scx-bench'）。"
+            params["session"] = clean_s
+            if command is not None and command.strip():
+                if "\r" in command or "\n" in command or "\x00" in command:
+                    return "错误：command 必须是单行命令（禁止包含换行符）。"
+                params["command"] = command.strip()
+            if cwd is not None and cwd.strip():
+                params["cwd"] = cwd.strip()
+            if window_name is not None and window_name.strip():
+                if not TMUX_SESSION_RE.fullmatch(window_name.strip()):
+                    return "错误：window_name 格式非法。"
+                params["window_name"] = window_name.strip()
+        else:
+            clean_t = (target or "").strip()
+            if not TMUX_TARGET_RE.fullmatch(clean_t):
+                return f"错误：{act} 必须提供合法的 target（如 'dev'、'dev:0.0' 或 '%1'）。"
+            params["target"] = clean_t
+            if act == "tmux_send":
+                if text is None or not text or "\r" in text or "\n" in text or "\x00" in text:
+                    return "错误：tmux_send 的 text 必须是非空单行文本（禁止包含换行符）。"
+                params["text"] = text
+                params["press_enter"] = bool(press_enter)
+            elif act == "tmux_interrupt":
+                clean_k = (key or "C-c").strip()
+                if clean_k not in TMUX_INTERRUPT_KEYS:
+                    return f"错误：key 只能是 {TMUX_INTERRUPT_KEYS} 之一。"
+                params["key"] = clean_k
+            elif act == "tmux_kill":
+                eff_scope = (scope or ("pane" if (clean_t.startswith("%") or ":" in clean_t) else "session")).strip()
+                if eff_scope not in ("session", "pane"):
+                    return "错误：scope 只能是 'session' 或 'pane'。"
+                if eff_scope == "session" and not TMUX_SESSION_RE.fullmatch(clean_t):
+                    return "错误：scope='session' 时 target 必须是纯会话名。"
+                params["scope"] = eff_scope
+
+        try:
+            apr = self.hub.request_approval(worker_id, act, params)
+        except Exception as exc:
+            return f"错误：{exc}"
+
+        record = {
+            "approval_id": apr["approval_id"],
+            "worker_id": worker_id,
+            "action": act,
+            "params": params,
+            "reason": clean_reason,
+            "expires_at": apr.get("expires_at"),
+        }
+        self.pending_approvals.append(record)
+        return (
+            f"已创建待确认 tmux 终端操作申请（approval_id={record['approval_id']}，尚未执行）：\n"
+            f"- 目标机器: {worker_id}\n"
+            f"- 动作: {act} {json.dumps(params, ensure_ascii=False)}\n"
+            f"- 理由: {clean_reason}\n"
+            "请立即停止继续调用修改类工具，向用户清晰展示目标窗格与将执行的命令/按键，等待用户点击批准或回复 ok。"
+        )
+
     def _run_remote_task(self, worker_id: str, task_name: str, wait_seconds: int = 4) -> str:
         clean_name = (task_name or "").strip()
         if not clean_name:
@@ -535,6 +646,28 @@ class MultiMachineTools:
                 self._remote_job_inspect,
                 concurrency="shared",
             ),
+            Tool(
+                "tmux_list",
+                "只读列出主力开发机（nju-beast、laptop-arch）上所有活跃 tmux 会话与窗格（含 target、当前命令、cwd、git 分支、是否附着）。",
+                {
+                    "worker_id": Parameter("目标 worker_id（仅支持开启 tmux 的 sandbox_exec 节点，如 nju-beast、laptop-arch）。"),
+                    "session": Parameter("可选：仅筛选指定 tmux 会话名。", required=False),
+                },
+                self._tmux_list,
+                concurrency="shared",
+            ),
+            Tool(
+                "tmux_capture",
+                "只读抓取主力开发机（nju-beast、laptop-arch）指定 tmux 窗格最近 N 行终端输出（自动清洗 ANSI 控制码并脱敏常见密钥）。",
+                {
+                    "worker_id": Parameter("目标 worker_id（如 nju-beast、laptop-arch）。"),
+                    "target": Parameter("目标窗格标识，如 'dev'、'dev:0.0' 或 '%1'。"),
+                    "lines": Parameter("向回抓取的行数（1..400，默认 80）。", "integer", required=False),
+                    "max_bytes": Parameter("最大返回字节数（256..32768，默认 12288）。", "integer", required=False),
+                },
+                self._tmux_capture,
+                concurrency="shared",
+            ),
         ]
         if self.allow_direct_named_tasks:
             items.extend([
@@ -591,6 +724,28 @@ class MultiMachineTools:
                     "job_id": Parameter("当 action=job_cancel 时必填的任务编号。", required=False),
                 },
                 self._propose_remote_action,
+                concurrency="exclusive",
+            )
+        )
+        items.append(
+            Tool(
+                "propose_tmux_action",
+                "在主力开发机（nju-beast、laptop-arch）上提议变更类 tmux 终端托管操作（tmux_new 新建会话、tmux_send 发送单行命令、tmux_interrupt 发送 C-c 等中断键、tmux_kill 关闭会话/窗格）。始终要求人工审批后才真正执行。",
+                {
+                    "worker_id": Parameter("目标 worker_id（仅限 nju-beast、laptop-arch 等开启 tmux 的节点）。"),
+                    "action": Parameter("tmux_new、tmux_send、tmux_interrupt 或 tmux_kill。"),
+                    "reason": Parameter("向用户解释此操作目的的简短中文理由。"),
+                    "target": Parameter("当 action 为 tmux_send / tmux_interrupt / tmux_kill 时必填的目标窗格或会话（如 'dev:0.0'、'%1'、'dev'）。", required=False),
+                    "session": Parameter("当 action=tmux_new 时必填的新会话名称（如 'scx-build'）。", required=False),
+                    "command": Parameter("当 action=tmux_new 时可选：创建会话后立即执行的单行初始命令。", required=False),
+                    "text": Parameter("当 action=tmux_send 时必填：要字面量发送到窗格的单行命令或输入。", required=False),
+                    "cwd": Parameter("当 action=tmux_new 时可选的工作目录。", required=False),
+                    "window_name": Parameter("当 action=tmux_new 时可选的初始窗口名。", required=False),
+                    "press_enter": Parameter("当 action=tmux_send 时是否在末尾发送回车（默认 true）。", "boolean", required=False),
+                    "key": Parameter("当 action=tmux_interrupt 时发送的控制键（C-c / C-d / C-z / Escape，默认 C-c）。", required=False),
+                    "scope": Parameter("当 action=tmux_kill 时关闭范围：'session' 或 'pane'。", required=False),
+                },
+                self._propose_tmux_action,
                 concurrency="exclusive",
             )
         )
