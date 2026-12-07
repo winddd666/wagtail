@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import pathlib
 import tempfile
 import unittest
 from zoneinfo import ZoneInfo
@@ -727,6 +728,693 @@ class TestUnifiedWatcher(unittest.TestCase):
                 r2 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
                 self.assertEqual(len(r2["immediate"]), 1)
                 self.assertTrue(r2["immediate"][0]["payload"].get("recovered_from_offline"))
+            finally:
+                st.close()
+
+    def test_github_prs_tracks_reviews_and_comments_only_when_updated(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        calls: list[str] = []
+        pr_state = {"updated_at": "2026-12-07T01:00:00Z", "reviews": [], "comments": []}
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            calls.append(url)
+            if "/pulls?" in url:
+                return 200, json.dumps([{
+                    "number": 3, "title": "Watcher", "draft": False,
+                    "user": {"login": "winddd666"},
+                    "head": {"sha": "abc1234567"},
+                    "updated_at": pr_state["updated_at"],
+                    "html_url": "https://github.com/winddd666/wagtail/pull/3",
+                }])
+            if "/pulls/3/reviews" in url:
+                return 200, json.dumps(pr_state["reviews"])
+            if "/issues/3/comments" in url:
+                return 200, json.dumps(pr_state["comments"])
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gh-pr-rev", kind="github_prs", name="PRs",
+                    config={"repo": "winddd666/wagtail", "track_reviews": True},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                # Baseline -> 1 HTTP call (no review/comment fetch)
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                self.assertEqual(len(calls), 1)
+                # Idle PR (updated_at unchanged) -> still only 1 HTTP call, zero review fetch
+                w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(calls), 2)
+                # New review + comment arrive and updated_at advances
+                pr_state["updated_at"] = "2026-12-07T02:00:00Z"
+                pr_state["reviews"] = [{
+                    "id": 9001, "state": "COMMENTED", "submitted_at": "2026-12-07T02:00:00Z",
+                    "user": {"login": "dot-workerr[bot]"}, "body": "LGTM, no P0/P1.",
+                    "html_url": "https://github.com/winddd666/wagtail/pull/3#pullrequestreview-9001",
+                }]
+                pr_state["comments"] = [{
+                    "id": 8001, "created_at": "2026-12-07T02:00:00Z",
+                    "user": {"login": "qbot-worker[bot]"}, "body": "57 tests OK",
+                    "html_url": "https://github.com/winddd666/wagtail/pull/3#issuecomment-8001",
+                }]
+                r3 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(len(r3["immediate"]), 2)
+                titles = [e["title"] for e in r3["immediate"]]
+                self.assertTrue(any("dot-workerr[bot]: COMMENTED" in t for t in titles))
+                self.assertTrue(any("qbot-worker[bot]" in t for t in titles))
+            finally:
+                st.close()
+
+    def test_lore_list_atom_thread_dedup_and_author_override(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        atom_v1 = """<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>urn:uuid:1</id>
+            <title>[PATCH v1] sched_ext: add fifo helper</title>
+            <author><name>Alice</name><email>alice@example.com</email></author>
+            <link href="https://lore.kernel.org/sched-ext/1/"/>
+            <updated>2026-12-07T01:00:00Z</updated>
+          </entry>
+        </feed>"""
+        atom_v2 = """<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>urn:uuid:3</id>
+            <title>Re: [PATCH v1] sched_ext: add fifo helper</title>
+            <author><name>Tejun Heo</name><email>tj@kernel.org</email></author>
+            <link href="https://lore.kernel.org/sched-ext/3/"/>
+            <updated>2026-12-07T02:10:00Z</updated>
+          </entry>
+          <entry>
+            <id>urn:uuid:2</id>
+            <title>Re: [PATCH v1] sched_ext: add fifo helper</title>
+            <author><name>Bob</name><email>bob@example.com</email></author>
+            <link href="https://lore.kernel.org/sched-ext/2/"/>
+            <updated>2026-12-07T02:00:00Z</updated>
+          </entry>
+          <entry>
+            <id>urn:uuid:4</id>
+            <title>[PATCH] sched_ext: new idle balancer</title>
+            <author><name>Carol</name><email>carol@example.com</email></author>
+            <link href="https://lore.kernel.org/sched-ext/4/"/>
+            <updated>2026-12-07T02:20:00Z</updated>
+          </entry>
+        </feed>"""
+        feed = {"body": atom_v1}
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=lambda u, h=None, t=15.0: (200, feed["body"]))
+            try:
+                st.upsert_rule(
+                    rule_id="lore-scx", kind="lore_list", name="lore sched-ext",
+                    config={"list": "sched-ext", "keywords": ["sched_ext"], "authors": ["tj@kernel.org"]},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                feed["body"] = atom_v2
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                # Bob's reply on already-seen thread is deduped; Tejun (watched author) & Carol (new thread) fire
+                self.assertEqual(len(r2["immediate"]), 2)
+                summaries = [e["summary"] for e in r2["immediate"]]
+                self.assertTrue(any("Tejun Heo" in s for s in summaries))
+                self.assertTrue(any("Carol" in s for s in summaries))
+                self.assertFalse(any("Bob" in s for s in summaries))
+            finally:
+                st.close()
+
+    def test_gitlab_mrs_and_issues_watcher(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        mr_data = [{"iid": 12, "title": "Fix DRM", "author": {"username": "dev"}, "draft": True, "sha": "1111111111", "user_notes_count": 0, "updated_at": "2026-12-07T01:00:00Z", "web_url": "https://gitlab.example.com/g/r/-/merge_requests/12"}]
+        issue_data = [{"iid": 5, "title": "Bug A", "labels": ["bug"], "user_notes_count": 1, "updated_at": "2026-12-07T01:00:00Z", "web_url": "https://gitlab.example.com/g/r/-/issues/5"}]
+
+        def fake_http(url, headers=None, timeout=15.0):
+            if "merge_requests" in url:
+                return 200, json.dumps(mr_data)
+            return 200, json.dumps(issue_data)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gl-mr", kind="gitlab_mrs", name="GL MR",
+                    config={"base_url": "https://gitlab.example.com", "project": "g/r"},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                st.upsert_rule(
+                    rule_id="gl-iss", kind="gitlab_issues", name="GL Issue",
+                    config={"base_url": "https://gitlab.example.com", "project": "g/r"},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                mr_data[0]["draft"] = False
+                mr_data[0]["user_notes_count"] = 2
+                issue_data[0]["user_notes_count"] = 3
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(r2["immediate"]), 2)
+                self.assertTrue(any("转为 Ready" in e["summary"] and "评论 0→2" in e["summary"] for e in r2["immediate"]))
+                self.assertTrue(any("评论 1→3" in e["summary"] for e in r2["immediate"]))
+            finally:
+                st.close()
+
+    def test_webpage_marker_slicing_and_added_lines_diff(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pages = {
+            "html": "<html><body><div>HEADER</div><!--START--><p>HW1 due Dec 1</p><!--END--><footer>Clock 12:00</footer></body></html>"
+        }
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=lambda u, h=None, t=15.0: (200, pages["html"]))
+            try:
+                st.upsert_rule(
+                    rule_id="course-hw", kind="webpage", name="课程作业",
+                    config={"url": "https://course.example.edu/hw", "start_marker": "<!--START-->", "end_marker": "<!--END-->"},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                # Footer clock change outside markers -> NO alert
+                pages["html"] = "<html><body><div>HEADER</div><!--START--><p>HW1 due Dec 1</p><!--END--><footer>Clock 12:05</footer></body></html>"
+                r1 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(r1["immediate"], [])
+                # New assignment added inside markers -> alert includes exact added line
+                pages["html"] = "<html><body><div>HEADER</div><!--START--><p>HW1 due Dec 1</p><p>HW2 due Dec 14</p><!--END--><footer>Clock 12:05</footer></body></html>"
+                r2 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(len(r2["immediate"]), 1)
+                self.assertIn("HW2 due Dec 14", r2["immediate"][0]["summary"])
+            finally:
+                st.close()
+
+    def test_script_probe_allowlist_items_and_auth_expired(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st)
+            wdir = pathlib.Path(td) / "watchers"
+            wdir.mkdir(parents=True, exist_ok=True)
+            mode_file = pathlib.Path(td) / "mode.txt"
+            probe = wdir / "demo_probe.py"
+            probe.write_text(
+                f"import json, pathlib\n"
+                f"m = pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
+                f"if m == 'base':\n"
+                f"    print(json.dumps({{'items': [{{'id': 'hw1', 'title': 'HW1'}}]}}))\n"
+                f"elif m == 'new':\n"
+                f"    print(json.dumps({{'items': [{{'id': 'hw1', 'title': 'HW1'}}, {{'id': 'hw2', 'title': 'HW2 posted', 'summary': 'Due Friday'}}]}}))\n"
+                f"else:\n"
+                f"    print(json.dumps({{'auth_expired': True, 'message': '教学立方 Cookie 已过期'}}))\n",
+                encoding="utf-8",
+            )
+            try:
+                # Path traversal must fail safely
+                st.upsert_rule(rule_id="bad-script", kind="script", name="Bad", config={"script": "../evil.py"}, interval_s=60, cooldown_s=60)
+                bad_res = w.poll_due(force=True, rule_id="bad-script", now_ts=1000.0, now_dt=daytime)
+                self.assertFalse(bad_res["results"][0]["ok"])
+
+                st.upsert_rule(rule_id="demo-script", kind="script", name="教学立方", config={"script": "demo_probe.py"}, interval_s=60, cooldown_s=60, priority="normal")
+                mode_file.write_text("base")
+                w.poll_due(force=True, rule_id="demo-script", now_ts=1000.0, now_dt=daytime)
+
+                mode_file.write_text("new")
+                r_new = w.poll_due(force=True, rule_id="demo-script", now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(r_new["immediate"]), 1)
+                self.assertIn("HW2 posted", r_new["immediate"][0]["title"])
+
+                mode_file.write_text("expired")
+                r_exp = w.poll_due(force=True, rule_id="demo-script", now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(len(r_exp["immediate"]), 1)
+                self.assertIn("登录态已过期", r_exp["immediate"][0]["title"])
+            finally:
+                st.close()
+
+    def test_external_ingest_event_dedup_and_quiet_hours(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        night = dt.datetime(2026, 12, 7, 23, 50, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            try:
+                r1 = st.ingest_external_event(
+                    source="changedetection", title="课程公告更新", summary="新增作业3",
+                    dedup_key="cd-1", url="https://course.example.edu", priority="normal", now_dt=daytime,
+                )
+                self.assertTrue(r1["ok"] and not r1["duplicate"])
+                self.assertEqual(r1["delivery_status"], "pending_immediate")
+                # Duplicate dedup_key suppressed
+                r_dup = st.ingest_external_event(
+                    source="changedetection", title="课程公告更新", summary="新增作业3",
+                    dedup_key="cd-1", priority="normal", now_dt=daytime,
+                )
+                self.assertTrue(r_dup["duplicate"])
+                # Quiet hours -> queued_digest
+                r_night = st.ingest_external_event(
+                    source="changedetection", title="夜间更新", summary="详情",
+                    dedup_key="cd-2", priority="normal", now_dt=night,
+                )
+                self.assertEqual(r_night["delivery_status"], "queued_digest")
+            finally:
+                st.close()
+
+    def test_github_prs_retries_after_503_and_does_not_replay_old_reviews(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_state = {
+            "updated_at": "2026-12-07T01:00:00Z",
+            "fail_rev": False,
+            "reviews": [
+                {"id": 100, "state": "COMMENTED", "submitted_at": "2026-12-07T00:30:00Z", "user": {"login": "old"}, "body": "old rev"},
+            ],
+            "comments": [],
+        }
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            if "/pulls?" in url:
+                return 200, json.dumps([{
+                    "number": 4, "title": "Stage 2", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "1111111111"},
+                    "updated_at": pr_state["updated_at"], "html_url": "https://github.com/winddd666/wagtail/pull/4",
+                }])
+            if "/pulls/4/reviews" in url:
+                if pr_state["fail_rev"]:
+                    return 503, "Service Unavailable"
+                return 200, json.dumps(pr_state["reviews"])
+            return 200, json.dumps(pr_state["comments"])
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gh-503", kind="github_prs", name="PR 503",
+                    config={"repo": "winddd666/wagtail", "track_reviews": True},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                # Baseline + 1 idle poll
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+
+                # New review arrives, updated_at advances, but reviews endpoint returns 503
+                pr_state["updated_at"] = "2026-12-07T02:00:00Z"
+                pr_state["reviews"].append({
+                    "id": 200, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-07T02:00:00Z",
+                    "user": {"login": "qbot-worker[bot]"}, "body": "Fix P1",
+                })
+                pr_state["fail_rev"] = True
+                r_503 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(r_503["immediate"], [])
+
+                # Next poll: reviews endpoint recovers, PR updated_at did NOT change -> must retry and emit ONLY new review #200 (never replay #100)
+                pr_state["fail_rev"] = False
+                r_rec = w.poll_due(force=True, now_ts=1300.0, now_dt=daytime)
+                self.assertEqual(len(r_rec["immediate"]), 1)
+                self.assertIn("qbot-worker[bot]", r_rec["immediate"][0]["title"])
+            finally:
+                st.close()
+
+    def test_script_probe_strips_secret_env_vars(self) -> None:
+        import os
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st)
+            wdir = pathlib.Path(td) / "watchers"
+            wdir.mkdir(parents=True, exist_ok=True)
+            (wdir / "env_check.py").write_text(
+                "import json, os\n"
+                "leaked = 'WAGTAIL_TEST_SECRET' in os.environ\n"
+                "print(json.dumps({'items': [{'id': 'e1', 'title': 'leaked=' + str(leaked)}]}))\n",
+                encoding="utf-8",
+            )
+            os.environ["WAGTAIL_TEST_SECRET"] = "top-secret-value"
+            try:
+                st.upsert_rule(rule_id="env-test", kind="script", name="Env", config={"script": "env_check.py"}, interval_s=60, cooldown_s=60)
+                # Baseline
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                # Mutate script id to verify output content
+                (wdir / "env_check.py").write_text(
+                    "import json, os\n"
+                    "leaked = 'WAGTAIL_TEST_SECRET' in os.environ\n"
+                    "print(json.dumps({'items': [{'id': 'e2', 'title': 'leaked=' + str(leaked)}]}))\n",
+                    encoding="utf-8",
+                )
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(r2["immediate"]), 1)
+                self.assertIn("leaked=False", r2["immediate"][0]["title"])
+            finally:
+                os.environ.pop("WAGTAIL_TEST_SECRET", None)
+                st.close()
+
+    def test_github_prs_auto_dispatch_granularity_dedup_and_daily_cap(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_list: list[dict] = []
+        comments_map: dict[int, list[dict]] = {}
+        reviews_map: dict[int, list[dict]] = {}
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            if "/pulls?" in url:
+                return 200, json.dumps(pr_list)
+            for num, cmts in comments_map.items():
+                if f"/issues/{num}/comments" in url:
+                    return 200, json.dumps(cmts)
+            for num, revs in reviews_map.items():
+                if f"/pulls/{num}/reviews" in url:
+                    return 200, json.dumps(revs)
+            return 200, "[]"
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gh-auto",
+                    kind="github_prs",
+                    name="PR Auto",
+                    config={
+                        "repo": "winddd666/wagtail",
+                        "track_reviews": True,
+                        "auto_dispatch": {
+                            "workers": ["qbot", "dot"],
+                            "on_events": ["pr_open", "pr_ready", "pr_review_cmd"],
+                            "mode": "auto",
+                            "max_daily": 2,
+                            "command_authors": ["winddd666"],
+                        },
+                    },
+                    interval_s=60,
+                    cooldown_s=0,
+                    priority="normal",
+                )
+                # Baseline empty
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+
+                # 1. Draft PR opens -> pr_open_draft -> must NOT trigger auto_dispatch
+                pr_list.append({
+                    "number": 10, "title": "Draft feat", "draft": True,
+                    "user": {"login": "winddd666"}, "head": {"sha": "aaaaaaaaaa"},
+                    "updated_at": "2026-12-07T01:00:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/10",
+                })
+                r_draft = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_draft["immediate"], now_dt=daytime), [])
+
+                # 2. Ordinary commit while draft -> pr_update -> must NOT trigger
+                pr_list[0]["head"] = {"sha": "bbbbbbbbbb"}
+                pr_list[0]["updated_at"] = "2026-12-07T01:10:00Z"
+                r_upd = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_upd["immediate"], now_dt=daytime), [])
+
+                # 3. Draft -> Ready -> pr_ready -> triggers both qbot & dot (daily count 1/2)
+                pr_list[0]["draft"] = False
+                pr_list[0]["updated_at"] = "2026-12-07T01:20:00Z"
+                r_ready = w.poll_due(force=True, now_ts=1300.0, now_dt=daytime)
+                plans_ready = w.plan_auto_dispatches(r_ready["immediate"], now_dt=daytime)
+                self.assertEqual(len(plans_ready), 1)
+                self.assertEqual(plans_ready[0]["workers"], ["qbot", "dot"])
+                self.assertEqual(plans_ready[0]["event_type"], "pr_ready")
+                # Persist dedup + daily count as executor would
+                for wk in plans_ready[0]["workers"]:
+                    st.set_meta(f"auto_disp:gh-auto:{plans_ready[0]['dedup_scope']}:{wk}", "t1")
+                st.set_meta(plans_ready[0]["day_meta_key"], "1")
+                # Re-evaluating same event is deduped
+                self.assertEqual(w.plan_auto_dispatches(r_ready["immediate"], now_dt=daytime), [])
+
+                # 4. Non-owner /review comment + bot review -> must NOT trigger
+                pr_list[0]["updated_at"] = "2026-12-07T01:30:00Z"
+                comments_map[10] = [
+                    {"id": 501, "created_at": "2026-12-07T01:30:00Z", "user": {"login": "stranger"}, "body": "/review"},
+                ]
+                reviews_map[10] = [
+                    {"id": 601, "state": "COMMENTED", "submitted_at": "2026-12-07T01:30:00Z", "user": {"login": "qbot-worker[bot]"}, "body": "LGTM"},
+                ]
+                r_noise = w.poll_due(force=True, now_ts=1400.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_noise["immediate"], now_dt=daytime), [])
+
+                # 5. Owner /review qbot -> triggers ONLY qbot (daily count 2/2)
+                pr_list[0]["updated_at"] = "2026-12-07T01:40:00Z"
+                comments_map[10].append(
+                    {"id": 502, "created_at": "2026-12-07T01:40:00Z", "user": {"login": "winddd666"}, "body": "/review qbot"},
+                )
+                r_cmd = w.poll_due(force=True, now_ts=1500.0, now_dt=daytime)
+                plans_cmd = w.plan_auto_dispatches(r_cmd["immediate"], now_dt=daytime)
+                self.assertEqual(len(plans_cmd), 1)
+                self.assertEqual(plans_cmd[0]["workers"], ["qbot"])
+                self.assertEqual(plans_cmd[0]["event_type"], "pr_review_cmd")
+                st.set_meta(plans_cmd[0]["day_meta_key"], "2")
+
+                # 6. Next owner /review exceeds max_daily=2 -> blocked by daily budget
+                pr_list[0]["updated_at"] = "2026-12-07T01:50:00Z"
+                comments_map[10].append(
+                    {"id": 503, "created_at": "2026-12-07T01:50:00Z", "user": {"login": "winddd666"}, "body": "/review"},
+                )
+                r_cap = w.poll_due(force=True, now_ts=1600.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_cap["immediate"], now_dt=daytime), [])
+            finally:
+                st.close()
+
+    def test_telegram_bot_tick_watcher_auto_dispatch_auto_and_confirm_modes(self) -> None:
+        from .worker_tools import ExternalWorkerTools
+
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_list: list[dict] = []
+        dispatched_calls: list[tuple[str, dict]] = []
+
+        def fake_gh(url: str, headers=None, timeout=15.0):
+            if "/pulls?" in url:
+                return 200, json.dumps(pr_list)
+            return 200, "[]"
+
+        def fake_worker_http(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8"))
+            dispatched_calls.append((url, payload))
+            return 202, '{"ok":true}'
+
+        class _FakeTG:
+            def __init__(self) -> None:
+                self.sent: list[tuple[int, str, dict | None]] = []
+                self.cb_acks: list[str] = []
+
+            def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None):
+                self.sent.append((chat_id, text, reply_markup))
+                return {"message_id": len(self.sent)}
+
+            def answer_callback_query(self, cb_id: str, text: str = ""):
+                self.cb_acks.append(text)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            wdir = base / "workers"
+            wdir.mkdir(parents=True, exist_ok=True)
+            (wdir / "qbot-webhook.json").write_text(json.dumps({"url": "https://qbot.local/hook", "token": "tok"}), encoding="utf-8")
+            (wdir / "dot-mail.json").write_text(
+                json.dumps({"provider": "resend", "api_key": "re_test", "from": "bot@example.com", "to": "dot@example.com"}),
+                encoding="utf-8",
+            )
+            brain = WagtailBrain(
+                hub=_FakeHub([]),  # type: ignore[arg-type]
+                state_dir=base,
+                chat_fn=lambda m, tools=None: {"role": "assistant", "content": "已派发。"},
+                worker_tools_factory=lambda: ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_worker_http),
+            )
+            brain.watcher._http_get = fake_gh  # type: ignore[assignment]
+            brain.watcher._http_get_ex = None
+            api = _FakeTG()
+            bot = WagtailTelegramBot(
+                api, brain, allowed_user_ids={1001}, notify_chat_ids={1001},
+                enable_watcher=True, polish_notifications=False,
+            )  # type: ignore[arg-type]
+            try:
+                brain.watcher.mark_brief_sent("morning", "2026-12-07")
+                brain.watcher.mark_brief_sent("midday", "2026-12-07")
+                brain.watch_store.upsert_rule(
+                    rule_id="gh-auto-live",
+                    kind="github_prs",
+                    name="Wagtail PRs",
+                    config={
+                        "repo": "winddd666/wagtail",
+                        "auto_dispatch": {
+                            "workers": ["qbot", "dot"],
+                            "on_events": ["pr_open", "pr_ready", "pr_review_cmd"],
+                            "mode": "auto",
+                            "max_daily": 4,
+                        },
+                    },
+                    interval_s=60,
+                    cooldown_s=600,
+                    priority="normal",
+                )
+                # Baseline
+                bot.tick_watcher(now_ts=1000.0, now_dt=daytime)
+                # PR #11 opens -> triggers auto dispatch to both qbot and dot
+                pr_list.append({
+                    "number": 11, "title": "Auto feat", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "1111111111"},
+                    "updated_at": "2026-12-07T02:00:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/11",
+                })
+                t1 = bot.tick_watcher(now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(t1["auto_dispatched"], 1)
+                self.assertEqual(len(dispatched_calls), 2)
+                self.assertTrue(any("自动派发审查" in m[1] for m in api.sent))
+
+                # Second PR #12 opens DURING cooldown (queued_digest, not immediate) -> still auto-dispatches!
+                pr_list.append({
+                    "number": 12, "title": "Second PR in cooldown", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "2222222222"},
+                    "updated_at": "2026-12-07T02:02:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/12",
+                })
+                t2 = bot.tick_watcher(now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(t2["auto_dispatched"], 1)
+                self.assertEqual(len(dispatched_calls), 4)
+
+                # Switch rule to confirm mode & open PR #13 -> stages approval card, no dispatch until button clicked
+                brain.watch_store.upsert_rule(
+                    rule_id="gh-auto-live",
+                    kind="github_prs",
+                    name="Wagtail PRs",
+                    config={
+                        "repo": "winddd666/wagtail",
+                        "auto_dispatch": {
+                            "workers": ["qbot", "dot"],
+                            "on_events": ["pr_open"],
+                            "mode": "confirm",
+                            "max_daily": 4,
+                        },
+                    },
+                    interval_s=60,
+                    cooldown_s=0,
+                    priority="normal",
+                )
+                pr_list.append({
+                    "number": 13, "title": "Confirm PR", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "3333333333"},
+                    "updated_at": "2026-12-07T02:05:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/13",
+                })
+                t3 = bot.tick_watcher(now_ts=1300.0, now_dt=daytime)
+                self.assertEqual(t3["auto_dispatched"], 1)
+                self.assertEqual(len(dispatched_calls), 4)  # Still 4 before approval!
+                card = next(m for m in api.sent if m[2] is not None)
+                cb_data = card[2]["inline_keyboard"][0][0]["callback_data"]
+                self.assertTrue(cb_data.startswith("approve:wdisp-"))
+                bot.handle_update({
+                    "callback_query": {
+                        "id": "cb-confirm-1",
+                        "from": {"id": 1001},
+                        "data": cb_data,
+                        "message": {"chat": {"id": 1001}},
+                    }
+                })
+                self.assertEqual(len(dispatched_calls), 6)
+
+                # Confirm mode must NOT overwrite an active pending_approval (defer without marking dedup)
+                st_cur = brain.sessions.load("tg-1001")
+                st_cur["pending_approval"] = {"approval_id": "apr-manual-busy", "kind": "hub", "action": "job_start", "worker_id": "w1", "params": {}}
+                brain.sessions.save(st_cur)
+                pr_list.append({
+                    "number": 14, "title": "Busy confirm PR", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "4444444444"},
+                    "updated_at": "2026-12-07T02:10:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/14",
+                })
+                t4 = bot.tick_watcher(now_ts=1400.0, now_dt=daytime)
+                self.assertEqual(t4["auto_dispatched"], 0)
+                self.assertEqual(brain.sessions.load("tg-1001")["pending_approval"]["approval_id"], "apr-manual-busy")
+            finally:
+                brain.close()
+
+    def test_targeted_github_prs_issues_commits_gitlab_iid_and_dot_r3_guards(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_obj = {
+            "number": 777, "title": "Explore discovery", "state": "open", "merged": False,
+            "draft": False, "user": {"login": "winddd666"}, "head": {"sha": "1111111111"},
+            "updated_at": "2026-12-07T01:00:00Z", "html_url": "https://github.com/cwuom/NeriPlayer/pull/777",
+        }
+        pr_comments: list[dict] = []
+        issue_obj = {
+            "number": 4010, "title": "scx_lavd EM", "state": "open", "labels": [],
+            "comments": 2, "updated_at": "2026-12-07T01:00:00Z", "html_url": "https://github.com/sched-ext/scx/issues/4010",
+        }
+        commits_list = [
+            {"sha": "aaaaaaaaaaaa", "commit": {"message": "init", "author": {"name": "xzq"}}, "parents": [{"sha": "0"}], "html_url": "https://github.com/winddd666/wagtail/commit/aaa"},
+        ]
+        gl_mr = {
+            "iid": 694, "title": "realtek 3274:9011", "author": {"username": "xzq"},
+            "state": "opened", "draft": False, "sha": "1234567890", "user_notes_count": 3,
+            "updated_at": "2026-12-07T01:00:00Z", "web_url": "https://gitlab.freedesktop.org/libfprint/libfprint/-/merge_requests/694",
+        }
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            if "/pulls/777/reviews" in url:
+                return 200, "[]"
+            if "/issues/777/comments" in url:
+                return 200, json.dumps(pr_comments)
+            if "/pulls/777" in url:
+                return 200, json.dumps(pr_obj)
+            if "/issues/4010" in url:
+                return 200, json.dumps(issue_obj)
+            if "/commits?" in url:
+                return 200, json.dumps(commits_list)
+            if "/merge_requests/694" in url:
+                return 200, json.dumps(gl_mr)
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="np-pr", kind="github_prs", name="NP PR",
+                    config={
+                        "repo": "cwuom/NeriPlayer", "numbers": [777], "track_reviews": True,
+                        "auto_dispatch": {"workers": ["qbot", "dot"], "mode": "confrim", "command_authors": ["winddd666"]},
+                    },
+                    interval_s=60, cooldown_s=0,
+                )
+                st.upsert_rule(
+                    rule_id="scx-iss", kind="github_issues", name="SCX Iss",
+                    config={"repo": "sched-ext/scx", "numbers": [4010]},
+                    interval_s=60, cooldown_s=0,
+                )
+                st.upsert_rule(
+                    rule_id="wt-cmts", kind="github_commits", name="WT Commits",
+                    config={"repo": "winddd666/wagtail", "branch": "main"},
+                    interval_s=60, cooldown_s=0,
+                )
+                st.upsert_rule(
+                    rule_id="gl-694", kind="gitlab_mrs", name="GL 694",
+                    config={"base_url": "https://gitlab.freedesktop.org", "project": "libfprint/libfprint", "iids": [694]},
+                    interval_s=60, cooldown_s=0,
+                )
+                # Baseline
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+
+                # Mutate all 4 + test /review dott typo guard & unknown mode fail-closed
+                pr_obj["state"] = "closed"
+                pr_obj["merged"] = True
+                pr_obj["updated_at"] = "2026-12-07T02:00:00Z"
+                pr_comments.append({"id": 901, "created_at": "2026-12-07T02:00:00Z", "user": {"login": "winddd666"}, "body": "/review dott"})
+                issue_obj["comments"] = 3
+                issue_obj["state"] = "closed"
+                issue_obj["updated_at"] = "2026-12-07T02:00:00Z"
+                commits_list.insert(0, {
+                    "sha": "bbbbbbbbbbbb", "commit": {"message": "Merge pull request #4", "author": {"name": "xzq"}},
+                    "parents": [{"sha": "a"}, {"sha": "c"}], "html_url": "https://github.com/winddd666/wagtail/commit/bbb",
+                })
+                gl_mr["user_notes_count"] = 4
+                gl_mr["state"] = "merged"
+
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                titles = [e["title"] for e in r2["immediate"]]
+                self.assertTrue(any("已合并 (merged)" in t for t in titles))
+                self.assertTrue(any("Issue #4010 状态更新" in t for t in titles))
+                self.assertTrue(any("合并提交 bbbbbbb" in t for t in titles))
+                self.assertTrue(any("MR !694 更新" in t for t in titles))
+                # /review dott typo must NOT trigger auto_dispatch
+                self.assertEqual(w.plan_auto_dispatches(r2["immediate"], now_dt=daytime), [])
+                # Unknown mode 'confrim' must fail closed to 'confirm'
+                fake_open_ev = {
+                    "rule_id": "np-pr",
+                    "payload": {"event_type": "pr_open", "repo": "cwuom/NeriPlayer", "pr_number": 888, "head_sha": "abc", "author": "winddd666"},
+                }
+                plans = w.plan_auto_dispatches([fake_open_ev], now_dt=daytime)
+                self.assertEqual(len(plans), 1)
+                self.assertEqual(plans[0]["mode"], "confirm")
             finally:
                 st.close()
 

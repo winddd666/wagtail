@@ -39,8 +39,9 @@ DEFAULT_CONSTRAINTS = [
     "Only operate on the repositories explicitly specified in data.dispatch_repo and data.target_repo.",
     "Never push directly to main/master; create a qbot/<task_id> (or worker/<task_id>) branch and open a PR for code changes.",
     "Never print or commit private keys (.pem) or full GitHub/Webhook tokens.",
-    "ACK protocol: within 5-15 seconds of waking up (before heavy reading), send an immediate ACK — add an 'eyes' reaction on the target Issue/PR, and for Issues switch status label to status:running.",
-    "For native PR review tasks (data.pr_number is set): clone/fetch the PR head locally, run relevant tests and minimal reproductions for high-severity findings (note any missing runtime deps explicitly), then submit a native GitHub PR review (COMMENT / REQUEST_CHANGES / APPROVE) directly on that PR with idempotent marker <!-- wagtail-task:<task_id> -->.",
+    "ACK protocol: within 5-15 seconds of waking up (before heavy reading), send an immediate ACK — add an 'eyes' reaction on the target Issue/PR (and for re-reviews/Issues with an existing eyes reaction, post a 1-line comment 'ACK <!-- wagtail-task:<task_id> -->' or switch Issue label to status:running).",
+    "For native PR review tasks (data.pr_number is set): clone/fetch the PR head locally, run all runnable tests (use unittest.mock / in-memory handlers if local sockets are restricted), and audit all 5 dimensions before concluding (state machine/retry/races, security/auth/env boundaries, cross-file call-chain callers, config/backwards-compat gaps, tests/docs) — do not stop early after 1-2 findings.",
+    "Severity calibration & native inline review: distinguish P0/P1 (merge blockers: data loss, security bypass, broken core flow — state realistic single-owner deployment trigger preconditions) vs P2 (should fix) vs Nit. Attach code-specific findings as native GitHub inline PR review comments (comments[] on exact file/line in Files changed) and keep the top-level review body concise (<=10 lines summary + verified/skipped tests + <!-- wagtail-task:<task_id> -->).",
     "For Issue tasks (data.issue_number is set): read all existing comments first, set status:running, post structured results back to the Issue, then set status:review (or status:blocked).",
     "Minimize token usage: prefer shell/python filtering over reading large files raw, and avoid opening a browser unless strictly required.",
     "If blocked or uncertain, report the blocker on the Issue/PR and stop instead of retrying blindly.",
@@ -81,8 +82,14 @@ def load_worker_config(worker: str, config_path: Path | None = None) -> dict[str
     if worker == "dot":
         provider = out.get("provider", "").lower()
         if provider == "resend" or (out.get("api_key") and out.get("from") and out.get("to") and not out.get("smtp_host")):
+            missing = [k for k in ("api_key", "from", "to") if not out.get(k)]
+            if missing:
+                raise ValueError(f"Invalid Resend config in {chosen}: missing required keys {missing}.")
             out["mode"] = "resend"
-        elif out.get("smtp_host") and out.get("username") and out.get("password") and out.get("to"):
+        elif provider == "smtp" or out.get("smtp_host"):
+            missing = [k for k in ("smtp_host", "username", "password", "to") if not out.get(k)]
+            if missing:
+                raise ValueError(f"Invalid SMTP config in {chosen}: missing required keys {missing}.")
             out["mode"] = "smtp"
     return out
 
@@ -234,16 +241,18 @@ def _build_dot_doorbell_content(payload: dict[str, Any]) -> tuple[str, str]:
     issue_num = payload["data"].get("issue_number")
     task_id = payload["data"]["task_id"]
     dispatch_repo = payload["data"].get("dispatch_repo") or DEFAULT_DISPATCH_REPO
+    target_repo = payload["data"].get("target_repo") or dispatch_repo
     if pr_num is not None:
-        subject = f"[wagtail:dot] PR #{pr_num} ({dispatch_repo})"
+        subject = f"[wagtail:dot] PR #{pr_num} ({target_repo}) [t:{task_id}]"
         body_lines = [
             f"dispatch_repo: {dispatch_repo}",
+            f"target_repo: {target_repo}",
             f"pr_number: {pr_num}",
             f"task_id: {task_id}",
         ]
     elif issue_num is not None:
         suffix = f" ({dispatch_repo})" if dispatch_repo != DEFAULT_DISPATCH_REPO else ""
-        subject = f"[wagtail:dot] Issue #{issue_num}{suffix}"
+        subject = f"[wagtail:dot] Issue #{issue_num}{suffix} [t:{task_id}]"
         body_lines = [
             f"dispatch_repo: {dispatch_repo}",
             f"issue_number: {issue_num}",
@@ -484,8 +493,9 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.check_ack:
+        ack_repo = (args.target_repo or args.dispatch_repo) if args.pr is not None else args.dispatch_repo
         ack = check_worker_ack(
-            dispatch_repo=args.dispatch_repo,
+            dispatch_repo=ack_repo,
             worker=args.worker,
             issue_number=args.issue,
             pr_number=args.pr,
@@ -508,7 +518,8 @@ def main() -> int:
     issue_number = args.issue
     issue_url = f"https://github.com/{args.dispatch_repo}/issues/{issue_number}" if issue_number is not None else None
     pr_number = args.pr
-    pr_url = f"https://github.com/{args.dispatch_repo}/pull/{pr_number}" if pr_number is not None else None
+    pr_repo = args.target_repo or args.dispatch_repo
+    pr_url = f"https://github.com/{pr_repo}/pull/{pr_number}" if pr_number is not None else None
 
     if not args.dry_run:
         if args.create_issue:
@@ -538,7 +549,7 @@ def main() -> int:
                 comment=args.comment,
             )
         elif args.pr is not None and args.comment and not args.no_issue_update:
-            _run_gh(["pr", "comment", str(args.pr), "-R", args.dispatch_repo, "--body", args.comment])
+            _run_gh(["pr", "comment", str(args.pr), "-R", pr_repo, "--body", args.comment])
 
     payload = build_payload(
         worker=args.worker,

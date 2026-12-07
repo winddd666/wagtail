@@ -24,16 +24,32 @@ import os
 import pathlib
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-VALID_KINDS = ("github_issues", "github_prs", "cluster_workers", "rss", "webpage", "aihot_resets", "aihot_items")
+VALID_KINDS = (
+    "github_issues",
+    "github_prs",
+    "github_commits",
+    "cluster_workers",
+    "rss",
+    "webpage",
+    "aihot_resets",
+    "aihot_items",
+    "lore_list",
+    "gitlab_mrs",
+    "gitlab_issues",
+    "script",
+)
 VALID_PRIORITIES = ("urgent", "normal", "digest_only")
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_QUIET_START = "23:30"
@@ -166,13 +182,16 @@ def _default_http_get_ex(
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), _decode_http_body(raw, resp_headers.get("content-encoding", "")), resp_headers
     except urllib.error.HTTPError as exc:
-        raw = exc.read(MAX_HTTP_BODY_BYTES)
-        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
         try:
-            body_text = _decode_http_body(raw, resp_headers.get("content-encoding", ""))
-        except ValueError:
-            body_text = raw.decode("utf-8", errors="replace")
-        return int(exc.code), body_text, resp_headers
+            raw = exc.read(MAX_HTTP_BODY_BYTES)
+            resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+            try:
+                body_text = _decode_http_body(raw, resp_headers.get("content-encoding", ""))
+            except ValueError:
+                body_text = raw.decode("utf-8", errors="replace")
+            return int(exc.code), body_text, resp_headers
+        finally:
+            exc.close()
 
 
 def _parse_feed_entries(xml_text: str, max_items: int = 20) -> list[dict[str, str]]:
@@ -362,8 +381,13 @@ class WatchStore:
                     ),
                 )
             else:
-                # Reset baseline if config changed meaningfully
-                reset_state = existing["config_json"] != cfg_json
+                # Reset baseline only if source-scanning config changed (editing auto_dispatch hook alone preserves state)
+                try:
+                    old_cfg_cmp = {k: v for k, v in json.loads(existing["config_json"]).items() if k != "auto_dispatch"}
+                except Exception:
+                    old_cfg_cmp = None
+                new_cfg_cmp = {k: v for k, v in config.items() if k != "auto_dispatch"}
+                reset_state = old_cfg_cmp != new_cfg_cmp
                 if reset_state:
                     self._conn.execute(
                         """
@@ -382,12 +406,12 @@ class WatchStore:
                     self._conn.execute(
                         """
                         UPDATE watch_rules
-                        SET kind=?, name=?, interval_s=?, cooldown_s=?, priority=?, enabled=?,
+                        SET kind=?, name=?, config_json=?, interval_s=?, cooldown_s=?, priority=?, enabled=?,
                             confirm_failures=?, investigate_on_alert=?, updated_at=?
                         WHERE id=?
                         """,
                         (
-                            kind, name.strip() or rid, interval_val, cooldown_val,
+                            kind, name.strip() or rid, cfg_json, interval_val, cooldown_val,
                             priority, int(enabled), confirm_val, investigate_val, now_iso, rid,
                         ),
                     )
@@ -589,6 +613,69 @@ class WatchStore:
             )
             self._conn.commit()
 
+    def ingest_external_event(
+        self,
+        *,
+        source: str,
+        title: str,
+        summary: str,
+        dedup_key: str | None = None,
+        url: str | None = None,
+        priority: str = "normal",
+        payload: dict[str, Any] | None = None,
+        tz_name: str = DEFAULT_TZ,
+        quiet_start: str = DEFAULT_QUIET_START,
+        quiet_end: str = DEFAULT_QUIET_END,
+        now_dt: dt.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Accept a push event from an external collector (e.g. changedetection.io) into watch_events."""
+        src_clean = _clean_rule_id(source or "external")
+        rule_id = f"ingest-{src_clean}"
+        prio = priority if priority in VALID_PRIORITIES else "normal"
+        now_iso = _iso_utc()
+        cfg_json = json.dumps({"passive_ingest": True, "source": src_clean}, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO watch_rules
+                (id, kind, name, config_json, interval_s, cooldown_s, priority, enabled,
+                 confirm_failures, investigate_on_alert, created_at, updated_at)
+                VALUES (?, 'script', ?, ?, 86400, 300, ?, 0, 1, 0, ?, ?)
+                """,
+                (rule_id, f"外部推入: {src_clean}", cfg_json, prio, now_iso, now_iso),
+            )
+            self._conn.commit()
+        clean_title = (title or "").strip()[:240]
+        if not clean_title:
+            raise ValueError("title is required")
+        clean_summary = (summary or clean_title).strip()[:1000]
+        dkey = (dedup_key or "").strip()
+        if not dkey:
+            dkey = hashlib.sha256(f"{clean_title}\n{clean_summary}\n{url or ''}".encode("utf-8")).hexdigest()[:20]
+        quiet = is_quiet_hours(now_dt, tz_name=tz_name, quiet_start=quiet_start, quiet_end=quiet_end)
+        if prio == "digest_only":
+            dstatus = "queued_digest"
+        elif prio == "urgent":
+            dstatus = "pending_immediate"
+        else:
+            dstatus = "queued_digest" if quiet else "pending_immediate"
+        saved = self.record_event(
+            rule_id=rule_id,
+            dedup_key=dkey,
+            priority=prio,
+            title=clean_title,
+            summary=clean_summary,
+            url=(url or "").strip() or None,
+            payload={"source": src_clean, "ingested": True, **(payload or {})},
+            delivery_status=dstatus,
+        )
+        return {
+            "ok": True,
+            "duplicate": saved is None,
+            "delivery_status": dstatus if saved is not None else "duplicate",
+            "event": saved,
+        }
+
 
 class UnifiedWatcher:
     """Runs passive 0-LLM watchers, applies anti-nagging policy, and builds morning briefs."""
@@ -651,6 +738,13 @@ class UnifiedWatcher:
         }
         token_env = str(cfg.get("token_env") or "GITHUB_TOKEN").strip()
         tok = os.environ.get(token_env, "").strip()
+        if not tok:
+            tok_file = self.store.state_dir / "github.token"
+            if tok_file.is_file():
+                try:
+                    tok = tok_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    tok = ""
         if tok:
             hdrs["Authorization"] = f"Bearer {tok}"
         return hdrs
@@ -664,34 +758,83 @@ class UnifiedWatcher:
             raise ValueError("github_issues requires config.repo='owner/repo'")
         state_filter = str(cfg.get("state") or "open").strip()
         watch_labels = [str(lb).strip() for lb in (cfg.get("labels") or []) if str(lb).strip()]
+        watch_numbers = [int(n) for n in (cfg.get("numbers") or []) if str(n).strip().isdigit()]
+        watch_author = str(cfg.get("author") or "").strip().lower()
 
-        url = f"https://api.github.com/repos/{repo}/issues?state={state_filter}&per_page=30"
-        status, body = self._http_get(url, self._github_headers(cfg), 15.0)
-        if not (200 <= status < 300):
-            raise RuntimeError(f"GitHub issues HTTP {status}: {body[:160]}")
-        raw_items = json.loads(body)
-        if not isinstance(raw_items, list):
-            raise RuntimeError("Unexpected GitHub issues payload")
+        prev_state = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        prev = prev_state.get("items") if isinstance(prev_state, dict) else None
+        prev_etag = str(prev_state.get("etag") or "") if isinstance(prev_state, dict) else ""
+        gh_headers = self._github_headers(cfg)
 
         current: dict[str, dict[str, Any]] = {}
-        for item in raw_items:
-            if "pull_request" in item:
-                continue
-            num = str(item["number"])
-            labels = sorted(str(lb.get("name") or "") for lb in (item.get("labels") or []) if isinstance(lb, dict))
-            if watch_labels and not any(lb in labels for lb in watch_labels):
-                continue
-            current[num] = {
-                "title": str(item.get("title") or ""),
-                "labels": labels,
-                "comments": int(item.get("comments") or 0),
-                "updated_at": str(item.get("updated_at") or ""),
-                "url": str(item.get("html_url") or ""),
-            }
+        new_etag = prev_etag
+        if watch_numbers:
+            item_etags: dict[str, str] = dict((prev_state or {}).get("item_etags") or {})
+            for num_i in watch_numbers:
+                num = str(num_i)
+                hdrs = dict(gh_headers)
+                if item_etags.get(num) and prev and num in prev:
+                    hdrs["If-None-Match"] = item_etags[num]
+                status, body, resp_hdrs = self._fetch(
+                    f"https://api.github.com/repos/{repo}/issues/{num_i}",
+                    hdrs,
+                    15.0,
+                )
+                if status == 304 and prev and num in prev:
+                    current[num] = prev[num]
+                    continue
+                if not (200 <= status < 300):
+                    raise RuntimeError(f"GitHub issue #{num_i} HTTP {status}: {body[:160]}")
+                item = json.loads(body)
+                if resp_hdrs.get("etag"):
+                    item_etags[num] = resp_hdrs["etag"]
+                labels = sorted(str(lb.get("name") or "") for lb in (item.get("labels") or []) if isinstance(lb, dict))
+                current[num] = {
+                    "title": str(item.get("title") or ""),
+                    "state": str(item.get("state") or "open"),
+                    "labels": labels,
+                    "comments": int(item.get("comments") or 0),
+                    "updated_at": str(item.get("updated_at") or ""),
+                    "url": str(item.get("html_url") or ""),
+                }
+            if prev is None:
+                return {"items": current, "item_etags": item_etags}, []
+        else:
+            item_etags = {}
+            url = f"https://api.github.com/repos/{repo}/issues?state={state_filter}&per_page=30"
+            hdrs = dict(gh_headers)
+            if prev_etag and prev is not None:
+                hdrs["If-None-Match"] = prev_etag
+            status, body, resp_hdrs = self._fetch(url, hdrs, 15.0)
+            if status == 304 and prev_state is not None:
+                return prev_state, []
+            if not (200 <= status < 300):
+                raise RuntimeError(f"GitHub issues HTTP {status}: {body[:160]}")
+            if resp_hdrs.get("etag"):
+                new_etag = resp_hdrs["etag"]
+            raw_items = json.loads(body)
+            if not isinstance(raw_items, list):
+                raise RuntimeError("Unexpected GitHub issues payload")
 
-        prev = (rule.get("state") or {}).get("items") if isinstance(rule.get("state"), dict) else None
-        if prev is None:
-            return {"items": current}, []
+            for item in raw_items:
+                if "pull_request" in item:
+                    continue
+                if watch_author and str((item.get("user") or {}).get("login") or "").lower() != watch_author:
+                    continue
+                num = str(item["number"])
+                labels = sorted(str(lb.get("name") or "") for lb in (item.get("labels") or []) if isinstance(lb, dict))
+                if watch_labels and not any(lb in labels for lb in watch_labels):
+                    continue
+                current[num] = {
+                    "title": str(item.get("title") or ""),
+                    "state": str(item.get("state") or "open"),
+                    "labels": labels,
+                    "comments": int(item.get("comments") or 0),
+                    "updated_at": str(item.get("updated_at") or ""),
+                    "url": str(item.get("html_url") or ""),
+                }
+            if prev is None:
+                return {"items": current, "etag": new_etag}, []
 
         events: list[dict[str, Any]] = []
         for num, info in current.items():
@@ -707,23 +850,34 @@ class UnifiedWatcher:
                         "payload": {"repo": repo, "issue_number": int(num), **info},
                     }
                 )
-            elif old.get("labels") != info["labels"] or int(old.get("comments", 0)) < info["comments"]:
+            elif (
+                old.get("labels") != info["labels"]
+                or int(old.get("comments", 0)) < info["comments"]
+                or (old.get("state") and info.get("state") and old.get("state") != info.get("state"))
+            ):
                 added = [lb for lb in info["labels"] if lb not in (old.get("labels") or [])]
                 change_parts = []
+                if old.get("state") and info.get("state") and old.get("state") != info.get("state"):
+                    change_parts.append(f"状态 {old.get('state')}→{info.get('state')}")
                 if added:
                     change_parts.append(f"新增标签: {', '.join(added)}")
                 if info["comments"] > int(old.get("comments", 0)):
                     change_parts.append(f"评论 {old.get('comments', 0)}→{info['comments']}")
                 events.append(
                     {
-                        "dedup_key": f"issue:{num}:upd:{info['updated_at']}:{info['comments']}:{','.join(info['labels'])}",
+                        "dedup_key": f"issue:{num}:upd:{info['updated_at']}:{info.get('state')}:{info['comments']}:{','.join(info['labels'])}",
                         "title": f"[{repo}] Issue #{num} 状态更新",
                         "summary": f"{info['title']}（{'；'.join(change_parts) or '有更新'}）",
                         "url": info["url"],
                         "payload": {"repo": repo, "issue_number": int(num), **info},
                     }
                 )
-        return {"items": current}, events
+        out_state: dict[str, Any] = {"items": current}
+        if watch_numbers:
+            out_state["item_etags"] = item_etags
+        elif new_etag:
+            out_state["etag"] = new_etag
+        return out_state, events
 
     def _scan_github_prs(
         self, rule: dict[str, Any]
@@ -733,55 +887,362 @@ class UnifiedWatcher:
         if "/" not in repo:
             raise ValueError("github_prs requires config.repo='owner/repo'")
         state_filter = str(cfg.get("state") or "open").strip()
-        url = f"https://api.github.com/repos/{repo}/pulls?state={state_filter}&per_page=20"
-        status, body = self._http_get(url, self._github_headers(cfg), 15.0)
-        if not (200 <= status < 300):
-            raise RuntimeError(f"GitHub PRs HTTP {status}: {body[:160]}")
-        raw_items = json.loads(body)
-        if not isinstance(raw_items, list):
-            raise RuntimeError("Unexpected GitHub PRs payload")
+        watch_numbers = [int(n) for n in (cfg.get("numbers") or []) if str(n).strip().isdigit()]
+        watch_author = str(cfg.get("author") or "").strip().lower()
+        track_reviews = bool(cfg.get("track_reviews", True))
+
+        prev_state = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        prev = prev_state.get("prs") if isinstance(prev_state, dict) else None
+        prev_etag = str(prev_state.get("etag") or "") if isinstance(prev_state, dict) else ""
+        gh_headers = self._github_headers(cfg)
 
         current: dict[str, dict[str, Any]] = {}
-        for pr in raw_items:
-            num = str(pr["number"])
-            current[num] = {
-                "title": str(pr.get("title") or ""),
-                "author": str((pr.get("user") or {}).get("login") or ""),
-                "draft": bool(pr.get("draft")),
-                "head_sha": str((pr.get("head") or {}).get("sha") or "")[:10],
-                "updated_at": str(pr.get("updated_at") or ""),
-                "url": str(pr.get("html_url") or ""),
-            }
+        new_etag = prev_etag
+        pr_etags: dict[str, str] = dict((prev_state or {}).get("pr_etags") or {})
+        if watch_numbers:
+            for num_i in watch_numbers:
+                num = str(num_i)
+                hdrs = dict(gh_headers)
+                if pr_etags.get(num) and prev and num in prev:
+                    hdrs["If-None-Match"] = pr_etags[num]
+                status, body, resp_hdrs = self._fetch(
+                    f"https://api.github.com/repos/{repo}/pulls/{num_i}",
+                    hdrs,
+                    15.0,
+                )
+                if status == 304 and prev and num in prev:
+                    current[num] = dict(prev[num])
+                    continue
+                if not (200 <= status < 300):
+                    raise RuntimeError(f"GitHub PR #{num_i} HTTP {status}: {body[:160]}")
+                pr = json.loads(body)
+                if resp_hdrs.get("etag"):
+                    pr_etags[num] = resp_hdrs["etag"]
+                current[num] = {
+                    "title": str(pr.get("title") or ""),
+                    "author": str((pr.get("user") or {}).get("login") or ""),
+                    "state": "merged" if pr.get("merged") or pr.get("merged_at") else str(pr.get("state") or "open"),
+                    "draft": bool(pr.get("draft")),
+                    "head_sha": str((pr.get("head") or {}).get("sha") or "")[:10],
+                    "updated_at": str(pr.get("updated_at") or ""),
+                    "url": str(pr.get("html_url") or ""),
+                }
+            if prev is None:
+                for info in current.values():
+                    info["reviews_synced_at"] = info["updated_at"]
+                    info["comments_synced_at"] = info["updated_at"]
+                return {"prs": current, "pr_etags": pr_etags}, []
+        else:
+            url = f"https://api.github.com/repos/{repo}/pulls?state={state_filter}&per_page=20"
+            hdrs = dict(gh_headers)
+            if prev_etag and prev is not None:
+                hdrs["If-None-Match"] = prev_etag
+            status, body, resp_hdrs = self._fetch(url, hdrs, 15.0)
+            if status == 304 and prev_state is not None:
+                return prev_state, []
+            if not (200 <= status < 300):
+                raise RuntimeError(f"GitHub PRs HTTP {status}: {body[:160]}")
+            if resp_hdrs.get("etag"):
+                new_etag = resp_hdrs["etag"]
+            raw_items = json.loads(body)
+            if not isinstance(raw_items, list):
+                raise RuntimeError("Unexpected GitHub PRs payload")
 
-        prev = (rule.get("state") or {}).get("prs") if isinstance(rule.get("state"), dict) else None
-        if prev is None:
-            return {"prs": current}, []
+            for pr in raw_items:
+                author_login = str((pr.get("user") or {}).get("login") or "")
+                if watch_author and author_login.lower() != watch_author:
+                    continue
+                num = str(pr["number"])
+                current[num] = {
+                    "title": str(pr.get("title") or ""),
+                    "author": author_login,
+                    "state": "merged" if pr.get("merged_at") else str(pr.get("state") or "open"),
+                    "draft": bool(pr.get("draft")),
+                    "head_sha": str((pr.get("head") or {}).get("sha") or "")[:10],
+                    "updated_at": str(pr.get("updated_at") or ""),
+                    "url": str(pr.get("html_url") or ""),
+                }
+
+            if prev is None:
+                for info in current.values():
+                    info["reviews_synced_at"] = info["updated_at"]
+                    info["comments_synced_at"] = info["updated_at"]
+                return {"prs": current, "etag": new_etag}, []
 
         events: list[dict[str, Any]] = []
+        # Detect open PRs that disappeared from list mode -> check whether merged or closed
+        if not watch_numbers and state_filter == "open":
+            for old_num, old_info in prev.items():
+                if old_num in current:
+                    continue
+                st_p, body_p, _ = self._fetch(f"https://api.github.com/repos/{repo}/pulls/{old_num}", gh_headers, 15.0)
+                if 200 <= st_p < 300:
+                    try:
+                        pr_detail = json.loads(body_p)
+                        merged = bool(pr_detail.get("merged") or pr_detail.get("merged_at"))
+                        st_label = "已合并 (merged)" if merged else f"已关闭 ({pr_detail.get('state', 'closed')})"
+                        ev_type = "pr_merged" if merged else "pr_closed"
+                        events.append(
+                            {
+                                "dedup_key": f"pr:{old_num}:{ev_type}:{pr_detail.get('updated_at', '')}",
+                                "title": f"[{repo}] PR #{old_num} {st_label}",
+                                "summary": str(pr_detail.get("title") or old_info.get("title") or ""),
+                                "url": str(pr_detail.get("html_url") or old_info.get("url") or ""),
+                                "payload": {
+                                    "event_type": ev_type,
+                                    "repo": repo,
+                                    "pr_number": int(old_num),
+                                    "merged": merged,
+                                    "author": str(old_info.get("author") or ""),
+                                },
+                            }
+                        )
+                    except Exception:
+                        pass
+
         for num, info in current.items():
             old = prev.get(num)
             if old is None:
+                info["reviews_synced_at"] = info["updated_at"]
+                info["comments_synced_at"] = info["updated_at"]
+                ev_type = "pr_open_draft" if info["draft"] else "pr_open"
                 events.append(
                     {
                         "dedup_key": f"pr:{num}:open:{info['head_sha']}",
                         "title": f"[{repo}] 新 PR #{num} ({info['author']})",
                         "summary": info["title"],
                         "url": info["url"],
-                        "payload": {"repo": repo, "pr_number": int(num), **info},
+                        "payload": {"event_type": ev_type, "repo": repo, "pr_number": int(num), **info},
                     }
                 )
-            elif old.get("head_sha") != info["head_sha"] or old.get("draft") != info["draft"]:
-                note = "转为 Ready" if (old.get("draft") and not info["draft"]) else f"新提交 {info['head_sha']}"
+                continue
+
+            seen_rev_ids = list(old.get("seen_review_ids") or [])
+            seen_cmt_ids = list(old.get("seen_comment_ids") or [])
+            prev_rev_sync = str(old.get("reviews_synced_at") or old.get("updated_at") or "")
+            prev_cmt_sync = str(old.get("comments_synced_at") or old.get("updated_at") or "")
+            new_rev_sync = prev_rev_sync
+            new_cmt_sync = prev_cmt_sync
+
+            old_st = str(old.get("state") or "open")
+            cur_st = str(info.get("state") or "open")
+            if old_st != cur_st:
+                st_label = "已合并 (merged)" if cur_st == "merged" else f"状态变更 ({old_st}→{cur_st})"
+                events.append(
+                    {
+                        "dedup_key": f"pr:{num}:state:{cur_st}:{info['updated_at']}",
+                        "title": f"[{repo}] PR #{num} {st_label}",
+                        "summary": info["title"],
+                        "url": info["url"],
+                        "payload": {
+                            "event_type": "pr_merged" if cur_st == "merged" else "pr_closed",
+                            "repo": repo,
+                            "pr_number": int(num),
+                            **info,
+                        },
+                    }
+                )
+
+            if old.get("head_sha") != info["head_sha"] or old.get("draft") != info["draft"]:
+                became_ready = bool(old.get("draft") and not info["draft"])
+                note = "转为 Ready" if became_ready else f"新提交 {info['head_sha']}"
                 events.append(
                     {
                         "dedup_key": f"pr:{num}:upd:{info['head_sha']}:{info['draft']}",
                         "title": f"[{repo}] PR #{num} 更新",
                         "summary": f"{info['title']}（{note}）",
                         "url": info["url"],
-                        "payload": {"repo": repo, "pr_number": int(num), **info},
+                        "payload": {
+                            "event_type": "pr_ready" if became_ready else "pr_update",
+                            "repo": repo,
+                            "pr_number": int(num),
+                            **info,
+                        },
                     }
                 )
-        return {"prs": current}, events
+
+            if track_reviews and prev_rev_sync != info["updated_at"]:
+                st_r, body_r = self._http_get(
+                    f"https://api.github.com/repos/{repo}/pulls/{num}/reviews?per_page=100",
+                    gh_headers,
+                    15.0,
+                )
+                if 200 <= st_r < 300:
+                    revs = json.loads(body_r)
+                    if isinstance(revs, list):
+                        prev_rev_set = set(seen_rev_ids)
+                        for rev in revs:
+                            rid = str(rev.get("id") or "")
+                            rstate = str(rev.get("state") or "")
+                            if not rid or rstate == "PENDING":
+                                continue
+                            if rid not in prev_rev_set:
+                                seen_rev_ids.append(rid)
+                                submitted = str(rev.get("submitted_at") or "")
+                                if not prev_rev_sync or not submitted or submitted > prev_rev_sync:
+                                    author = str((rev.get("user") or {}).get("login") or "?")
+                                    snippet = re.sub(r"\s+", " ", str(rev.get("body") or "")).strip()[:160]
+                                    events.append(
+                                        {
+                                            "dedup_key": f"pr:{num}:rev:{rid}",
+                                            "title": f"[{repo}] PR #{num} 新 Review ({author}: {rstate})",
+                                            "summary": snippet or f"{info['title']}（状态：{rstate}）",
+                                            "url": str(rev.get("html_url") or info["url"]),
+                                            "payload": {
+                                                "event_type": "pr_review",
+                                                "repo": repo,
+                                                "pr_number": int(num),
+                                                "review_id": rid,
+                                                "review_state": rstate,
+                                                "author": author,
+                                            },
+                                        }
+                                    )
+                        new_rev_sync = info["updated_at"]
+
+            if track_reviews and prev_cmt_sync != info["updated_at"]:
+                st_c, body_c = self._http_get(
+                    f"https://api.github.com/repos/{repo}/issues/{num}/comments?per_page=100",
+                    gh_headers,
+                    15.0,
+                )
+                if 200 <= st_c < 300:
+                    cmts = json.loads(body_c)
+                    if isinstance(cmts, list):
+                        prev_cmt_set = set(seen_cmt_ids)
+                        cmd_authors = {
+                            str(a).strip().lower()
+                            for a in (
+                                cfg.get("command_authors")
+                                or (cfg.get("auto_dispatch") or {}).get("command_authors")
+                                or [repo.split("/")[0]]
+                            )
+                            if str(a).strip()
+                        }
+                        for cmt in cmts:
+                            cid = str(cmt.get("id") or "")
+                            if not cid:
+                                continue
+                            if cid not in prev_cmt_set:
+                                seen_cmt_ids.append(cid)
+                                created = str(cmt.get("created_at") or "")
+                                if not prev_cmt_sync or not created or created > prev_cmt_sync:
+                                    author = str((cmt.get("user") or {}).get("login") or "?")
+                                    raw_body = str(cmt.get("body") or "").strip()
+                                    snippet = re.sub(r"\s+", " ", raw_body).strip()[:160]
+                                    # Check for owner /review [qbot|dot|all] trigger command
+                                    ev_type = "pr_comment"
+                                    req_workers: list[str] | None = None
+                                    first_line = raw_body.splitlines()[0].strip().lower() if raw_body else ""
+                                    if author.lower() in cmd_authors and re.match(r"^/review(?:\s|$)", first_line):
+                                        tokens = first_line.split()[1:]
+                                        if not tokens or "all" in tokens or "both" in tokens:
+                                            ev_type = "pr_review_cmd"
+                                            req_workers = ["qbot", "dot"]
+                                        else:
+                                            valid_toks = [t for t in tokens if t in ("qbot", "dot")]
+                                            if valid_toks:
+                                                ev_type = "pr_review_cmd"
+                                                req_workers = list(dict.fromkeys(valid_toks))
+                                            else:
+                                                # Unknown worker typo (e.g. /review dott) -> never expand to all workers
+                                                ev_type = "pr_comment"
+                                                req_workers = []
+                                    events.append(
+                                        {
+                                            "dedup_key": f"pr:{num}:cmt:{cid}",
+                                            "title": f"[{repo}] PR #{num} {'复审指令' if ev_type == 'pr_review_cmd' else '新评论'} ({author})",
+                                            "summary": snippet or info["title"],
+                                            "url": str(cmt.get("html_url") or info["url"]),
+                                            "payload": {
+                                                "event_type": ev_type,
+                                                "repo": repo,
+                                                "pr_number": int(num),
+                                                "head_sha": info["head_sha"],
+                                                "comment_id": cid,
+                                                "author": author,
+                                                "requested_workers": req_workers or [],
+                                            },
+                                        }
+                                    )
+                        new_cmt_sync = info["updated_at"]
+
+            info["seen_review_ids"] = seen_rev_ids[-100:]
+            info["seen_comment_ids"] = seen_cmt_ids[-100:]
+            info["reviews_synced_at"] = new_rev_sync
+            info["comments_synced_at"] = new_cmt_sync
+
+        out_state: dict[str, Any] = {"prs": current}
+        if watch_numbers:
+            out_state["pr_etags"] = pr_etags
+        elif new_etag:
+            out_state["etag"] = new_etag
+        return out_state, events
+
+    def _scan_github_commits(
+        self, rule: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        cfg = rule["config"]
+        repo = str(cfg.get("repo") or "").strip()
+        if "/" not in repo:
+            raise ValueError("github_commits requires config.repo='owner/repo'")
+        branch = str(cfg.get("branch") or "").strip()
+        q = f"sha={urllib.parse.quote(branch)}&per_page=10" if branch else "per_page=10"
+        url = f"https://api.github.com/repos/{repo}/commits?{q}"
+        prev_state = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        prev_shas = prev_state.get("seen_shas") if isinstance(prev_state, dict) else None
+        prev_etag = str(prev_state.get("etag") or "") if isinstance(prev_state, dict) else ""
+        hdrs = self._github_headers(cfg)
+        if prev_etag and prev_shas is not None:
+            hdrs["If-None-Match"] = prev_etag
+        status, body, resp_hdrs = self._fetch(url, hdrs, 15.0)
+        if status == 304 and prev_state is not None:
+            return prev_state, []
+        if not (200 <= status < 300):
+            raise RuntimeError(f"GitHub commits HTTP {status}: {body[:160]}")
+        raw_items = json.loads(body)
+        if not isinstance(raw_items, list):
+            raise RuntimeError("Unexpected GitHub commits payload")
+        new_etag = resp_hdrs.get("etag") or prev_etag
+        cur_shas = [str(c.get("sha") or "")[:12] for c in raw_items if isinstance(c, dict) and c.get("sha")]
+        if prev_shas is None:
+            return {"seen_shas": cur_shas, "etag": new_etag}, []
+
+        prev_set = set(prev_shas)
+        events: list[dict[str, Any]] = []
+        branch_label = f" ({branch})" if branch else ""
+        for c in reversed(raw_items):
+            if not isinstance(c, dict):
+                continue
+            sha = str(c.get("sha") or "")[:12]
+            if not sha or sha in prev_set:
+                continue
+            msg = str(((c.get("commit") or {}).get("message") or "")).splitlines()[0].strip()[:140]
+            author = str(
+                ((c.get("author") or {}).get("login"))
+                or ((c.get("commit") or {}).get("author") or {}).get("name")
+                or "?"
+            )
+            is_merge = msg.lower().startswith("merge pull request") or len(c.get("parents") or []) > 1
+            kind_label = "合并提交" if is_merge else "新提交"
+            events.append(
+                {
+                    "dedup_key": f"commit:{sha}",
+                    "title": f"[{repo}{branch_label}] {kind_label} {sha[:7]} ({author})",
+                    "summary": msg or sha,
+                    "url": str(c.get("html_url") or f"https://github.com/{repo}/commit/{sha}"),
+                    "payload": {
+                        "source_kind": "github_commits",
+                        "repo": repo,
+                        "branch": branch,
+                        "sha": sha,
+                        "author": author,
+                        "is_merge": is_merge,
+                    },
+                }
+            )
+        merged_shas = list(dict.fromkeys([*cur_shas, *prev_shas]))[:100]
+        return {"seen_shas": merged_shas, "etag": new_etag}, events
 
     def _scan_cluster_workers(
         self, rule: dict[str, Any]
@@ -922,35 +1383,402 @@ class UnifiedWatcher:
             raise ValueError("webpage requires config.url")
         strip_numbers = bool(cfg.get("strip_numbers", False))
         include_regex = str(cfg.get("include_regex") or "").strip()
+        start_marker = str(cfg.get("start_marker") or "").strip()
+        end_marker = str(cfg.get("end_marker") or "").strip()
+        diff_lines = bool(cfg.get("diff_lines", True))
         ignore_patterns = [str(p) for p in (cfg.get("ignore_patterns") or []) if str(p)]
         status, body, _ = self._fetch(url, None, 15.0)
         if not (200 <= status < 300):
             raise RuntimeError(f"Webpage HTTP {status}: {body[:160]}")
+        if start_marker and start_marker in body:
+            body = body.split(start_marker, 1)[1]
+        if end_marker and end_marker in body:
+            body = body.split(end_marker, 1)[0]
         if include_regex:
             m = re.search(include_regex, body, flags=re.DOTALL | re.IGNORECASE)
             body = m.group(0) if m else ""
+
+        raw_lines = [
+            re.sub(r"\s+", " ", denoise_html(chunk, strip_numbers=strip_numbers)).strip()
+            for chunk in re.split(r"(?:</(?:p|div|li|tr|h[1-6]|br)>|\n)+", body, flags=re.IGNORECASE)
+        ]
+        lines = [ln for ln in raw_lines if len(ln) >= 4][:400]
         clean_text = denoise_html(body, strip_numbers=strip_numbers)
         for pat in ignore_patterns:
             clean_text = re.sub(pat, " ", clean_text, flags=re.IGNORECASE)
+            lines = [re.sub(pat, " ", ln, flags=re.IGNORECASE).strip() for ln in lines]
+        lines = [ln for ln in lines if len(ln) >= 4]
         clean_text = re.sub(r"\s+", " ", clean_text).strip()
         digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:16]
         excerpt = clean_text[:220]
 
         prev = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        new_state: dict[str, Any] = {
+            "sha256": digest,
+            "excerpt": excerpt,
+            "length": len(clean_text),
+            "lines": lines[:300] if diff_lines else [],
+        }
         if prev is None or not prev.get("sha256"):
-            return {"sha256": digest, "excerpt": excerpt, "length": len(clean_text)}, []
+            return new_state, []
 
         if prev.get("sha256") == digest:
             return prev, []
 
+        added: list[str] = []
+        if diff_lines and isinstance(prev.get("lines"), list):
+            old_set = set(prev.get("lines") or [])
+            added = [ln for ln in lines if ln not in old_set][:5]
+
+        if added:
+            diff_preview = " | ".join(a[:80] for a in added)
+            summary = f"新增内容：{diff_preview}"
+        else:
+            summary = f"哈希 {prev.get('sha256')}→{digest}（{len(clean_text)} 字符）：{excerpt}"
+
         event = {
             "dedup_key": f"web:{digest}",
             "title": f"[{rule['name']}] 网页正文变动",
-            "summary": f"哈希 {prev.get('sha256')}→{digest}（{len(clean_text)} 字符）：{excerpt}",
+            "summary": summary[:400],
             "url": url,
-            "payload": {"old_sha256": prev.get("sha256"), "new_sha256": digest, "length": len(clean_text)},
+            "payload": {
+                "old_sha256": prev.get("sha256"),
+                "new_sha256": digest,
+                "length": len(clean_text),
+                "added_lines": added,
+            },
         }
-        return {"sha256": digest, "excerpt": excerpt, "length": len(clean_text)}, [event]
+        return new_state, [event]
+
+    @staticmethod
+    def _normalize_lore_thread(subject: str) -> str:
+        s = re.sub(r"^(?:re:\s*)+", "", (subject or "").strip(), flags=re.IGNORECASE)
+        s = re.sub(r"^\[[^\]]*patch[^\]]*\]\s*", "", s, flags=re.IGNORECASE)
+        return re.sub(r"\s+", " ", s).strip().lower()
+
+    def _scan_lore_list(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Monitor Linux kernel mailing lists on lore.kernel.org via Atom feed with thread dedup."""
+        cfg = rule["config"]
+        mlist = str(cfg.get("list") or "all").strip().strip("/")
+        query = str(cfg.get("query") or "").strip()
+        base_url = str(cfg.get("base_url") or "https://lore.kernel.org").rstrip("/")
+        url = f"{base_url}/{mlist}/?q={urllib.parse.quote(query)}&x=A" if query else f"{base_url}/{mlist}/new.atom"
+        max_items = max(1, min(60, int(cfg.get("max_items") or 25)))
+        authors = [str(a).strip().lower() for a in (cfg.get("authors") or []) if str(a).strip()]
+        keywords = [str(k).strip().lower() for k in (cfg.get("keywords") or []) if str(k).strip()]
+        dedup_threads = bool(cfg.get("dedup_threads", True))
+
+        prev = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        req_headers: dict[str, str] = {}
+        if prev and prev.get("etag"):
+            req_headers["If-None-Match"] = str(prev["etag"])
+        status, body, resp_headers = self._fetch(url, req_headers or None, 20.0)
+        if status == 304 and prev is not None:
+            return prev, []
+        if not (200 <= status < 300):
+            raise RuntimeError(f"lore.kernel.org HTTP {status}: {body[:160]}")
+
+        root = ET.fromstring(body.strip())
+        entries: list[dict[str, str]] = []
+        for elem in root:
+            if elem.tag.split("}", 1)[-1].lower() != "entry":
+                continue
+            eid = title = link = author_name = author_email = updated = ""
+            for child in elem:
+                tag = child.tag.split("}", 1)[-1].lower()
+                if tag == "id" and child.text:
+                    eid = child.text.strip()
+                elif tag == "title" and child.text:
+                    title = child.text.strip()
+                elif tag == "updated" and child.text:
+                    updated = child.text.strip()
+                elif tag == "link" and child.attrib.get("href"):
+                    link = child.attrib["href"].strip()
+                elif tag == "author":
+                    for sub in child:
+                        stag = sub.tag.split("}", 1)[-1].lower()
+                        if stag == "name" and sub.text:
+                            author_name = sub.text.strip()
+                        elif stag == "email" and sub.text:
+                            author_email = sub.text.strip()
+            if eid or link or title:
+                entries.append({
+                    "id": eid or link or title,
+                    "title": title or "(no subject)",
+                    "url": link,
+                    "author": author_name or author_email or "?",
+                    "email": author_email,
+                    "updated": updated,
+                    "thread": self._normalize_lore_thread(title),
+                })
+            if len(entries) >= max_items:
+                break
+
+        new_etag = resp_headers.get("etag") or (prev.get("etag") if prev else None)
+        seen_ids = [e["id"] for e in entries]
+        seen_threads = [e["thread"] for e in entries if e["thread"]]
+        if prev is None or prev.get("seen_ids") is None:
+            return {"seen_ids": seen_ids, "seen_threads": list(dict.fromkeys(seen_threads))[:200], "etag": new_etag}, []
+
+        prev_ids = set(prev.get("seen_ids") or [])
+        prev_threads = set(prev.get("seen_threads") or [])
+        events: list[dict[str, Any]] = []
+        for e in entries:
+            if e["id"] in prev_ids:
+                continue
+            author_blob = f"{e['author']} {e['email']}".lower()
+            title_lower = e["title"].lower()
+            author_hit = any(a in author_blob for a in authors) if authors else False
+            if authors and not author_hit and not keywords:
+                continue
+            if keywords and not any(k in title_lower for k in keywords) and not author_hit:
+                continue
+            if dedup_threads and e["thread"] and e["thread"] in prev_threads and not author_hit:
+                continue
+            if e["thread"]:
+                prev_threads.add(e["thread"])
+            events.append(
+                {
+                    "dedup_key": f"lore:{hashlib.sha256(e['id'].encode('utf-8')).hexdigest()[:16]}",
+                    "title": f"[lore/{mlist}] {e['title']}",
+                    "summary": f"发件人：{e['author']}" + (f" <{e['email']}>" if e["email"] else ""),
+                    "url": e["url"] or url,
+                    "payload": {"source_kind": "lore_list", "list": mlist, **e},
+                }
+            )
+        merged_ids = list(dict.fromkeys([*seen_ids, *(prev.get("seen_ids") or [])]))[:300]
+        merged_threads = list(dict.fromkeys([*seen_threads, *(prev.get("seen_threads") or [])]))[:300]
+        return {"seen_ids": merged_ids, "seen_threads": merged_threads, "etag": new_etag}, events
+
+    def _gitlab_headers(self, cfg: dict[str, Any]) -> dict[str, str]:
+        hdrs = {"Accept": "application/json"}
+        tok = ""
+        token_env = str(cfg.get("token_env") or "").strip()
+        if token_env:
+            tok = os.environ.get(token_env, "").strip()
+        token_file = str(cfg.get("token_file") or "").strip()
+        if not tok and token_file:
+            p = pathlib.Path(token_file).expanduser()
+            if p.is_file():
+                tok = p.read_text(encoding="utf-8").strip()
+        if tok:
+            hdrs["PRIVATE-TOKEN"] = tok
+        return hdrs
+
+    def _scan_gitlab_mrs(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        cfg = rule["config"]
+        project = str(cfg.get("project") or "").strip()
+        if not project:
+            raise ValueError("gitlab_mrs requires config.project (e.g. 'group/repo' or numeric project id)")
+        base_url = str(cfg.get("base_url") or "https://gitlab.com").rstrip("/")
+        state_filter = str(cfg.get("state") or "opened").strip()
+        proj_enc = urllib.parse.quote(project, safe="")
+        watch_iids = [int(x) for x in (cfg.get("iids") or ([cfg["iid"]] if cfg.get("iid") is not None else [])) if str(x).strip().isdigit()]
+        prev_state = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        prev = prev_state.get("mrs") if isinstance(prev_state, dict) else None
+        gl_hdrs = self._gitlab_headers(cfg)
+
+        raw_items: list[dict[str, Any]] = []
+        if watch_iids:
+            for iid_i in watch_iids:
+                url = f"{base_url}/api/v4/projects/{proj_enc}/merge_requests/{iid_i}"
+                status, body, _ = self._fetch(url, gl_hdrs, 15.0)
+                if not (200 <= status < 300):
+                    raise RuntimeError(f"GitLab MR !{iid_i} HTTP {status}: {body[:160]}")
+                mr_obj = json.loads(body)
+                if isinstance(mr_obj, dict):
+                    raw_items.append(mr_obj)
+        else:
+            url = f"{base_url}/api/v4/projects/{proj_enc}/merge_requests?state={state_filter}&per_page=20"
+            status, body, _ = self._fetch(url, gl_hdrs, 15.0)
+            if not (200 <= status < 300):
+                raise RuntimeError(f"GitLab MRs HTTP {status}: {body[:160]}")
+            parsed = json.loads(body)
+            if not isinstance(parsed, list):
+                raise RuntimeError("Unexpected GitLab MRs payload")
+            raw_items = parsed
+
+        current: dict[str, dict[str, Any]] = {}
+        for mr in raw_items:
+            iid = str(mr["iid"])
+            current[iid] = {
+                "title": str(mr.get("title") or ""),
+                "author": str((mr.get("author") or {}).get("username") or ""),
+                "state": str(mr.get("state") or "opened"),
+                "draft": bool(mr.get("draft") or mr.get("work_in_progress")),
+                "sha": str(mr.get("sha") or "")[:10],
+                "notes": int(mr.get("user_notes_count") or 0),
+                "updated_at": str(mr.get("updated_at") or ""),
+                "url": str(mr.get("web_url") or ""),
+            }
+        if prev is None:
+            return {"mrs": current}, []
+
+        events: list[dict[str, Any]] = []
+        for iid, info in current.items():
+            old = prev.get(iid)
+            if old is None:
+                events.append({
+                    "dedup_key": f"glmr:{iid}:open:{info['sha']}",
+                    "title": f"[GitLab {project}] 新 MR !{iid} ({info['author']})",
+                    "summary": info["title"],
+                    "url": info["url"],
+                    "payload": {"source_kind": "gitlab_mrs", "project": project, "iid": int(iid), **info},
+                })
+            elif (
+                old.get("sha") != info["sha"]
+                or old.get("draft") != info["draft"]
+                or int(old.get("notes", 0)) < info["notes"]
+                or (old.get("state") and info.get("state") and old.get("state") != info.get("state"))
+            ):
+                parts = []
+                if old.get("state") and info.get("state") and old.get("state") != info.get("state"):
+                    parts.append(f"状态 {old.get('state')}→{info.get('state')}")
+                if old.get("sha") != info["sha"]:
+                    parts.append(f"新提交 {info['sha']}")
+                if old.get("draft") and not info["draft"]:
+                    parts.append("转为 Ready")
+                if info["notes"] > int(old.get("notes", 0)):
+                    parts.append(f"评论 {old.get('notes', 0)}→{info['notes']}")
+                events.append({
+                    "dedup_key": f"glmr:{iid}:upd:{info.get('state')}:{info['sha']}:{info['draft']}:{info['notes']}",
+                    "title": f"[GitLab {project}] MR !{iid} 更新",
+                    "summary": f"{info['title']}（{'；'.join(parts) or '有更新'}）",
+                    "url": info["url"],
+                    "payload": {"source_kind": "gitlab_mrs", "project": project, "iid": int(iid), **info},
+                })
+        return {"mrs": current}, events
+
+    def _scan_gitlab_issues(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        cfg = rule["config"]
+        project = str(cfg.get("project") or "").strip()
+        if not project:
+            raise ValueError("gitlab_issues requires config.project")
+        base_url = str(cfg.get("base_url") or "https://gitlab.com").rstrip("/")
+        state_filter = str(cfg.get("state") or "opened").strip()
+        labels = [str(lb).strip() for lb in (cfg.get("labels") or []) if str(lb).strip()]
+        proj_enc = urllib.parse.quote(project, safe="")
+        url = f"{base_url}/api/v4/projects/{proj_enc}/issues?state={state_filter}&per_page=20"
+        if labels:
+            url += "&labels=" + urllib.parse.quote(",".join(labels))
+        status, body, _ = self._fetch(url, self._gitlab_headers(cfg), 15.0)
+        if not (200 <= status < 300):
+            raise RuntimeError(f"GitLab Issues HTTP {status}: {body[:160]}")
+        raw_items = json.loads(body)
+        if not isinstance(raw_items, list):
+            raise RuntimeError("Unexpected GitLab Issues payload")
+
+        current: dict[str, dict[str, Any]] = {}
+        for it in raw_items:
+            iid = str(it["iid"])
+            current[iid] = {
+                "title": str(it.get("title") or ""),
+                "labels": sorted(str(x) for x in (it.get("labels") or [])),
+                "notes": int(it.get("user_notes_count") or 0),
+                "updated_at": str(it.get("updated_at") or ""),
+                "url": str(it.get("web_url") or ""),
+            }
+        prev = (rule.get("state") or {}).get("issues") if isinstance(rule.get("state"), dict) else None
+        if prev is None:
+            return {"issues": current}, []
+
+        events: list[dict[str, Any]] = []
+        for iid, info in current.items():
+            old = prev.get(iid)
+            if old is None:
+                events.append({
+                    "dedup_key": f"glissue:{iid}:new:{info['updated_at']}",
+                    "title": f"[GitLab {project}] 新 Issue #{iid}",
+                    "summary": info["title"],
+                    "url": info["url"],
+                    "payload": {"source_kind": "gitlab_issues", "project": project, "iid": int(iid), **info},
+                })
+            elif old.get("labels") != info["labels"] or int(old.get("notes", 0)) < info["notes"]:
+                parts = []
+                if old.get("labels") != info["labels"]:
+                    parts.append(f"标签: {', '.join(info['labels']) or '无'}")
+                if info["notes"] > int(old.get("notes", 0)):
+                    parts.append(f"评论 {old.get('notes', 0)}→{info['notes']}")
+                events.append({
+                    "dedup_key": f"glissue:{iid}:upd:{info['notes']}:{','.join(info['labels'])}",
+                    "title": f"[GitLab {project}] Issue #{iid} 更新",
+                    "summary": f"{info['title']}（{'；'.join(parts)}）",
+                    "url": info["url"],
+                    "payload": {"source_kind": "gitlab_issues", "project": project, "iid": int(iid), **info},
+                })
+        return {"issues": current}, events
+
+    def _scan_script(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Run an allowlisted probe script from <state_dir>/watchers/<script> (supports webchanges & auth_expired)."""
+        cfg = rule["config"]
+        if cfg.get("passive_ingest"):
+            return (rule.get("state") or {}), []
+        script_name = str(cfg.get("script") or "").strip()
+        if not script_name or not re.fullmatch(r"[A-Za-z0-9._-]+", script_name) or script_name in (".", ".."):
+            raise ValueError("script requires a safe filename in <state_dir>/watchers/ (no path separators)")
+        watchers_dir = (self.store.state_dir / "watchers").resolve()
+        target = (watchers_dir / script_name).resolve()
+        if target.parent != watchers_dir or not target.is_file():
+            raise FileNotFoundError(f"watcher script not found in allowlisted dir: {target}")
+
+        timeout_s = max(5, min(120, int(cfg.get("timeout_s") or 30)))
+        cmd = [sys.executable, str(target)] if target.suffix == ".py" else [str(target)]
+        # Minimal allowlisted env: never leak bot tokens / API keys into external probe scripts
+        safe_env_keys = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
+        extra_pass = {str(k).strip() for k in (cfg.get("pass_env") or []) if str(k).strip()}
+        env = {k: v for k, v in os.environ.items() if k in safe_env_keys or k in extra_pass}
+        env["WAGTAIL_RULE_ID"] = rule["id"]
+        env["WAGTAIL_RULE_CONFIG_JSON"] = json.dumps(cfg, ensure_ascii=False)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_s, env=env, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"script {script_name} exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
+        if len(proc.stdout.encode("utf-8")) > 1024 * 1024:
+            raise RuntimeError(f"script {script_name} stdout exceeded 1 MiB limit")
+
+        data = json.loads(proc.stdout.strip() or "{}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"script {script_name} must output a JSON object")
+
+        prev = rule.get("state") if isinstance(rule.get("state"), dict) else None
+        prev_ids = list((prev or {}).get("seen_ids") or [])
+
+        if data.get("auth_expired"):
+            day_tag = dt.datetime.now(ZoneInfo(self.tz_name)).strftime("%Y-%m-%d")
+            msg = str(data.get("message") or f"{rule['name']} 登录态已过期，请刷新 Cookie/会话").strip()
+            ev = {
+                "dedup_key": f"auth_expired:{day_tag}",
+                "title": f"🔑 [{rule['name']}] 登录态已过期",
+                "summary": msg[:300],
+                "url": str(data.get("url") or cfg.get("url") or "") or None,
+                "payload": {"source_kind": "script", "auth_expired": True, "script": script_name},
+            }
+            return {"seen_ids": prev_ids, "auth_expired": True}, [ev]
+
+        raw_items = data.get("items")
+        if not isinstance(raw_items, list):
+            raise RuntimeError(f"script {script_name} JSON missing 'items' list")
+        items = [it for it in raw_items if isinstance(it, dict) and str(it.get("id") or "").strip()]
+        seen_ids = [str(it["id"]).strip() for it in items]
+        if prev is None or prev.get("seen_ids") is None:
+            return {"seen_ids": seen_ids}, []
+
+        prev_set = set(prev_ids)
+        events: list[dict[str, Any]] = []
+        for it in items:
+            iid = str(it["id"]).strip()
+            if iid in prev_set:
+                continue
+            title = str(it.get("title") or iid).strip()[:220]
+            summary = str(it.get("summary") or title).strip()[:400]
+            events.append({
+                "dedup_key": f"script:{iid}",
+                "title": f"[{rule['name']}] {title}",
+                "summary": summary,
+                "url": str(it.get("url") or cfg.get("url") or "") or None,
+                "payload": {"source_kind": "script", "script": script_name, **it},
+            })
+        merged = list(dict.fromkeys([*seen_ids, *prev_ids]))[:300]
+        return {"seen_ids": merged, "auth_expired": False}, events
 
     def _scan_aihot_resets(self, rule: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Monitor aihot.news quota reset announcements (antigravity/codex/claude/grok-bot)."""
@@ -1109,6 +1937,8 @@ class UnifiedWatcher:
                     new_state, raw_events = self._scan_github_issues(rule)
                 elif kind == "github_prs":
                     new_state, raw_events = self._scan_github_prs(rule)
+                elif kind == "github_commits":
+                    new_state, raw_events = self._scan_github_commits(rule)
                 elif kind == "cluster_workers":
                     new_state, raw_events = self._scan_cluster_workers(rule)
                 elif kind == "rss":
@@ -1119,6 +1949,14 @@ class UnifiedWatcher:
                     new_state, raw_events = self._scan_aihot_resets(rule)
                 elif kind == "aihot_items":
                     new_state, raw_events = self._scan_aihot_items(rule)
+                elif kind == "lore_list":
+                    new_state, raw_events = self._scan_lore_list(rule)
+                elif kind == "gitlab_mrs":
+                    new_state, raw_events = self._scan_gitlab_mrs(rule)
+                elif kind == "gitlab_issues":
+                    new_state, raw_events = self._scan_gitlab_issues(rule)
+                elif kind == "script":
+                    new_state, raw_events = self._scan_script(rule)
                 else:
                     raise ValueError(f"unsupported watcher kind: {kind!r}")
             except Exception as exc:
@@ -1217,6 +2055,114 @@ class UnifiedWatcher:
                 line += f"\n{ev['url']}"
             lines.append(line)
         return "\n\n".join(lines)
+
+    _BOT_LOOP_AUTHORS = frozenset({"qbot-worker", "qbot-worker[bot]", "dot-workerr", "dot-workerr[bot]"})
+
+    def plan_auto_dispatches(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        now_dt: dt.datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate captured events against each rule's optional `auto_dispatch` hook with idempotency & daily cap."""
+        if not events:
+            return []
+        tz = ZoneInfo(self.tz_name)
+        today = (now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)).strftime("%Y-%m-%d")
+        plans: list[dict[str, Any]] = []
+        rule_cache: dict[str, dict[str, Any] | None] = {}
+        day_counts: dict[str, int] = {}
+
+        for ev in events:
+            rid = str(ev.get("rule_id") or "")
+            if not rid:
+                continue
+            if rid not in rule_cache:
+                rule_cache[rid] = self.store.get_rule(rid)
+            rule = rule_cache[rid]
+            if not rule:
+                continue
+            ad = (rule.get("config") or {}).get("auto_dispatch")
+            if not isinstance(ad, dict) or not ad.get("workers"):
+                continue
+
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            ev_type = str(payload.get("event_type") or payload.get("source_kind") or "event")
+            # Hard loop guard: never auto-dispatch on review/comment chatter
+            if ev_type in ("pr_review", "pr_comment", "pr_open_draft"):
+                continue
+            on_events = [str(x) for x in (ad.get("on_events") or ["pr_open", "pr_ready", "pr_review_cmd"])]
+            if on_events and ev_type not in on_events:
+                continue
+
+            author = str(payload.get("author") or "").lower()
+            if author in self._BOT_LOOP_AUTHORS and not ad.get("allow_bot_prs"):
+                continue
+
+            configured_workers = [str(w).strip().lower() for w in (ad.get("workers") or []) if str(w).strip().lower() in ("qbot", "dot")]
+            if ev_type == "pr_review_cmd" and payload.get("requested_workers"):
+                req_set = {str(w).lower() for w in payload["requested_workers"]}
+                target_workers = [w for w in configured_workers if w in req_set]
+            else:
+                target_workers = configured_workers
+            if not target_workers:
+                continue
+
+            raw_mode = ad.get("mode")
+            if raw_mode is None or not str(raw_mode).strip():
+                mode = "auto"
+            else:
+                mode = str(raw_mode).strip().lower()
+                if mode not in ("auto", "confirm"):
+                    # Fail closed on unrecognized mode typo (never silently escalate to immediate auto dispatch)
+                    mode = "confirm"
+            max_daily = max(1, int(ad.get("max_daily") or 4))
+            day_key = f"auto_disp_day:{rid}:{today}"
+            if day_key not in day_counts:
+                try:
+                    day_counts[day_key] = int(self.store.get_meta(day_key, "0") or "0")
+                except ValueError:
+                    day_counts[day_key] = 0
+
+            repo = str(payload.get("repo") or (rule.get("config") or {}).get("repo") or "").strip()
+            pr_num = payload.get("pr_number")
+            head_sha = str(payload.get("head_sha") or "")
+            if pr_num is None or not repo:
+                continue
+
+            dedup_scope = f"cmd:{payload.get('comment_id')}" if ev_type == "pr_review_cmd" else f"pr:{pr_num}:{head_sha}"
+            eligible_workers: list[str] = []
+            for w in target_workers:
+                dmeta = f"auto_disp:{rid}:{dedup_scope}:{w}"
+                if self.store.get_meta(dmeta, ""):
+                    continue
+                eligible_workers.append(w)
+            if not eligible_workers:
+                continue
+            if day_counts[day_key] >= max_daily:
+                continue
+            day_counts[day_key] += 1
+
+            trigger_desc = "显式 /review 复审指令" if ev_type == "pr_review_cmd" else ("PR 转为 Ready" if ev_type == "pr_ready" else "新 PR 开启")
+            plans.append({
+                "rule_id": rid,
+                "mode": mode,
+                "repo": repo,
+                "pr_number": int(pr_num),
+                "head_sha": head_sha,
+                "event_type": ev_type,
+                "trigger_desc": trigger_desc,
+                "workers": eligible_workers,
+                "dedup_scope": dedup_scope,
+                "day_meta_key": day_key,
+                "day_count_next": day_counts[day_key],
+                "message": (
+                    f"由 Wagtail Watcher 自动触发（{trigger_desc}）：请盲审 {repo} PR #{int(pr_num)}"
+                    f"（HEAD {head_sha or 'latest'}）。请按 v3 约束回本轮 ACK、完成 5 维深度审计清单并运行测试，"
+                    "具体代码行缺陷挂 GitHub 原生行级 Inline PR Review Comments。"
+                ),
+            })
+        return plans
 
     def due_brief_slots(self, now_dt: dt.datetime | None = None) -> list[tuple[str, str]]:
         """Return at most the latest due (slot_name, YYYY-MM-DD) within grace window, respecting quiet hours."""

@@ -25,6 +25,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import uuid
 
 from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
@@ -436,14 +437,16 @@ class WagtailTelegramBot:
         sid = self._session_id_for_chat(int(chat_id))
 
         if data.startswith("approve:"):
+            cb_aid = data[len("approve:"):].strip()
             self.api.answer_callback_query(cb_id, "已批准，正在执行…")
-            reply = self.brain.resolve_approval(sid, approve=True)
+            reply = self.brain.resolve_approval(sid, approve=True, approval_id=cb_aid or None)
             self._send_reply(int(chat_id), reply.text, pending_approval=reply.pending_approval)
             return True
         if data.startswith("reject:"):
+            cb_aid = data[len("reject:"):].strip()
             self.api.answer_callback_query(cb_id, "已取消操作")
-            reply = self.brain.resolve_approval(sid, approve=False)
-            self._send_reply(int(chat_id), reply.text)
+            reply = self.brain.resolve_approval(sid, approve=False, approval_id=cb_aid or None)
+            self._send_reply(int(chat_id), reply.text, pending_approval=reply.pending_approval)
             return True
         self.api.answer_callback_query(cb_id, "未知操作")
         return True
@@ -680,6 +683,150 @@ class WagtailTelegramBot:
                 for eid in ev_ids:
                     self._ops_inflight_ids.discard(eid)
 
+    def _run_auto_dispatches(self, events: list[dict], *, now_dt=None) -> list[dict]:
+        """Execute or stage confirm cards for watcher events that match a rule's `auto_dispatch` policy."""
+        watcher = self.brain.watcher
+        plans = watcher.plan_auto_dispatches(events, now_dt=now_dt)
+        if not plans:
+            return []
+
+        executed: list[dict] = []
+        wt = self.brain._worker_tools_factory()
+        for plan in plans:
+            rid = plan["rule_id"]
+            dedup_scope = plan["dedup_scope"]
+            day_key = plan["day_meta_key"]
+            repo = plan["repo"]
+            pr_num = int(plan["pr_number"])
+            pr_url = f"https://github.com/{repo}/pull/{pr_num}"
+            workers = list(plan["workers"])
+
+            if plan["mode"] == "auto":
+                dispatched: list[tuple[str, str]] = []
+                failed: list[tuple[str, str]] = []
+                for w in workers:
+                    try:
+                        dres = wt.execute_dispatch(
+                            {
+                                "worker": w,
+                                "dispatch_repo": repo,
+                                "target_repo": repo,
+                                "pr_number": pr_num,
+                                "task_type": "review",
+                                "message": plan["message"],
+                            }
+                        )
+                    except Exception as exc:
+                        dres = {"ok": False, "error": str(exc)}
+                    if dres.get("ok"):
+                        tid = str(dres.get("task_id") or "1")
+                        watcher.store.set_meta(f"auto_disp:{rid}:{dedup_scope}:{w}", tid)
+                        dispatched.append((w, tid))
+                    else:
+                        err = str(dres.get("error") or dres.get("body") or f"HTTP {dres.get('status')}")[:180]
+                        failed.append((w, err))
+
+                if dispatched:
+                    try:
+                        cur_cnt = int(watcher.store.get_meta(day_key, "0") or "0")
+                    except ValueError:
+                        cur_cnt = 0
+                    watcher.store.set_meta(day_key, str(cur_cnt + 1))
+
+                lines = [
+                    f"🤖 **Wagtail 自动派发审查**（{plan['trigger_desc']}）",
+                    f"- 对象：`{repo}` PR #{pr_num}",
+                    f"- 链接：{pr_url}",
+                ]
+                if dispatched:
+                    lines.append(
+                        "- 已唤醒：" + "；".join(f"`{w}` (`{tid}`)" for w, tid in dispatched)
+                    )
+                if failed:
+                    lines.append(
+                        "- 唤醒失败：" + "；".join(f"`{w}` ({err})" for w, err in failed)
+                    )
+                try:
+                    self._deliver_batch_to_chats(f"autodisp:{rid}:{dedup_scope}", "\n".join(lines))
+                except Exception as exc:
+                    print(f"[telegram_bot] auto_dispatch notice error: {exc}", file=sys.stderr, flush=True)
+                executed.append(
+                    {
+                        "mode": "auto",
+                        "rule_id": rid,
+                        "repo": repo,
+                        "pr_number": pr_num,
+                        "dispatched": dispatched,
+                        "failed": failed,
+                    }
+                )
+            else:
+                # Never overwrite an active pending_approval in any target chat (defer without marking dedup)
+                busy_chats = []
+                for cid in sorted(self.notify_chat_ids):
+                    st_chk = self.brain.sessions.load(self._session_id_for_chat(cid))
+                    if st_chk.get("pending_approval") is not None:
+                        busy_chats.append(cid)
+                if busy_chats:
+                    continue
+
+                aid = f"wdisp-{uuid.uuid4().hex[:12]}"
+                pending = {
+                    "approval_id": aid,
+                    "kind": "worker_dispatch",
+                    "worker_id": f"external:{','.join(workers)}",
+                    "action": "worker_dispatch",
+                    "params": {
+                        "worker": workers[0],
+                        "workers": workers,
+                        "dispatch_repo": repo,
+                        "target_repo": repo,
+                        "pr_number": pr_num,
+                        "task_type": "review",
+                        "message": plan["message"],
+                    },
+                    "reason": f"Watcher 捕获 {plan['trigger_desc']}（{repo} PR #{pr_num}）",
+                }
+                for cid in sorted(self.notify_chat_ids):
+                    sid = self._session_id_for_chat(cid)
+                    st = self.brain.sessions.load(sid)
+                    st["pending_approval"] = pending
+                    self.brain.sessions.save(st)
+                for w in workers:
+                    watcher.store.set_meta(f"auto_disp:{rid}:{dedup_scope}:{w}", f"confirm:{aid}")
+                try:
+                    cur_cnt = int(watcher.store.get_meta(day_key, "0") or "0")
+                except ValueError:
+                    cur_cnt = 0
+                watcher.store.set_meta(day_key, str(cur_cnt + 1))
+
+                card_text = (
+                    f"🛂 **待确认自动派发审查**（{plan['trigger_desc']}）\n"
+                    f"- 对象：`{repo}` PR #{pr_num}\n"
+                    f"- 目标 Worker：{', '.join(f'`{w}`' for w in workers)}\n"
+                    f"- 链接：{pr_url}\n"
+                    "点击下方按钮确认派单或取消。"
+                )
+                try:
+                    self._deliver_batch_to_chats(
+                        f"autodisp:{rid}:{dedup_scope}",
+                        card_text,
+                        pending_approval=pending,
+                    )
+                except Exception as exc:
+                    print(f"[telegram_bot] auto_dispatch confirm card error: {exc}", file=sys.stderr, flush=True)
+                executed.append(
+                    {
+                        "mode": "confirm",
+                        "rule_id": rid,
+                        "repo": repo,
+                        "pr_number": pr_num,
+                        "approval_id": aid,
+                        "workers": workers,
+                    }
+                )
+        return executed
+
     def tick_watcher(self, *, now_ts: float | None = None, now_dt=None, async_ops: bool | None = None) -> dict:
         """Execute one passive watcher tick + reliable outbox delivery + brief slot checks."""
         watcher = self.brain.watcher
@@ -696,6 +843,7 @@ class WagtailTelegramBot:
 
         sent_immediate = 0
         ops_dispatched_async = 0
+        normal_events: list[dict] = []
         if pending_immediate:
             ops_events = [e for e in pending_immediate if (e.get("payload") or {}).get("investigate")]
             normal_events = [e for e in pending_immediate if not (e.get("payload") or {}).get("investigate")]
@@ -723,6 +871,22 @@ class WagtailTelegramBot:
                 else:
                     sent_immediate += self._deliver_ops_events(ops_events)
 
+        # Evaluate auto_dispatch on all newly captured events (including queued/cooldown/quiet) + drained normal events.
+        dispatch_candidates_by_id: dict[str, dict] = {}
+        for ev in [*(res.get("immediate") or []), *(res.get("queued") or []), *normal_events]:
+            eid = str(ev.get("id") or "")
+            if eid and eid not in dispatch_candidates_by_id:
+                dispatch_candidates_by_id[eid] = ev
+        auto_dispatched: list[dict] = []
+        if dispatch_candidates_by_id:
+            try:
+                auto_dispatched = self._run_auto_dispatches(
+                    list(dispatch_candidates_by_id.values()),
+                    now_dt=now_dt,
+                )
+            except Exception as exc:
+                print(f"[telegram_bot] auto_dispatch error: {exc}", file=sys.stderr, flush=True)
+
         sent_slots: list[str] = []
         for slot, today in watcher.due_brief_slots(now_dt=now_dt):
             cal_text = self._fetch_today_calendar_summary() if slot == "morning" else None
@@ -745,6 +909,7 @@ class WagtailTelegramBot:
             "checked": res.get("checked", 0),
             "sent_immediate": sent_immediate,
             "ops_dispatched_async": ops_dispatched_async,
+            "auto_dispatched": len(auto_dispatched),
             "sent_brief": "morning" in sent_slots,
             "sent_slots": sent_slots,
         }

@@ -28,6 +28,7 @@ from .session import MemoryStore, SessionStore  # noqa: E402
 from .skills import SkillStore  # noqa: E402
 from .watch_tools import WatchTools  # noqa: E402
 from .watcher import UnifiedWatcher, WatchStore  # noqa: E402
+from .worker_tools import ExternalWorkerTools  # noqa: E402
 
 DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
 
@@ -81,6 +82,7 @@ class WagtailBrain:
         allow_direct_named_tasks: bool = False,
         max_calls: int = 16,
         tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
+        worker_tools_factory=None,
     ):
         if max_calls < 1:
             raise ValueError("max_calls must be >= 1")
@@ -101,6 +103,7 @@ class WagtailBrain:
         self.smart_chat_fn = smart_chat_fn
         self.max_calls = max_calls
         self.tool_output_chars = tool_output_chars
+        self._worker_tools_factory = worker_tools_factory or (lambda: ExternalWorkerTools(self.state_dir))
 
     def close(self) -> None:
         self.watch_store.close()
@@ -193,7 +196,7 @@ class WagtailBrain:
             "收到一条经防抖确认的运维事件：\n"
             f"{raw}\n\n"
             "请你作为一级运维执行严格只读排查：\n"
-            "1. 调用 list_workers / host_metrics / remote_job_status / remote_job_logs（仅限只读工具，严禁直接修改生产状态）；\n"
+            "1. 先调用 list_workers 确认实时状态；若目标节点已显示 online=false，不要再向该离线节点调用 host_metrics/remote_job_status（避免等待超时），直接基于 list_workers 与在线节点信息汇总；仅限只读工具，严禁直接修改生产状态；\n"
             "2. 给出 3 行以内的初步根因、关键证据与建议的下一步动作（若需变更只给建议，不擅自执行）。"
         )
         try:
@@ -252,14 +255,15 @@ class WagtailBrain:
         *,
         readonly_ops: bool = False,
         allow_calendar: bool = True,
-    ) -> tuple[ToolRegistry, MultiMachineTools]:
+    ) -> tuple[ToolRegistry, MultiMachineTools, ExternalWorkerTools]:
         mm_tools = MultiMachineTools(
             self.hub,
             allow_direct_named_tasks=False if readonly_ops else self.allow_direct_named_tasks,
         )
+        worker_tools = self._worker_tools_factory()
         if readonly_ops:
             allowed = [t for t in [*mm_tools.tools(), ctx.result_tool()] if t.name in self.READONLY_OPS_TOOLS]
-            return ToolRegistry(allowed), mm_tools
+            return ToolRegistry(allowed), mm_tools, worker_tools
         core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
         watch_tools = WatchTools(self.watcher)
         calendar_tools = configured_calendar_tools() if allow_calendar else []
@@ -267,11 +271,12 @@ class WagtailBrain:
             *mm_tools.tools(),
             *core_tools.tools(),
             *watch_tools.tools(),
+            *worker_tools.tools(),
             *calendar_tools,
             *self.skills.tools(),
             *self.memory.tools(),
             ctx.result_tool(),
-        ]), mm_tools
+        ]), mm_tools, worker_tools
 
     def turn(
         self,
@@ -295,7 +300,9 @@ class WagtailBrain:
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
         ctx = RequestContext(self.tool_output_chars)
-        registry, mm_tools = self._build_registry(ctx, readonly_ops=readonly_ops, allow_calendar=allow_calendar)
+        registry, mm_tools, worker_tools = self._build_registry(
+            ctx, readonly_ops=readonly_ops, allow_calendar=allow_calendar
+        )
         schemas = registry.schemas()
         events = EventSink()
 
@@ -313,10 +320,11 @@ class WagtailBrain:
 
         for step in range(self.max_calls):
             is_final_step = step == self.max_calls - 1
-            use_schemas = None if (mm_tools.pending_approvals or is_final_step) else schemas
+            has_pending = bool(mm_tools.pending_approvals or worker_tools.pending_approvals)
+            use_schemas = None if (has_pending or is_final_step) else schemas
             model_calls += 1
             request_msgs = ctx.build(messages)
-            if is_final_step and tool_trace and not mm_tools.pending_approvals:
+            if is_final_step and tool_trace and not has_pending:
                 request_msgs = [
                     *request_msgs,
                     {
@@ -333,8 +341,8 @@ class WagtailBrain:
                 final_text = (assistant_msg.get("content") or "").strip()
                 break
 
-            if mm_tools.pending_approvals:
-                # Defensive guard: do not run extra tools after an approval proposal is staged.
+            if mm_tools.pending_approvals or worker_tools.pending_approvals:
+                # Defensive guard: do not run extra tools after any approval proposal is staged.
                 final_text = (assistant_msg.get("content") or "").strip()
                 break
 
@@ -382,7 +390,8 @@ class WagtailBrain:
                         ),
                     }
                 )
-        if not final_text and tool_trace and not mm_tools.pending_approvals:
+        all_pending = [*mm_tools.pending_approvals, *worker_tools.pending_approvals]
+        if not final_text and tool_trace and not all_pending:
             # Force one clean text-only synthesis pass with NO tool_calls in history so findings are never discarded.
             trace_lines = [
                 f"- {t['name']}({t['arguments'][:120]}): {t['preview']}"
@@ -410,7 +419,10 @@ class WagtailBrain:
         if not final_text:
             final_text = "（已达到本轮工具调用上限，请缩小问题范围后重试。）"
 
-        pending = mm_tools.pending_approvals[-1] if mm_tools.pending_approvals else None
+        pending = all_pending[-1] if all_pending else None
+        if len(all_pending) > 1:
+            skipped_labels = ", ".join(f"{p.get('action')}({p.get('approval_id')})" for p in all_pending[:-1])
+            final_text = (final_text + f"\n\n（注：本轮仅保留最新待审批项，其余未入队项需单独申请：{skipped_labels}）").strip()
         if pending is not None and not final_text:
             final_text = (
                 f"已生成待确认操作（{pending['action']} @ {pending['worker_id']}），"
@@ -432,7 +444,7 @@ class WagtailBrain:
             model_calls=model_calls,
         )
 
-    def resolve_approval(self, session_id: str, approve: bool) -> BrainReply:
+    def resolve_approval(self, session_id: str, approve: bool, *, approval_id: str | None = None) -> BrainReply:
         state = self.sessions.load(session_id)
         sid = state["session_id"]
         pending = state.get("pending_approval")
@@ -445,17 +457,30 @@ class WagtailBrain:
                 model_calls=0,
             )
 
-        state["pending_approval"] = None
-        self.sessions.save(state)
         aid = pending["approval_id"]
+        if approval_id is not None and approval_id.strip() and approval_id.strip() != aid:
+            return BrainReply(
+                session_id=sid,
+                text=f"该审批按钮（{approval_id.strip()}）已过期，当前待确认项为 {aid}，请操作最新的审批卡片。",
+                pending_approval=pending,
+                tool_trace=[],
+                model_calls=0,
+            )
 
         if not approve:
-            try:
-                self.hub.reject(aid)
-            except Exception as exc:
-                msg = f"已取消本地待确认操作（远端 reject 提示：{exc}）。"
+            state["pending_approval"] = None
+            self.sessions.save(state)
+            if pending.get("kind") == "worker_dispatch":
+                p = pending.get("params") or {}
+                w_label = ", ".join(p["workers"]) if isinstance(p.get("workers"), list) and p.get("workers") else str(p.get("worker") or "?")
+                msg = f"已取消外部派单申请：{w_label} → {p.get('dispatch_repo')}。"
             else:
-                msg = f"已取消待确认操作：{pending['action']} @ {pending['worker_id']}。"
+                try:
+                    self.hub.reject(aid)
+                except Exception as exc:
+                    msg = f"已取消本地待确认操作（远端 reject 提示：{exc}）。"
+                else:
+                    msg = f"已取消待确认操作：{pending['action']} @ {pending['worker_id']}。"
             self.sessions.append_raw_event(sid, "approval.rejected", {"approval_id": aid})
             state["recent_turns"].append({"role": "user", "content": "cancel"})
             state["recent_turns"].append({"role": "assistant", "content": msg})
@@ -468,7 +493,88 @@ class WagtailBrain:
                 model_calls=0,
             )
 
-        exec_res = self.hub.approve(aid, wait_s=12.0)
+        if pending.get("kind") == "worker_dispatch":
+            p = dict(pending.get("params") or {})
+            raw_workers = p.get("workers")
+            is_multi = isinstance(raw_workers, list) and len(raw_workers) > 0
+            workers_to_run = [str(w).strip().lower() for w in raw_workers if str(w).strip()] if is_multi else [str(p.get("worker") or "").strip().lower()]
+            try:
+                wt = self._worker_tools_factory()
+            except Exception as exc:
+                return BrainReply(
+                    session_id=sid,
+                    text=f"外部派单执行异常（审批仍保留，可重试或取消）：{exc}",
+                    pending_approval=pending,
+                    tool_trace=[],
+                    model_calls=0,
+                )
+
+            ok_results: list[dict[str, Any]] = []
+            failed_workers: list[str] = []
+            failed_details: list[str] = []
+            for w in workers_to_run:
+                call_params = dict(p)
+                call_params["worker"] = w
+                if is_multi and len(workers_to_run) > 1:
+                    call_params.pop("task_id", None)
+                try:
+                    exec_res = wt.execute_dispatch(call_params)
+                except Exception as exc:
+                    failed_workers.append(w)
+                    failed_details.append(f"{w}: {exc}")
+                    continue
+                if not exec_res.get("ok"):
+                    err_detail = str(exec_res.get("error") or exec_res.get("body") or f"HTTP {exec_res.get('status')}")[:240]
+                    failed_workers.append(w)
+                    failed_details.append(f"{w}: {err_detail}")
+                else:
+                    ok_results.append(exec_res)
+
+            if failed_workers:
+                if is_multi:
+                    pending["params"]["workers"] = list(failed_workers)
+                    pending["params"]["worker"] = failed_workers[0]
+                    pending["worker_id"] = f"external:{','.join(failed_workers)}"
+                    state["pending_approval"] = pending
+                    self.sessions.save(state)
+                ok_prefix = (
+                    f"部分外部派单已成功（{', '.join(r.get('worker', '?') for r in ok_results)}），"
+                    if ok_results
+                    else ""
+                )
+                return BrainReply(
+                    session_id=sid,
+                    text=f"{ok_prefix}外部派单唤醒失败（审批仍保留失败项，可重试或取消）：{'; '.join(failed_details)}",
+                    pending_approval=pending,
+                    tool_trace=[],
+                    model_calls=0,
+                )
+
+            state["pending_approval"] = None
+            self.sessions.save(state)
+            res_payload: Any = ok_results[0] if (not is_multi and len(ok_results) == 1) else ok_results
+            self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": res_payload})
+            followup = (
+                "[系统已执行你刚才提议并经用户确认的外部 Worker 派单]\n"
+                f"目标 Worker：{', '.join(workers_to_run)}\n"
+                f"派单参数：{json.dumps(pending['params'], ensure_ascii=False)}\n"
+                f"实际唤醒返回：{json.dumps(res_payload, ensure_ascii=False)}\n"
+                "请向用户简明汇报实际唤醒结果（如状态码、task_id、以及几分钟后可用 worker_check_ack 检查 ACK）。"
+            )
+            return self.turn(sid, followup)
+
+        try:
+            exec_res = self.hub.approve(aid, wait_s=12.0)
+        except Exception as exc:
+            return BrainReply(
+                session_id=sid,
+                text=f"远程操作审批执行异常（审批仍保留，可重试或取消）：{exc}",
+                pending_approval=pending,
+                tool_trace=[],
+                model_calls=0,
+            )
+        state["pending_approval"] = None
+        self.sessions.save(state)
         self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
         followup = (
             "[系统已执行你刚才提议并经用户确认的远程操作]\n"
