@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -73,12 +74,23 @@ def walk_share(base_url: str, token: str, max_depth: int = 2) -> list[dict[str, 
 
 
 def main() -> int:
+    env_cfg: dict[str, Any] = {}
+    raw_cfg = os.environ.get("WAGTAIL_RULE_CONFIG_JSON", "").strip()
+    if raw_cfg:
+        try:
+            parsed = json.loads(raw_cfg)
+            if isinstance(parsed, dict):
+                env_cfg = parsed
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Seafile / NJU Box public share probe")
-    parser.add_argument("--token", required=True, help="Seafile public share link token (from /d/<token>/)")
-    parser.add_argument("--base-url", default="https://box.nju.edu.cn", help="Seafile server base URL")
-    parser.add_argument("--max-depth", type=int, default=2, help="Directory recursion depth (default: 2)")
+    parser.add_argument("--token", default=str(env_cfg.get("token") or ""), help="Seafile public share link token (from /d/<token>/)")
+    parser.add_argument("--base-url", default=str(env_cfg.get("base_url") or "https://box.nju.edu.cn"), help="Seafile server base URL")
+    parser.add_argument("--max-depth", type=int, default=int(env_cfg.get("max_depth") or 2), help="Directory recursion depth (default: 2)")
     args = parser.parse_args()
-    items = walk_share(args.base_url, args.token, max_depth=max(1, min(4, args.max_depth)))
+    if not args.token.strip():
+        parser.error("--token (or config.token in WAGTAIL_RULE_CONFIG_JSON) is required")
+    items = walk_share(args.base_url, args.token.strip(), max_depth=max(1, min(4, args.max_depth)))
     print(json.dumps({"items": items}, ensure_ascii=False))
     return 0
 
