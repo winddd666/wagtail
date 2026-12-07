@@ -39,9 +39,11 @@ DEFAULT_CONSTRAINTS = [
     "Only operate on the repositories explicitly specified in data.dispatch_repo and data.target_repo.",
     "Never push directly to main/master; create a qbot/<task_id> (or worker/<task_id>) branch and open a PR for code changes.",
     "Never print or commit private keys (.pem) or full GitHub/Webhook tokens.",
-    "When working from a dispatch Issue, read all existing comments first, update status label to status:running, post structured results back to the Issue, then set status:review (or status:blocked).",
+    "ACK protocol: within 5-15 seconds of waking up (before heavy reading), send an immediate ACK — add an 'eyes' reaction on the target Issue/PR, and for Issues switch status label to status:running.",
+    "For native PR review tasks (data.pr_number is set): clone/fetch the PR head locally, run relevant tests and minimal reproductions for high-severity findings (note any missing runtime deps explicitly), then submit a native GitHub PR review (COMMENT / REQUEST_CHANGES / APPROVE) directly on that PR with idempotent marker <!-- wagtail-task:<task_id> -->.",
+    "For Issue tasks (data.issue_number is set): read all existing comments first, set status:running, post structured results back to the Issue, then set status:review (or status:blocked).",
     "Minimize token usage: prefer shell/python filtering over reading large files raw, and avoid opening a browser unless strictly required.",
-    "If blocked or uncertain, report the blocker on the Issue and stop instead of retrying blindly.",
+    "If blocked or uncertain, report the blocker on the Issue/PR and stop instead of retrying blindly.",
 ]
 
 STATUS_LABELS = ["status:todo", "status:running", "status:blocked", "status:review", "status:done"]
@@ -76,8 +78,12 @@ def load_worker_config(worker: str, config_path: Path | None = None) -> dict[str
     if worker == "qbot" and (not cfg.get("url") or not cfg.get("token")):
         raise ValueError(f"Invalid webhook config in {chosen}: 'url' and 'token' are required.")
     out = {str(k): str(v) for k, v in cfg.items()}
-    if worker == "dot" and out.get("smtp_host") and out.get("username") and out.get("password") and out.get("to"):
-        out["mode"] = "smtp"
+    if worker == "dot":
+        provider = out.get("provider", "").lower()
+        if provider == "resend" or (out.get("api_key") and out.get("from") and out.get("to") and not out.get("smtp_host")):
+            out["mode"] = "resend"
+        elif out.get("smtp_host") and out.get("username") and out.get("password") and out.get("to"):
+            out["mode"] = "smtp"
     return out
 
 
@@ -147,8 +153,10 @@ def build_payload(
     task_id: str | None,
     issue_number: int | None,
     issue_url: str | None,
-    callback_url: str | None,
-    extra_data: dict[str, Any] | None,
+    pr_number: int | None = None,
+    pr_url: str | None = None,
+    callback_url: str | None = None,
+    extra_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     tid = task_id or f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     data: dict[str, Any] = {
@@ -174,6 +182,11 @@ def build_payload(
         data["issue_number"] = issue_number
     if issue_url:
         data["issue_url"] = issue_url
+    if pr_number is not None:
+        data["pr_number"] = pr_number
+        data["review_mode"] = "native_pr"
+    if pr_url:
+        data["pr_url"] = pr_url
     if callback_url:
         data["callback_url"] = callback_url
     if extra_data:
@@ -215,22 +228,83 @@ def dispatch_qbot(cfg: dict[str, str], payload: dict[str, Any], timeout: int = 2
         }
 
 
-def dispatch_dot_smtp(cfg: dict[str, str], payload: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
-    """Send a minimal doorbell email with subject '[wagtail:dot] Issue #<N>' to wake Dot."""
+def _build_dot_doorbell_content(payload: dict[str, Any]) -> tuple[str, str]:
+    """Build minimal anti-injection doorbell email subject and plain-text body."""
+    pr_num = payload["data"].get("pr_number")
     issue_num = payload["data"].get("issue_number")
     task_id = payload["data"]["task_id"]
     dispatch_repo = payload["data"].get("dispatch_repo") or DEFAULT_DISPATCH_REPO
-    subject = f"[wagtail:dot] Issue #{issue_num}" if issue_num is not None else f"[wagtail:dot] Task {task_id}"
-    body_lines = [
-        f"dispatch_repo: {dispatch_repo}",
-        f"issue_number: {issue_num}" if issue_num is not None else f"task_id: {task_id}",
-        f"task_id: {task_id}",
-    ]
+    if pr_num is not None:
+        subject = f"[wagtail:dot] PR #{pr_num} ({dispatch_repo})"
+        body_lines = [
+            f"dispatch_repo: {dispatch_repo}",
+            f"pr_number: {pr_num}",
+            f"task_id: {task_id}",
+        ]
+    elif issue_num is not None:
+        suffix = f" ({dispatch_repo})" if dispatch_repo != DEFAULT_DISPATCH_REPO else ""
+        subject = f"[wagtail:dot] Issue #{issue_num}{suffix}"
+        body_lines = [
+            f"dispatch_repo: {dispatch_repo}",
+            f"issue_number: {issue_num}",
+            f"task_id: {task_id}",
+        ]
+    else:
+        subject = f"[wagtail:dot] Task {task_id}"
+        body_lines = [
+            f"dispatch_repo: {dispatch_repo}",
+            f"task_id: {task_id}",
+        ]
+    return subject, "\n".join(body_lines) + "\n"
+
+
+def dispatch_dot_resend(cfg: dict[str, str], payload: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
+    """Send a minimal doorbell email via Resend HTTPS API (send-only API key, no mailbox credentials)."""
+    subject, text_body = _build_dot_doorbell_content(payload)
+    api_url = cfg.get("api_url", "https://api.resend.com/emails")
+    to_list = [addr.strip() for addr in cfg["to"].split(",") if addr.strip()]
+    req_body = json.dumps(
+        {
+            "from": cfg["from"],
+            "to": to_list,
+            "subject": subject,
+            "text": text_body,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        api_url,
+        data=req_body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {cfg['api_key'].strip()}",
+            "Content-Type": "application/json",
+            "User-Agent": "wagtail-worker-dispatcher",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return {
+                "ok": 200 <= resp.status < 300,
+                "status": resp.status,
+                "body": raw,
+            }
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        return {"ok": False, "status": exc.code, "body": detail}
+    except Exception as exc:
+        return {"ok": False, "status": 0, "body": str(exc)}
+
+
+def dispatch_dot_smtp(cfg: dict[str, str], payload: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
+    """Send a minimal doorbell email with subject '[wagtail:dot] Issue #<N>' to wake Dot."""
+    subject, text_body = _build_dot_doorbell_content(payload)
     msg = EmailMessage()
     msg["From"] = cfg["username"]
     msg["To"] = cfg["to"]
     msg["Subject"] = subject
-    msg.set_content("\n".join(body_lines) + "\n")
+    msg.set_content(text_body)
 
     host = cfg["smtp_host"]
     port = int(cfg.get("smtp_port", "465"))
@@ -254,8 +328,67 @@ def dispatch_dot_smtp(cfg: dict[str, str], payload: dict[str, Any], timeout: int
         return {"ok": False, "status": 0, "body": str(exc)}
 
 
+def check_worker_ack(
+    *,
+    dispatch_repo: str,
+    worker: str,
+    issue_number: int | None = None,
+    pr_number: int | None = None,
+) -> dict[str, Any]:
+    """Check whether a worker has ACKed an Issue or PR (eyes reaction, status:running/review, or bot comment/review)."""
+    num = pr_number if pr_number is not None else issue_number
+    if num is None:
+        raise ValueError("Either issue_number or pr_number is required for --check-ack.")
+    bot_logins = {
+        "qbot": {"qbot-worker", "qbot-worker[bot]"},
+        "dot": {"dot-workerr", "dot-workerr[bot]"},
+    }.get(worker, {worker})
+
+    signals: list[str] = []
+    # 1. Check eyes reaction on Issue/PR (PRs share the issues reactions endpoint).
+    raw_react = _run_gh(["api", f"repos/{dispatch_repo}/issues/{num}/reactions"])
+    for item in json.loads(raw_react):
+        login = (item.get("user") or {}).get("login", "")
+        if login in bot_logins and item.get("content") == "eyes":
+            signals.append(f"reaction:eyes({login})")
+
+    # 2. Check labels & comments.
+    if pr_number is not None:
+        raw_pr = _run_gh(["pr", "view", str(pr_number), "-R", dispatch_repo, "--json", "reviews,comments,labels"])
+        pr_data = json.loads(raw_pr)
+        for rev in pr_data.get("reviews", []):
+            login = (rev.get("author") or {}).get("login", "")
+            if login in bot_logins:
+                signals.append(f"pr_review:{rev.get('state', 'COMMENTED')}({login})")
+        for c in pr_data.get("comments", []):
+            login = (c.get("author") or {}).get("login", "")
+            if login in bot_logins:
+                signals.append(f"pr_comment({login})")
+    else:
+        raw_issue = _run_gh(["issue", "view", str(issue_number), "-R", dispatch_repo, "--json", "labels,comments"])
+        issue_data = json.loads(raw_issue)
+        label_names = {lb.get("name", "") for lb in issue_data.get("labels", [])}
+        for st in ("status:running", "status:review", "status:done", "status:blocked"):
+            if st in label_names:
+                signals.append(f"label:{st}")
+        for c in issue_data.get("comments", []):
+            login = (c.get("author") or {}).get("login", "")
+            if login in bot_logins:
+                signals.append(f"issue_comment({login})")
+
+    return {
+        "acked": bool(signals),
+        "worker": worker,
+        "repo": dispatch_repo,
+        "target": f"PR #{pr_number}" if pr_number is not None else f"Issue #{issue_number}",
+        "signals": signals,
+    }
+
+
 def dispatch_dot_mcp_event(cfg: dict[str, str], payload: dict[str, Any], timeout: int = 20) -> dict[str, Any]:
-    """Dispatch to Dot via SMTP doorbell (preferred when dot-mail.json exists) or MCP Events fallback."""
+    """Dispatch to Dot via Resend HTTPS / SMTP doorbell (preferred when dot-mail.json exists) or MCP Events fallback."""
+    if cfg.get("mode") == "resend":
+        return dispatch_dot_resend(cfg, payload, timeout=timeout)
     if cfg.get("mode") == "smtp":
         return dispatch_dot_smtp(cfg, payload, timeout=timeout)
     event_body = {
@@ -332,8 +465,8 @@ def main() -> int:
     parser.add_argument("--worker", default="qbot", choices=sorted(PROVIDERS.keys()), help="Target worker provider.")
     parser.add_argument("--config", type=Path, help="Optional explicit path to webhook JSON config.")
     parser.add_argument("--event", default="wagtail.task", help="Event name in payload (default: wagtail.task).")
-    parser.add_argument("--message", required=True, help="Task instruction or follow-up message for the worker.")
-    parser.add_argument("--dispatch-repo", default=DEFAULT_DISPATCH_REPO, help="GitHub repo holding shared task Issues.")
+    parser.add_argument("--message", help="Task instruction or follow-up message for the worker (required unless --check-ack).")
+    parser.add_argument("--dispatch-repo", default=DEFAULT_DISPATCH_REPO, help="GitHub repo holding the target Issue or PR.")
     parser.add_argument("--repo", dest="target_repo", help="Target code repository (owner/repo) if different from dispatch repo.")
     parser.add_argument("--type", dest="task_type", choices=["coding", "review", "research", "ops"], help="Task type label.")
     parser.add_argument("--action", help="Short action tag, e.g. 'smoke_pr', 'review_pr', 'issue_handoff'.")
@@ -341,16 +474,31 @@ def main() -> int:
     parser.add_argument("--create-issue", action="store_true", help="Create a new GitHub Issue in --dispatch-repo before dispatching.")
     parser.add_argument("--issue-title", help="Title for --create-issue (defaults to a truncated --message).")
     parser.add_argument("--issue", type=int, help="Existing Issue number in --dispatch-repo to continue/handoff.")
-    parser.add_argument("--comment", help="Optional comment to post on --issue before waking the worker.")
+    parser.add_argument("--pr", type=int, help="Existing PR number in --dispatch-repo for native in-place PR review.")
+    parser.add_argument("--no-issue-update", action="store_true", help="Skip gh issue label/comment update when re-ringing an existing --issue.")
+    parser.add_argument("--check-ack", action="store_true", help="Only check whether the worker has ACKed --issue or --pr and exit.")
+    parser.add_argument("--comment", help="Optional comment to post on --issue or --pr before waking the worker.")
     parser.add_argument("--callback-url", help="Optional HTTPS callback URL for completion notification.")
     parser.add_argument("--data-json", help="Optional extra JSON object merged into payload.data.")
     parser.add_argument("--dry-run", action="store_true", help="Print payload without creating Issues or sending HTTP requests.")
     args = parser.parse_args()
 
-    if args.create_issue and args.issue is not None:
-        raise ValueError("Cannot combine --create-issue and --issue.")
-    if (args.create_issue or args.issue is not None) and not args.dispatch_repo:
-        raise ValueError("--dispatch-repo (or WAGTAIL_DISPATCH_REPO env var) is required with --create-issue or --issue.")
+    if args.check_ack:
+        ack = check_worker_ack(
+            dispatch_repo=args.dispatch_repo,
+            worker=args.worker,
+            issue_number=args.issue,
+            pr_number=args.pr,
+        )
+        print(json.dumps(ack, ensure_ascii=False, indent=2))
+        return 0 if ack["acked"] else 2
+
+    if not args.message:
+        parser.error("--message is required unless --check-ack is specified.")
+
+    target_modes = sum([bool(args.create_issue), args.issue is not None, args.pr is not None])
+    if target_modes > 1:
+        raise ValueError("Cannot combine --create-issue, --issue, and --pr.")
 
     extra = json.loads(args.data_json) if args.data_json else None
     if extra is not None and not isinstance(extra, dict):
@@ -359,6 +507,8 @@ def main() -> int:
     task_id = args.task_id or f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     issue_number = args.issue
     issue_url = f"https://github.com/{args.dispatch_repo}/issues/{issue_number}" if issue_number is not None else None
+    pr_number = args.pr
+    pr_url = f"https://github.com/{args.dispatch_repo}/pull/{pr_number}" if pr_number is not None else None
 
     if not args.dry_run:
         if args.create_issue:
@@ -379,7 +529,7 @@ def main() -> int:
                 worker=args.worker,
                 task_type=args.task_type,
             )
-        elif args.issue is not None:
+        elif args.issue is not None and not args.no_issue_update:
             issue_url = update_dispatch_issue(
                 dispatch_repo=args.dispatch_repo,
                 issue_number=args.issue,
@@ -387,18 +537,22 @@ def main() -> int:
                 task_type=args.task_type,
                 comment=args.comment,
             )
+        elif args.pr is not None and args.comment and not args.no_issue_update:
+            _run_gh(["pr", "comment", str(args.pr), "-R", args.dispatch_repo, "--body", args.comment])
 
     payload = build_payload(
         worker=args.worker,
         event=args.event,
         message=args.message,
-        dispatch_repo=args.dispatch_repo if (args.create_issue or issue_number is not None) else None,
-        target_repo=args.target_repo,
-        task_type=args.task_type,
-        action=args.action,
+        dispatch_repo=args.dispatch_repo if (args.create_issue or issue_number is not None or pr_number is not None) else None,
+        target_repo=args.target_repo or (args.dispatch_repo if pr_number is not None else None),
+        task_type=args.task_type or ("review" if pr_number is not None else None),
+        action=args.action or ("review_pr" if pr_number is not None else None),
         task_id=task_id,
         issue_number=issue_number,
         issue_url=issue_url,
+        pr_number=pr_number,
+        pr_url=pr_url,
         callback_url=args.callback_url,
         extra_data=extra,
     )
@@ -426,6 +580,8 @@ def main() -> int:
         "task_id": task_id,
         "issue_number": issue_number,
         "issue_url": issue_url,
+        "pr_number": pr_number,
+        "pr_url": pr_url,
         "status": result["status"],
         "ok": result["ok"],
         "response": result["body"],

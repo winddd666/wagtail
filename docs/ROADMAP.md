@@ -8,11 +8,10 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 
 ## M2.0 — Time Anchor, Terminal Awareness & Session Continuity
 
-1. **Personal Calendar (CalDAV First)**
-   - **Available now.** Self-hosted Radicale holds the personal calendar and the automatically synced NJU timetable. Wagtail reads both on demand through `calendar_today`, `calendar_upcoming`, and `calendar_free_slots`.
-   - **First week of real use.** Use Xiaomi Calendar for the day view and quick manual edits. Create a real event on the phone, confirm Wagtail sees it, then change the event through CalDAV and check that the phone reflects the change. Track missed or delayed syncs, friction when entering an event, and whether reminders arrive as intended. Revisit the phone client after that trial.
-   - **Planned write access.** Let Wagtail propose creating or rescheduling events in the personal calendar. Show the interpreted date and time, and show both the old and new times for a reschedule. Write after confirmation and keep the automatically synced NJU timetable outside this write scope.
-   - **Later.** Reassess additional CalDAV providers and incremental sync into SQLite after the first week of actual use.
+1. **Personal Calendar (CalDAV First)** — **Done**
+   - Self-hosted Radicale holds the personal calendar (`个人日历`) and automatically synced NJU timetable (`南大课表`).
+   - Full CRUD + RFC 5545 `VALARM` reminders (`calendar_today`, `calendar_upcoming`, `calendar_free_slots`, `calendar_create_event`, `calendar_update_event`, `calendar_delete_event`) live and verified end-to-end with Xiaomi Calendar via DAVx5.
+   - Deferred until needed: multi-alarm lists, single-instance `RRULE` overrides, SQLite incremental cache.
 2. **`tmux` Active Session Perception**
    - Extend worker Tier-1 read-only tools with safe `tmux` inspection (`list-sessions`, `list-windows`, bounded `capture-pane`) to see live builds, long-running training/tests, or stalled terminal panes without invasive hooks.
 3. **Logical Session Sync & Auto-Matching**
@@ -23,8 +22,12 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 
 ## M2.1 — Multi-Source Personal Perception (Work + Life Signals)
 
-1. **Work Watchers (Passive & Low-Noise)**
-   - Lightweight watchers for git commit/branch activity, CI/PR status, and long-running worker jobs.
+1. **Work Watchers & Pluggable Perception (Passive & Low-Noise)**
+   - **Done**: 0-LLM Unified Watcher (`aihot_items`, `aihot_resets`, `cluster_workers` with `confirm_failures` debounce, `github_issues`, `github_prs`, `rss`, `webpage`), outbox reliable delivery, quiet hours, 3-slot briefs (`09:00` / `12:30` / `18:30`), resident LLM polish + dual-model read-only ops triage, and External Worker Bus v2 (QBot Webhook + Dot Resend HTTPS + native PR review + `👀` ACK).
+   - **Planned (Pluggable Collectors — "Collectors Outsourced, Single Brain")**:
+     - Built-in structured sources: `lore_list` (`lore.kernel.org` Atom + author/thread dedup), `gitlab_mrs` / `gitlab_issues`, `github_prs` comment/review tracking, `github_releases`, `calendar_alerts`, and `worker_dispatch` Brain tool.
+     - Active pull bridge (`script` / `webchanges` CLI on `dmit-hk`, zero resident RAM) for CSS/XPath selection, line diffs, and isolated `0600` Cookie sources with `auth_expired` alerts.
+     - Passive push webhook (`POST /internal/watcher/ingest`) so heavy JS/multi-step login collectors (e.g. `changedetection.io` on `nju-beast`/`aliyun` or a dedicated CAS data-plane proxy like `nova-mcp` for 3+ NJU CAS systems) can feed straight into Wagtail's unified dedup/quiet-hours/brief pipeline without touching core code.
 2. **Communication & Life Context Bridges (Opt-In, Local-First)**
    - Plug-in ingestion adapters for personal communication summaries (e.g., local WeChat digest bridge) and activity/fitness feeds (e.g., Strava / cycling logs) stored strictly in topic-isolated `pull_only` memory partitions.
 3. **Strict Privacy Partitioning**
@@ -52,3 +55,21 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
    - Track evidence timestamps, verification count, and automatic staleness warnings during nightly consolidation so outdated facts are pruned rather than accumulated.
 3. **Bi-Directional Markdown Sync**
    - Allow editing curated Markdown views (`markdown-view/`) and syncing reviewed changes back into `wagtail_core.db` cleanly.
+
+---
+
+## Prioritized Execution Order (Agreed 2026-12-07)
+
+0. **Operational Hygiene & Baseline (`v1.1.0`)**
+   - Unify docs & worker scripts into `winddd666/wagtail` as single source of truth; replace ad-hoc `scp` with git-archive deployment (`scripts/deploy_dmit.sh`) and tag `v1.1.0` rollback point.
+   - Verify unexercised live paths (`jarvis-consolidate` audit, 12:30/18:30 real brief delivery, offline-debounce drill).
+1. **Expose External Workers to Brain (HITL-Gated)**
+   - Wire `worker_dispatch` (gated behind HITL approval) and read-only `worker_check_ack` into `WagtailBrain`, zero `gh` CLI dependency on `dmit-hk`, and move to a dedicated least-privilege Wagtail GitHub App for private-repo Issue operations.
+2. **Demand-Driven Pluggable Watchers**
+   - Ship concrete high-value sources first (`github_prs` comment/review tracking, `lore_list` for `lore.kernel.org`, `gitlab_mrs`/`gitlab_issues`, concrete course/webpage diff), plus the dual pluggable hooks (`script`/`webchanges` active pull + `POST /internal/watcher/ingest` passive webhook).
+3. **Terminal Awareness → Session Continuity (`tmux` first, then `/bind` & `session_match`)**
+   - Add Tier-1 read-only `tmux` inspection first, then build automatic `logical_sessions` matching on top of git + `tmux` signals.
+4. **Multi-Channel Multimodal Ingestion (Telegram first, then WeChat Claw + Memos)**
+   - Start with Telegram image (VLM/OCR) + voice (ASR, optionally on `nju-beast` 16GB GPU), then share the pipeline with WeChat Claw, `mdview-pdf`, and Memos.
+5. **Memory Kernel v2** (hybrid retrieval, confidence decay, bidirectional Markdown sync, nightly `codex`/`agy` digestion).
+6. **Polish & UX** (brief card typography, quick `/snooze`/`/defer` buttons — iterate gradually from real daily usage).
