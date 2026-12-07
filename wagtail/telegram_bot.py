@@ -585,8 +585,37 @@ class WagtailTelegramBot:
         if data.startswith("approve:"):
             cb_aid = data[len("approve:"):].strip()
             self.api.answer_callback_query(cb_id, "已批准，正在执行…")
-            reply = self.brain.resolve_approval(sid, approve=True, approval_id=cb_aid or None)
-            self._send_reply(int(chat_id), reply.text, pending_approval=reply.pending_approval)
+            c_id = int(chat_id)
+            placeholder_id: int | None = None
+            stop_typing = threading.Event()
+            typing_thread: threading.Thread | None = None
+            if hasattr(self.api, "send_chat_action"):
+                self.api.send_chat_action(c_id, "typing")
+                typing_thread = threading.Thread(
+                    target=self._keep_typing, args=(c_id, stop_typing), daemon=True
+                )
+                typing_thread.start()
+            try:
+                try:
+                    ph = self.api.send_message(c_id, "⏳ 已批准，正在执行远程操作…", disable_notification=True)
+                except TypeError:
+                    ph = self.api.send_message(c_id, "⏳ 已批准，正在执行远程操作…")
+                if isinstance(ph, dict) and ph.get("message_id") is not None:
+                    placeholder_id = int(ph["message_id"])
+            except Exception:
+                placeholder_id = None
+            try:
+                reply = self.brain.resolve_approval(sid, approve=True, approval_id=cb_aid or None)
+            finally:
+                stop_typing.set()
+                if typing_thread is not None:
+                    typing_thread.join(timeout=0.2)
+                if placeholder_id is not None and hasattr(self.api, "delete_message"):
+                    try:
+                        self.api.delete_message(c_id, placeholder_id)
+                    except Exception:
+                        pass
+            self._send_reply(c_id, reply.text, pending_approval=reply.pending_approval)
             return True
         if data.startswith("reject:"):
             cb_aid = data[len("reject:"):].strip()
@@ -776,8 +805,11 @@ class WagtailTelegramBot:
             return True
 
         pending = self.brain.sessions.load(sid).get("pending_approval")
-        if pending and text.lower() in ("ok", "yes", "approve", "cancel", "no", "reject"):
-            approve = text.lower() in ("ok", "yes", "approve")
+        norm_confirm = text.strip().rstrip("。！!.,，~～").strip().lower()
+        approve_words = ("ok", "yes", "approve", "y", "批准", "确认", "同意", "执行", "批准执行", "确认执行", "可以", "好的", "好", "行")
+        reject_words = ("cancel", "no", "reject", "n", "取消", "拒绝", "不批准", "不执行", "算了", "不要")
+        if pending and norm_confirm in (*approve_words, *reject_words):
+            approve = norm_confirm in approve_words
             reply = self.brain.resolve_approval(sid, approve=approve)
             self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
             return True

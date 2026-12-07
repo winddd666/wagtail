@@ -108,6 +108,10 @@ class TmuxProtocolAndPolicyTests(unittest.TestCase):
             "modal_approval",
         )
         self.assertEqual(
+            _detect_tui_state("Welcome to the Antigravity CLI. You are currently not signed in.\nSelect login method:\n> 1. Google OAuth"),
+            "modal_login",
+        )
+        self.assertEqual(
             _detect_tui_state("Thinking... (esc to interrupt)"),
             "running",
         )
@@ -430,13 +434,46 @@ class TmuxEndToEndIntegrationTests(unittest.TestCase):
                 self.assertNotEqual(new_aid, old_aid)
                 self.assertIn("已自动为你续期", renew_reply.text)
 
-                # Second tap executes immediately and succeeds in .config outside allowed_roots
+                # Second tap (or Chinese text "批准") executes immediately and succeeds in .config outside allowed_roots
                 step["mode"] = "send"  # post-approval turn summary response
                 step["n"] = 1
-                exec_reply = brain.resolve_approval(sid, approve=True, approval_id=new_aid)
-                self.assertIsNone(exec_reply.pending_approval)
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "批准"}})
+                self.assertIsNone(brain.sessions.load(sid).get("pending_approval"))
                 cfg_list = hub.run_readonly_task("nju-beast", "tmux_list", {"session": "cfg-agy"})
                 self.assertEqual(len(cfg_list["result"]["panes"]), 1)
+
+                # 7. Multi-proposal batch in single turn (tmux_kill -> tmux_new same session name) runs sequentially!
+                a_kill = hub.request_approval("nju-beast", "tmux_kill", {"target": "cfg-agy", "scope": "session"})
+                a_new = hub.request_approval(
+                    "nju-beast",
+                    "tmux_new",
+                    {"session": "cfg-agy", "cwd": str(cfg_dir), "command": "echo RECREATED_BATCH_OK"},
+                )
+                step_kill = {
+                    "approval_id": a_kill["approval_id"],
+                    "worker_id": "nju-beast",
+                    "action": "tmux_kill",
+                    "params": {"target": "cfg-agy", "scope": "session"},
+                }
+                step_new = {
+                    "approval_id": a_new["approval_id"],
+                    "worker_id": "nju-beast",
+                    "action": "tmux_new",
+                    "params": {"session": "cfg-agy", "cwd": str(cfg_dir), "command": "echo RECREATED_BATCH_OK"},
+                }
+                st_b = brain.sessions.load(sid)
+                st_b["pending_approval"] = {**step_kill, "steps": [step_kill, step_new]}
+                brain.sessions.save(st_b)
+                step["mode"] = "send"
+                step["n"] = 1
+                batch_rep = brain.resolve_approval(sid, approve=True, approval_id=a_new["approval_id"])
+                self.assertIsNone(batch_rep.pending_approval)
+                for _ in range(25):
+                    cap_b = hub.run_readonly_task("nju-beast", "tmux_capture", {"target": "cfg-agy:0.0", "lines": 30})
+                    if "RECREATED_BATCH_OK" in cap_b["result"]["content"]:
+                        break
+                    time.sleep(0.1)
+                self.assertIn("RECREATED_BATCH_OK", cap_b["result"]["content"])
             finally:
                 stop_ev.set()
                 w_thread.join(timeout=3.0)

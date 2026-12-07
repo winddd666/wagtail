@@ -298,6 +298,7 @@ class WagtailBrain:
         tier: str = "resident",
         readonly_ops: bool = False,
         allow_calendar: bool = True,
+        max_calls_override: int | None = None,
     ) -> BrainReply:
         eff_tier = tier
         eff_text = user_text
@@ -336,8 +337,9 @@ class WagtailBrain:
         busy_streak = 0
         error_sig_counts: dict[tuple[str, str], int] = {}
 
-        for step in range(self.max_calls):
-            is_final_step = step == self.max_calls - 1
+        eff_max_calls = max(1, int(max_calls_override)) if max_calls_override is not None else self.max_calls
+        for step in range(eff_max_calls):
+            is_final_step = step == eff_max_calls - 1
             has_pending = bool(mm_tools.pending_approvals or worker_tools.pending_approvals)
             use_schemas = None if (has_pending or is_final_step) else schemas
             model_calls += 1
@@ -443,10 +445,19 @@ class WagtailBrain:
         if not final_text:
             final_text = "（已达到本轮工具调用上限，请缩小问题范围后重试。）"
 
-        pending = all_pending[-1] if all_pending else None
-        if len(all_pending) > 1:
-            skipped_labels = ", ".join(f"{p.get('action')}({p.get('approval_id')})" for p in all_pending[:-1])
-            final_text = (final_text + f"\n\n（注：本轮仅保留最新待审批项，其余未入队项需单独申请：{skipped_labels}）").strip()
+        if len(all_pending) > 1 and all(p.get("kind") != "worker_dispatch" for p in all_pending):
+            pending = dict(all_pending[0])
+            pending["steps"] = [dict(p) for p in all_pending]
+            step_lines = [
+                f"{idx}. {p.get('action')} @ {p.get('worker_id')} {json.dumps(p.get('params') or {}, ensure_ascii=False)}"
+                for idx, p in enumerate(all_pending, 1)
+            ]
+            final_text = (final_text + "\n\n📋 本次批准将按顺序依次执行：\n" + "\n".join(step_lines)).strip()
+        else:
+            pending = all_pending[-1] if all_pending else None
+            if len(all_pending) > 1:
+                skipped_labels = ", ".join(f"{p.get('action')}({p.get('approval_id')})" for p in all_pending[:-1])
+                final_text = (final_text + f"\n\n（注：本轮仅保留最新待审批项，其余未入队项需单独申请：{skipped_labels}）").strip()
         if pending is not None and not final_text:
             final_text = (
                 f"已生成待确认操作（{pending['action']} @ {pending['worker_id']}），"
@@ -482,7 +493,9 @@ class WagtailBrain:
             )
 
         aid = pending["approval_id"]
-        if approval_id is not None and approval_id.strip() and approval_id.strip() != aid:
+        batch_steps = list(pending.get("steps") or [pending])
+        valid_aids = {str(s.get("approval_id") or "") for s in batch_steps} | {str(aid)}
+        if approval_id is not None and approval_id.strip() and approval_id.strip() not in valid_aids:
             return BrainReply(
                 session_id=sid,
                 text=f"该审批按钮（{approval_id.strip()}）已过期，当前待确认项为 {aid}，请操作最新的审批卡片。",
@@ -499,12 +512,18 @@ class WagtailBrain:
                 w_label = ", ".join(p["workers"]) if isinstance(p.get("workers"), list) and p.get("workers") else str(p.get("worker") or "?")
                 msg = f"已取消外部派单申请：{w_label} → {p.get('dispatch_repo')}。"
             else:
-                try:
-                    self.hub.reject(aid)
-                except Exception as exc:
-                    msg = f"已取消本地待确认操作（远端 reject 提示：{exc}）。"
-                else:
-                    msg = f"已取消待确认操作：{pending['action']} @ {pending['worker_id']}。"
+                rej_errs: list[str] = []
+                for s_item in batch_steps:
+                    try:
+                        self.hub.reject(str(s_item["approval_id"]))
+                    except Exception as exc:
+                        rej_errs.append(str(exc))
+                label = " → ".join(f"{s['action']}@{s['worker_id']}" for s in batch_steps)
+                msg = (
+                    f"已取消本地待确认操作（{label}；远端 reject 提示：{'; '.join(rej_errs)}）。"
+                    if rej_errs
+                    else f"已取消待确认操作：{label}。"
+                )
             self.sessions.append_raw_event(sid, "approval.rejected", {"approval_id": aid})
             state["recent_turns"].append({"role": "user", "content": "cancel"})
             state["recent_turns"].append({"role": "assistant", "content": msg})
@@ -587,95 +606,143 @@ class WagtailBrain:
             )
             return self.turn(sid, followup)
 
-        try:
-            exec_res = self.hub.approve(aid, wait_s=20.0)
-        except Exception as exc:
-            code = getattr(exc, "http_status", None)
-            if not isinstance(code, int):
-                m = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
-                code = int(m.group(1)) if m else None
-            if code in (404, 410):
-                try:
-                    fresh = self.hub.request_approval(
-                        pending["worker_id"],
-                        pending["action"],
-                        pending.get("params") or {},
-                    )
-                except Exception as renew_exc:
-                    r_code = getattr(renew_exc, "http_status", None)
-                    if not isinstance(r_code, int):
-                        rm = re.search(r"\bHTTP\s+(\d{3})\b", str(renew_exc))
-                        r_code = int(rm.group(1)) if rm else None
-                    if r_code in (400, 403, 404):
-                        state["pending_approval"] = None
+        executed_steps: list[dict] = []
+        for idx, step_item in enumerate(batch_steps):
+            s_aid = str(step_item["approval_id"])
+            try:
+                exec_res = self.hub.approve(s_aid, wait_s=20.0)
+            except Exception as exc:
+                rem_steps = batch_steps[idx:]
+                rem_pending = dict(rem_steps[0])
+                if len(rem_steps) > 1:
+                    rem_pending["steps"] = rem_steps
+                else:
+                    rem_pending.pop("steps", None)
+                code = getattr(exc, "http_status", None)
+                if not isinstance(code, int):
+                    m = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
+                    code = int(m.group(1)) if m else None
+                if code in (404, 410):
+                    renewed_steps: list[dict] = []
+                    try:
+                        for rs in rem_steps:
+                            fresh = self.hub.request_approval(
+                                rs["worker_id"],
+                                rs["action"],
+                                rs.get("params") or {},
+                            )
+                            new_rs = dict(rs)
+                            new_rs["approval_id"] = str(fresh["approval_id"])
+                            if "expires_at" in fresh:
+                                new_rs["expires_at"] = fresh["expires_at"]
+                            new_rs.pop("steps", None)
+                            renewed_steps.append(new_rs)
+                    except Exception as renew_exc:
+                        r_code = getattr(renew_exc, "http_status", None)
+                        if not isinstance(r_code, int):
+                            rm = re.search(r"\bHTTP\s+(\d{3})\b", str(renew_exc))
+                            r_code = int(rm.group(1)) if rm else None
+                        if r_code in (400, 403, 404):
+                            state["pending_approval"] = None
+                            self.sessions.save(state)
+                            return BrainReply(
+                                session_id=sid,
+                                text=f"原审批单（{s_aid}）已失效且无法自动续期，已清理待确认状态：{renew_exc}",
+                                pending_approval=None,
+                                tool_trace=[],
+                                model_calls=0,
+                            )
+                        state["pending_approval"] = rem_pending
                         self.sessions.save(state)
                         return BrainReply(
                             session_id=sid,
-                            text=f"原审批单（{aid}）已失效且无法自动续期，已清理待确认状态：{renew_exc}",
-                            pending_approval=None,
+                            text=f"原审批单（{s_aid}）已超时，尝试续期时控制面暂不可达（审批仍保留，稍后可重试或取消）：{renew_exc}",
+                            pending_approval=rem_pending,
                             tool_trace=[],
                             model_calls=0,
                         )
+                    new_pending = dict(renewed_steps[0])
+                    if len(renewed_steps) > 1:
+                        new_pending["steps"] = renewed_steps
+                    new_aid = str(new_pending["approval_id"])
+                    state["pending_approval"] = new_pending
+                    self.sessions.save(state)
+                    self.sessions.append_raw_event(
+                        sid,
+                        "approval.renewed",
+                        {"old_approval_id": s_aid, "approval_id": new_aid},
+                    )
+                    desc_lines = [
+                        f"- {rs['worker_id']}: {rs['action']} {json.dumps(rs.get('params') or {}, ensure_ascii=False)}"
+                        for rs in renewed_steps
+                    ]
+                    done_note = f"（前 {len(executed_steps)} 步已完成）" if executed_steps else ""
                     return BrainReply(
                         session_id=sid,
-                        text=f"原审批单（{aid}）已超时，尝试续期时控制面暂不可达（审批仍保留，稍后可重试或取消）：{renew_exc}",
-                        pending_approval=pending,
+                        text=(
+                            f"原审批单（{s_aid}）已超时或因控制面重启失效{done_note}，已自动为你续期生成新确认卡（{new_aid}）：\n"
+                            + "\n".join(desc_lines)
+                            + "\n请再点一次下方【✅ 批准执行】（或回复 ok）即可立即执行。"
+                        ),
+                        pending_approval=new_pending,
                         tool_trace=[],
                         model_calls=0,
                     )
-                new_aid = str(fresh["approval_id"])
-                pending = dict(pending)
-                pending["approval_id"] = new_aid
-                if "expires_at" in fresh:
-                    pending["expires_at"] = fresh["expires_at"]
-                state["pending_approval"] = pending
-                self.sessions.save(state)
-                self.sessions.append_raw_event(
-                    sid,
-                    "approval.renewed",
-                    {"old_approval_id": aid, "approval_id": new_aid},
-                )
-                return BrainReply(
-                    session_id=sid,
-                    text=(
-                        f"原审批单（{aid}）已超时或因控制面重启失效，已自动为你续期生成新确认卡（{new_aid}）：\n"
-                        f"- 目标：{pending['worker_id']}\n"
-                        f"- 动作：{pending['action']} {json.dumps(pending.get('params') or {}, ensure_ascii=False)}\n"
-                        "请再点一次下方【✅ 批准执行】（或回复 ok）即可立即执行。"
-                    ),
-                    pending_approval=pending,
-                    tool_trace=[],
-                    model_calls=0,
-                )
-            if code in (400, 403, 409):
-                state["pending_approval"] = None
+                if code in (400, 403, 409):
+                    state["pending_approval"] = None
+                    self.sessions.save(state)
+                    return BrainReply(
+                        session_id=sid,
+                        text=f"远程操作审批已终结，已清理本地待确认状态：{exc}",
+                        pending_approval=None,
+                        tool_trace=[],
+                        model_calls=0,
+                    )
+                state["pending_approval"] = rem_pending
                 self.sessions.save(state)
                 return BrainReply(
                     session_id=sid,
-                    text=f"远程操作审批已终结，已清理本地待确认状态：{exc}",
-                    pending_approval=None,
+                    text=f"远程操作审批执行异常（剩余步骤仍保留，可重试或取消）：{exc}",
+                    pending_approval=rem_pending,
                     tool_trace=[],
                     model_calls=0,
                 )
-            return BrainReply(
-                session_id=sid,
-                text=f"远程操作审批执行异常（审批仍保留，可重试或取消）：{exc}",
-                pending_approval=pending,
-                tool_trace=[],
-                model_calls=0,
-            )
+
+            executed_steps.append({
+                "approval_id": s_aid,
+                "worker_id": step_item["worker_id"],
+                "action": step_item["action"],
+                "params": step_item.get("params") or {},
+                "result": exec_res,
+            })
+            if exec_res.get("status") == "failed":
+                for unrun in batch_steps[idx + 1:]:
+                    try:
+                        self.hub.reject(str(unrun["approval_id"]))
+                    except Exception:
+                        pass
+                break
+
         state["pending_approval"] = None
         self.sessions.save(state)
-        self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
-        followup = (
-            "[系统已执行你刚才提议并经用户确认的远程操作]\n"
-            f"目标机器：{pending['worker_id']}\n"
-            f"操作类型：{pending['action']}\n"
-            f"参数：{json.dumps(pending['params'], ensure_ascii=False)}\n"
-            f"控制面实际返回：{json.dumps(exec_res, ensure_ascii=False)}\n"
-            "请向用户简明汇报实际执行状态或结果。"
-        )
-        return self.turn(sid, followup)
+        self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "steps": executed_steps})
+        if len(executed_steps) == 1:
+            only = executed_steps[0]
+            followup = (
+                "[系统已执行你刚才提议并经用户确认的远程操作]\n"
+                f"目标机器：{only['worker_id']}\n"
+                f"操作类型：{only['action']}\n"
+                f"参数：{json.dumps(only['params'], ensure_ascii=False)}\n"
+                f"控制面实际返回：{json.dumps(only['result'], ensure_ascii=False)}\n"
+                "请直接基于上述返回（含 status、tui_state 与终端 preview）向用户简明汇报实际执行结果与下一步操作提示；禁止在汇报前连续发起多轮 remote_shell 深度排查让用户干等。"
+            )
+        else:
+            followup = (
+                "[系统已按顺序执行你刚才提议并经用户确认的多步远程操作]\n"
+                f"执行明细：{json.dumps(executed_steps, ensure_ascii=False)}\n"
+                "请直接基于上述返回（含各步 status、tui_state 与终端 preview）向用户简明汇报实际执行结果；禁止在汇报前连续发起多轮 remote_shell 深度排查让用户干等。"
+            )
+        return self.turn(sid, followup, max_calls_override=2)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -97,6 +97,13 @@ def _detect_tui_state(text: str) -> str:
     low = tail.lower()
     if "update available" in low and ("esc skip" in low or "update now" in low):
         return "modal_update"
+    if (
+        "currently not signed in" in low
+        or "select login method" in low
+        or "signing in..." in low
+        or "please sign in" in low
+    ):
+        return "modal_login"
     if "do you trust the contents of this project" in low or "trust this folder?" in low:
         return "modal_trust"
     if (
@@ -996,7 +1003,14 @@ class PythonWorker:
                     for _ in range(8):
                         time.sleep(0.4)
                         probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
-                        if probe["tui_state"] in ("modal_trust", "modal_update", "modal_approval", "idle_prompt", "closed"):
+                        if probe["tui_state"] in (
+                            "modal_trust",
+                            "modal_update",
+                            "modal_approval",
+                            "modal_login",
+                            "idle_prompt",
+                            "closed",
+                        ):
                             break
             else:
                 time.sleep(0.1)
