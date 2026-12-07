@@ -25,6 +25,7 @@ from .core_state import WagtailCoreStore
 from .core_tools import CoreStateTools
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools
 from .mcp_events import MCPEventStore
+from .watcher import WatchStore
 from .protocol import (
     APPROVAL_TTL_S,
     MAX_BODY_BYTES,
@@ -583,6 +584,7 @@ class MCPGatewayState:
         self.oauth = OAuthStore(state_dir=state_dir, passphrase=passphrase)
         self.events = MCPEventStore(state_dir=state_dir, verbose=self.verbose)
         resolved_core_dir = core_state_dir if core_state_dir is not None else state_dir
+        self.core_state_dir = pathlib.Path(resolved_core_dir) if resolved_core_dir is not None else None
         self.core_store = WagtailCoreStore(resolved_core_dir)
         self.export_dir = (
             pathlib.Path(export_dir)
@@ -1514,6 +1516,51 @@ class _MCPHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/internal/watcher/ingest":
+            expected_tok = os.environ.get("WAGTAIL_WATCHER_INGEST_TOKEN", "").strip()
+            if not expected_tok and st.core_state_dir is not None:
+                tok_file = st.core_state_dir / "workers" / "ingest.token"
+                if tok_file.is_file():
+                    expected_tok = tok_file.read_text(encoding="utf-8").strip()
+            provided_tok = (self.headers.get("X-Wagtail-Ingest-Token") or "").strip()
+            if not provided_tok:
+                auth_h = (self.headers.get("Authorization") or "").strip()
+                if auth_h.lower().startswith("bearer "):
+                    provided_tok = auth_h[7:].strip()
+            tok_ok = bool(expected_tok and provided_tok and hmac.compare_digest(expected_tok, provided_tok))
+            if not (self._is_local_internal_request() or tok_ok):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "loopback or valid ingest token required"})
+                return
+            if st.core_state_dir is None:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "core_state_dir not configured"})
+                return
+            try:
+                body = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("title"), str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "requires JSON object with string 'title'"})
+                return
+            wstore = WatchStore(st.core_state_dir)
+            try:
+                res = wstore.ingest_external_event(
+                    source=str(body.get("source") or "external"),
+                    title=str(body.get("title") or ""),
+                    summary=str(body.get("summary") or body.get("message") or body.get("title") or ""),
+                    dedup_key=str(body.get("dedup_key") or "") or None,
+                    url=str(body.get("url") or "") or None,
+                    priority=str(body.get("priority") or "normal"),
+                    payload=body.get("payload") if isinstance(body.get("payload"), dict) else None,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            finally:
+                wstore.close()
             self._send_json(HTTPStatus.OK, res)
             return
 

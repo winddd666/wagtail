@@ -28,6 +28,7 @@ from .session import MemoryStore, SessionStore  # noqa: E402
 from .skills import SkillStore  # noqa: E402
 from .watch_tools import WatchTools  # noqa: E402
 from .watcher import UnifiedWatcher, WatchStore  # noqa: E402
+from .worker_tools import ExternalWorkerTools  # noqa: E402
 
 DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
 
@@ -81,6 +82,7 @@ class WagtailBrain:
         allow_direct_named_tasks: bool = False,
         max_calls: int = 16,
         tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
+        worker_tools_factory=None,
     ):
         if max_calls < 1:
             raise ValueError("max_calls must be >= 1")
@@ -101,6 +103,7 @@ class WagtailBrain:
         self.smart_chat_fn = smart_chat_fn
         self.max_calls = max_calls
         self.tool_output_chars = tool_output_chars
+        self._worker_tools_factory = worker_tools_factory or (lambda: ExternalWorkerTools(self.state_dir))
 
     def close(self) -> None:
         self.watch_store.close()
@@ -252,14 +255,15 @@ class WagtailBrain:
         *,
         readonly_ops: bool = False,
         allow_calendar: bool = True,
-    ) -> tuple[ToolRegistry, MultiMachineTools]:
+    ) -> tuple[ToolRegistry, MultiMachineTools, ExternalWorkerTools]:
         mm_tools = MultiMachineTools(
             self.hub,
             allow_direct_named_tasks=False if readonly_ops else self.allow_direct_named_tasks,
         )
+        worker_tools = self._worker_tools_factory()
         if readonly_ops:
             allowed = [t for t in [*mm_tools.tools(), ctx.result_tool()] if t.name in self.READONLY_OPS_TOOLS]
-            return ToolRegistry(allowed), mm_tools
+            return ToolRegistry(allowed), mm_tools, worker_tools
         core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
         watch_tools = WatchTools(self.watcher)
         calendar_tools = configured_calendar_tools() if allow_calendar else []
@@ -267,11 +271,12 @@ class WagtailBrain:
             *mm_tools.tools(),
             *core_tools.tools(),
             *watch_tools.tools(),
+            *worker_tools.tools(),
             *calendar_tools,
             *self.skills.tools(),
             *self.memory.tools(),
             ctx.result_tool(),
-        ]), mm_tools
+        ]), mm_tools, worker_tools
 
     def turn(
         self,
@@ -295,7 +300,9 @@ class WagtailBrain:
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
         ctx = RequestContext(self.tool_output_chars)
-        registry, mm_tools = self._build_registry(ctx, readonly_ops=readonly_ops, allow_calendar=allow_calendar)
+        registry, mm_tools, worker_tools = self._build_registry(
+            ctx, readonly_ops=readonly_ops, allow_calendar=allow_calendar
+        )
         schemas = registry.schemas()
         events = EventSink()
 
@@ -313,10 +320,11 @@ class WagtailBrain:
 
         for step in range(self.max_calls):
             is_final_step = step == self.max_calls - 1
-            use_schemas = None if (mm_tools.pending_approvals or is_final_step) else schemas
+            has_pending = bool(mm_tools.pending_approvals or worker_tools.pending_approvals)
+            use_schemas = None if (has_pending or is_final_step) else schemas
             model_calls += 1
             request_msgs = ctx.build(messages)
-            if is_final_step and tool_trace and not mm_tools.pending_approvals:
+            if is_final_step and tool_trace and not has_pending:
                 request_msgs = [
                     *request_msgs,
                     {
@@ -382,7 +390,8 @@ class WagtailBrain:
                         ),
                     }
                 )
-        if not final_text and tool_trace and not mm_tools.pending_approvals:
+        all_pending = [*mm_tools.pending_approvals, *worker_tools.pending_approvals]
+        if not final_text and tool_trace and not all_pending:
             # Force one clean text-only synthesis pass with NO tool_calls in history so findings are never discarded.
             trace_lines = [
                 f"- {t['name']}({t['arguments'][:120]}): {t['preview']}"
@@ -410,7 +419,7 @@ class WagtailBrain:
         if not final_text:
             final_text = "（已达到本轮工具调用上限，请缩小问题范围后重试。）"
 
-        pending = mm_tools.pending_approvals[-1] if mm_tools.pending_approvals else None
+        pending = all_pending[-1] if all_pending else None
         if pending is not None and not final_text:
             final_text = (
                 f"已生成待确认操作（{pending['action']} @ {pending['worker_id']}），"
@@ -450,12 +459,15 @@ class WagtailBrain:
         aid = pending["approval_id"]
 
         if not approve:
-            try:
-                self.hub.reject(aid)
-            except Exception as exc:
-                msg = f"已取消本地待确认操作（远端 reject 提示：{exc}）。"
+            if pending.get("kind") == "worker_dispatch":
+                msg = f"已取消外部派单申请：{pending['params'].get('worker')} → {pending['params'].get('dispatch_repo')}。"
             else:
-                msg = f"已取消待确认操作：{pending['action']} @ {pending['worker_id']}。"
+                try:
+                    self.hub.reject(aid)
+                except Exception as exc:
+                    msg = f"已取消本地待确认操作（远端 reject 提示：{exc}）。"
+                else:
+                    msg = f"已取消待确认操作：{pending['action']} @ {pending['worker_id']}。"
             self.sessions.append_raw_event(sid, "approval.rejected", {"approval_id": aid})
             state["recent_turns"].append({"role": "user", "content": "cancel"})
             state["recent_turns"].append({"role": "assistant", "content": msg})
@@ -467,6 +479,19 @@ class WagtailBrain:
                 tool_trace=[],
                 model_calls=0,
             )
+
+        if pending.get("kind") == "worker_dispatch":
+            wt = self._worker_tools_factory()
+            exec_res = wt.execute_dispatch(pending["params"])
+            self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
+            followup = (
+                "[系统已执行你刚才提议并经用户确认的外部 Worker 派单]\n"
+                f"目标 Worker：{pending['params'].get('worker')}\n"
+                f"派单参数：{json.dumps(pending['params'], ensure_ascii=False)}\n"
+                f"实际唤醒返回：{json.dumps(exec_res, ensure_ascii=False)}\n"
+                "请向用户简明汇报实际唤醒结果（如状态码、task_id、以及几分钟后可用 worker_check_ack 检查 ACK）。"
+            )
+            return self.turn(sid, followup)
 
         exec_res = self.hub.approve(aid, wait_s=12.0)
         self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})

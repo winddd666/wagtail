@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import pathlib
 import tempfile
 import unittest
 from zoneinfo import ZoneInfo
@@ -727,6 +728,251 @@ class TestUnifiedWatcher(unittest.TestCase):
                 r2 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
                 self.assertEqual(len(r2["immediate"]), 1)
                 self.assertTrue(r2["immediate"][0]["payload"].get("recovered_from_offline"))
+            finally:
+                st.close()
+
+    def test_github_prs_tracks_reviews_and_comments_only_when_updated(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        calls: list[str] = []
+        pr_state = {"updated_at": "2026-12-07T01:00:00Z", "reviews": [], "comments": []}
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            calls.append(url)
+            if "/pulls?" in url:
+                return 200, json.dumps([{
+                    "number": 3, "title": "Watcher", "draft": False,
+                    "user": {"login": "winddd666"},
+                    "head": {"sha": "abc1234567"},
+                    "updated_at": pr_state["updated_at"],
+                    "html_url": "https://github.com/winddd666/wagtail/pull/3",
+                }])
+            if "/pulls/3/reviews" in url:
+                return 200, json.dumps(pr_state["reviews"])
+            if "/issues/3/comments" in url:
+                return 200, json.dumps(pr_state["comments"])
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gh-pr-rev", kind="github_prs", name="PRs",
+                    config={"repo": "winddd666/wagtail", "track_reviews": True},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                # Baseline -> 1 HTTP call (no review/comment fetch)
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                self.assertEqual(len(calls), 1)
+                # Idle PR (updated_at unchanged) -> still only 1 HTTP call, zero review fetch
+                w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(calls), 2)
+                # New review + comment arrive and updated_at advances
+                pr_state["updated_at"] = "2026-12-07T02:00:00Z"
+                pr_state["reviews"] = [{
+                    "id": 9001, "state": "COMMENTED", "submitted_at": "2026-12-07T02:00:00Z",
+                    "user": {"login": "dot-workerr[bot]"}, "body": "LGTM, no P0/P1.",
+                    "html_url": "https://github.com/winddd666/wagtail/pull/3#pullrequestreview-9001",
+                }]
+                pr_state["comments"] = [{
+                    "id": 8001, "created_at": "2026-12-07T02:00:00Z",
+                    "user": {"login": "qbot-worker[bot]"}, "body": "57 tests OK",
+                    "html_url": "https://github.com/winddd666/wagtail/pull/3#issuecomment-8001",
+                }]
+                r3 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(len(r3["immediate"]), 2)
+                titles = [e["title"] for e in r3["immediate"]]
+                self.assertTrue(any("dot-workerr[bot]: COMMENTED" in t for t in titles))
+                self.assertTrue(any("qbot-worker[bot]" in t for t in titles))
+            finally:
+                st.close()
+
+    def test_lore_list_atom_thread_dedup_and_author_override(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        atom_v1 = """<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>urn:uuid:1</id>
+            <title>[PATCH v1] sched_ext: add fifo helper</title>
+            <author><name>Alice</name><email>alice@example.com</email></author>
+            <link href="https://lore.kernel.org/sched-ext/1/"/>
+            <updated>2026-12-07T01:00:00Z</updated>
+          </entry>
+        </feed>"""
+        atom_v2 = """<?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <id>urn:uuid:3</id>
+            <title>Re: [PATCH v1] sched_ext: add fifo helper</title>
+            <author><name>Tejun Heo</name><email>tj@kernel.org</email></author>
+            <link href="https://lore.kernel.org/sched-ext/3/"/>
+            <updated>2026-12-07T02:10:00Z</updated>
+          </entry>
+          <entry>
+            <id>urn:uuid:2</id>
+            <title>Re: [PATCH v1] sched_ext: add fifo helper</title>
+            <author><name>Bob</name><email>bob@example.com</email></author>
+            <link href="https://lore.kernel.org/sched-ext/2/"/>
+            <updated>2026-12-07T02:00:00Z</updated>
+          </entry>
+          <entry>
+            <id>urn:uuid:4</id>
+            <title>[PATCH] sched_ext: new idle balancer</title>
+            <author><name>Carol</name><email>carol@example.com</email></author>
+            <link href="https://lore.kernel.org/sched-ext/4/"/>
+            <updated>2026-12-07T02:20:00Z</updated>
+          </entry>
+        </feed>"""
+        feed = {"body": atom_v1}
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=lambda u, h=None, t=15.0: (200, feed["body"]))
+            try:
+                st.upsert_rule(
+                    rule_id="lore-scx", kind="lore_list", name="lore sched-ext",
+                    config={"list": "sched-ext", "keywords": ["sched_ext"], "authors": ["tj@kernel.org"]},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                feed["body"] = atom_v2
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                # Bob's reply on already-seen thread is deduped; Tejun (watched author) & Carol (new thread) fire
+                self.assertEqual(len(r2["immediate"]), 2)
+                summaries = [e["summary"] for e in r2["immediate"]]
+                self.assertTrue(any("Tejun Heo" in s for s in summaries))
+                self.assertTrue(any("Carol" in s for s in summaries))
+                self.assertFalse(any("Bob" in s for s in summaries))
+            finally:
+                st.close()
+
+    def test_gitlab_mrs_and_issues_watcher(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        mr_data = [{"iid": 12, "title": "Fix DRM", "author": {"username": "dev"}, "draft": True, "sha": "1111111111", "user_notes_count": 0, "updated_at": "2026-12-07T01:00:00Z", "web_url": "https://gitlab.example.com/g/r/-/merge_requests/12"}]
+        issue_data = [{"iid": 5, "title": "Bug A", "labels": ["bug"], "user_notes_count": 1, "updated_at": "2026-12-07T01:00:00Z", "web_url": "https://gitlab.example.com/g/r/-/issues/5"}]
+
+        def fake_http(url, headers=None, timeout=15.0):
+            if "merge_requests" in url:
+                return 200, json.dumps(mr_data)
+            return 200, json.dumps(issue_data)
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gl-mr", kind="gitlab_mrs", name="GL MR",
+                    config={"base_url": "https://gitlab.example.com", "project": "g/r"},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                st.upsert_rule(
+                    rule_id="gl-iss", kind="gitlab_issues", name="GL Issue",
+                    config={"base_url": "https://gitlab.example.com", "project": "g/r"},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                mr_data[0]["draft"] = False
+                mr_data[0]["user_notes_count"] = 2
+                issue_data[0]["user_notes_count"] = 3
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(r2["immediate"]), 2)
+                self.assertTrue(any("转为 Ready" in e["summary"] and "评论 0→2" in e["summary"] for e in r2["immediate"]))
+                self.assertTrue(any("评论 1→3" in e["summary"] for e in r2["immediate"]))
+            finally:
+                st.close()
+
+    def test_webpage_marker_slicing_and_added_lines_diff(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pages = {
+            "html": "<html><body><div>HEADER</div><!--START--><p>HW1 due Dec 1</p><!--END--><footer>Clock 12:00</footer></body></html>"
+        }
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=lambda u, h=None, t=15.0: (200, pages["html"]))
+            try:
+                st.upsert_rule(
+                    rule_id="course-hw", kind="webpage", name="课程作业",
+                    config={"url": "https://course.example.edu/hw", "start_marker": "<!--START-->", "end_marker": "<!--END-->"},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                # Footer clock change outside markers -> NO alert
+                pages["html"] = "<html><body><div>HEADER</div><!--START--><p>HW1 due Dec 1</p><!--END--><footer>Clock 12:05</footer></body></html>"
+                r1 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(r1["immediate"], [])
+                # New assignment added inside markers -> alert includes exact added line
+                pages["html"] = "<html><body><div>HEADER</div><!--START--><p>HW1 due Dec 1</p><p>HW2 due Dec 14</p><!--END--><footer>Clock 12:05</footer></body></html>"
+                r2 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(len(r2["immediate"]), 1)
+                self.assertIn("HW2 due Dec 14", r2["immediate"][0]["summary"])
+            finally:
+                st.close()
+
+    def test_script_probe_allowlist_items_and_auth_expired(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st)
+            wdir = pathlib.Path(td) / "watchers"
+            wdir.mkdir(parents=True, exist_ok=True)
+            mode_file = pathlib.Path(td) / "mode.txt"
+            probe = wdir / "demo_probe.py"
+            probe.write_text(
+                f"import json, pathlib\n"
+                f"m = pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
+                f"if m == 'base':\n"
+                f"    print(json.dumps({{'items': [{{'id': 'hw1', 'title': 'HW1'}}]}}))\n"
+                f"elif m == 'new':\n"
+                f"    print(json.dumps({{'items': [{{'id': 'hw1', 'title': 'HW1'}}, {{'id': 'hw2', 'title': 'HW2 posted', 'summary': 'Due Friday'}}]}}))\n"
+                f"else:\n"
+                f"    print(json.dumps({{'auth_expired': True, 'message': '教学立方 Cookie 已过期'}}))\n",
+                encoding="utf-8",
+            )
+            try:
+                # Path traversal must fail safely
+                st.upsert_rule(rule_id="bad-script", kind="script", name="Bad", config={"script": "../evil.py"}, interval_s=60, cooldown_s=60)
+                bad_res = w.poll_due(force=True, rule_id="bad-script", now_ts=1000.0, now_dt=daytime)
+                self.assertFalse(bad_res["results"][0]["ok"])
+
+                st.upsert_rule(rule_id="demo-script", kind="script", name="教学立方", config={"script": "demo_probe.py"}, interval_s=60, cooldown_s=60, priority="normal")
+                mode_file.write_text("base")
+                w.poll_due(force=True, rule_id="demo-script", now_ts=1000.0, now_dt=daytime)
+
+                mode_file.write_text("new")
+                r_new = w.poll_due(force=True, rule_id="demo-script", now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(r_new["immediate"]), 1)
+                self.assertIn("HW2 posted", r_new["immediate"][0]["title"])
+
+                mode_file.write_text("expired")
+                r_exp = w.poll_due(force=True, rule_id="demo-script", now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(len(r_exp["immediate"]), 1)
+                self.assertIn("登录态已过期", r_exp["immediate"][0]["title"])
+            finally:
+                st.close()
+
+    def test_external_ingest_event_dedup_and_quiet_hours(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        night = dt.datetime(2026, 12, 7, 23, 50, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            try:
+                r1 = st.ingest_external_event(
+                    source="changedetection", title="课程公告更新", summary="新增作业3",
+                    dedup_key="cd-1", url="https://course.example.edu", priority="normal", now_dt=daytime,
+                )
+                self.assertTrue(r1["ok"] and not r1["duplicate"])
+                self.assertEqual(r1["delivery_status"], "pending_immediate")
+                # Duplicate dedup_key suppressed
+                r_dup = st.ingest_external_event(
+                    source="changedetection", title="课程公告更新", summary="新增作业3",
+                    dedup_key="cd-1", priority="normal", now_dt=daytime,
+                )
+                self.assertTrue(r_dup["duplicate"])
+                # Quiet hours -> queued_digest
+                r_night = st.ingest_external_event(
+                    source="changedetection", title="夜间更新", summary="详情",
+                    dedup_key="cd-2", priority="normal", now_dt=night,
+                )
+                self.assertEqual(r_night["delivery_status"], "queued_digest")
             finally:
                 st.close()
 
