@@ -451,6 +451,30 @@ class WagtailTelegramBot:
         lines = ["🖥 **主力机 tmux 终端概览**"]
         if bound:
             lines.append(f"📌 当前绑定：`{bound['worker_id']}:{bound['target']}`（发 `/unbind` 可解绑）")
+
+        queryable_wids = [
+            str(w.get("worker_id") or "?")
+            for w in target_workers
+            if w.get("online") and (not w.get("capabilities") or "tmux_list" in (w.get("capabilities") or []))
+        ]
+        results_by_wid: dict[str, tuple[dict | None, Exception | None]] = {}
+        if len(queryable_wids) > 1:
+            def _query_one(q_wid: str) -> tuple[str, dict | None, Exception | None]:
+                try:
+                    return q_wid, self.brain.hub.run_readonly_task(q_wid, "tmux_list", {}, wait_s=10.0), None
+                except Exception as q_exc:
+                    return q_wid, None, q_exc
+
+            with ThreadPoolExecutor(max_workers=min(4, len(queryable_wids))) as pool:
+                for q_wid, q_res, q_exc in pool.map(_query_one, queryable_wids):
+                    results_by_wid[q_wid] = (q_res, q_exc)
+        elif len(queryable_wids) == 1:
+            only_wid = queryable_wids[0]
+            try:
+                results_by_wid[only_wid] = (self.brain.hub.run_readonly_task(only_wid, "tmux_list", {}, wait_s=10.0), None)
+            except Exception as q_exc:
+                results_by_wid[only_wid] = (None, q_exc)
+
         for w in target_workers:
             wid = str(w.get("worker_id") or "?")
             if not w.get("online"):
@@ -459,9 +483,8 @@ class WagtailTelegramBot:
             if w.get("capabilities") and "tmux_list" not in (w.get("capabilities") or []):
                 lines.append(f"\n• **`{wid}`**：未启用 `tmux_list` 能力")
                 continue
-            try:
-                res = self.brain.hub.run_readonly_task(wid, "tmux_list", {}, wait_s=8.0)
-            except Exception as exc:
+            res, exc = results_by_wid.get(wid, (None, None))
+            if exc is not None or res is None:
                 lines.append(f"\n• **`{wid}`**：查询失败（{exc}）")
                 continue
             if res.get("status") != "completed":

@@ -216,6 +216,7 @@ class PersistentHTTPClient:
         base_url: str,
         *,
         timeout_s: float = 35.0,
+        max_idle_s: float = 45.0,
         allow_insecure_http: bool = False,
         ca_cert: str | pathlib.Path | None = None,
         proxy_url: str | None = None,
@@ -226,12 +227,14 @@ class PersistentHTTPClient:
         self.port = port
         self.base_path = base_path
         self.timeout_s = timeout_s
+        self.max_idle_s = float(max_idle_s)
         self._proxy = _resolve_http_proxy(scheme, host, proxy_url=proxy_url)
         if scheme == "https":
             self._ssl_ctx = ssl.create_default_context(cafile=str(ca_cert)) if ca_cert else ssl.create_default_context()
         else:
             self._ssl_ctx = None
         self._conn: http.client.HTTPConnection | None = None
+        self._last_used_mono: float = 0.0
         self._lock = threading.Lock()
 
     def _connect(self, *, use_proxy: bool = True) -> http.client.HTTPConnection:
@@ -248,14 +251,18 @@ class PersistentHTTPClient:
             )
         return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
 
+    def _drop_conn_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+        self._last_used_mono = 0.0
+
     def close(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except Exception:
-                    pass
-                self._conn = None
+            self._drop_conn_locked()
 
     def post_json(self, path: str, payload: dict, *, token: str) -> tuple[int, dict]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -266,8 +273,15 @@ class PersistentHTTPClient:
             "Connection": "keep-alive",
         }
         with self._lock:
+            if self._conn is not None and (
+                self.max_idle_s <= 0 or (time.monotonic() - self._last_used_mono) > self.max_idle_s
+            ):
+                self._drop_conn_locked()
             last_err: Exception | None = None
-            attempts = [True, False] if self._proxy is not None else [False, False]
+            if self._proxy is not None:
+                attempts = [True, True, False] if self._conn is not None else [True, False]
+            else:
+                attempts = [False, False]
             for use_proxy in attempts:
                 if self._conn is None:
                     self._conn = self._connect(use_proxy=use_proxy)
@@ -275,15 +289,12 @@ class PersistentHTTPClient:
                     self._conn.request("POST", full_path, body=body, headers=headers)
                     resp = self._conn.getresponse()
                     raw = resp.read()
+                    self._last_used_mono = time.monotonic()
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
                     return resp.status, parsed
                 except (http.client.HTTPException, OSError, TimeoutError, json.JSONDecodeError) as exc:
                     last_err = exc
-                    try:
-                        self._conn.close()
-                    except Exception:
-                        pass
-                    self._conn = None
+                    self._drop_conn_locked()
             assert last_err is not None
             raise last_err
 
@@ -350,7 +361,8 @@ class PythonWorker:
         self._result_clients = [
             PersistentHTTPClient(
                 u,
-                timeout_s=15.0,
+                timeout_s=10.0,
+                max_idle_s=45.0,
                 allow_insecure_http=allow_insecure_http,
                 ca_cert=ca_cert,
             )
@@ -703,7 +715,7 @@ class PythonWorker:
 
         if cwd:
             run_cwd = pathlib.Path(cwd).expanduser().resolve()
-            if ".ssh" in run_cwd.parts:
+            if ".ssh" in run_cwd.parts or ".gnupg" in run_cwd.parts:
                 raise PermissionError("policy_denied: sensitive cwd blocked")
             if not run_cwd.is_dir():
                 raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
@@ -895,10 +907,8 @@ class PythonWorker:
             run_cwd = (raw_p if raw_p.is_absolute() else (self.workspace_dir / raw_p)).resolve()
         else:
             run_cwd = self.workspace_dir
-        if ".ssh" in run_cwd.parts:
+        if ".ssh" in run_cwd.parts or ".gnupg" in run_cwd.parts:
             raise PermissionError("policy_denied: sensitive cwd blocked")
-        if self.allowed_roots and not any(run_cwd == r or r in run_cwd.parents for r in self.allowed_roots):
-            raise PermissionError(f"policy_denied: cwd outside allowed_roots: {run_cwd}")
         if not run_cwd.is_dir():
             raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
         return run_cwd
@@ -1301,20 +1311,30 @@ class PythonWorker:
     def _run_and_report(self, task: dict, *, client: PersistentHTTPClient | None = None) -> None:
         ok, res, err = self.execute_task(task)
         target_client = client or self._result_clients[self._hub_index]
-        try:
-            target_client.post_json(
-                "/api/v1/worker/result",
-                {
-                    "task_id": task["task_id"],
-                    "ok": ok,
-                    "data": res,
-                    "error": err,
-                    "metrics": read_host_metrics(include_gpu=False),
-                },
-                token=self.token,
-            )
-        except Exception:
-            pass
+        payload = {
+            "task_id": task["task_id"],
+            "ok": ok,
+            "data": res,
+            "error": err,
+            "metrics": read_host_metrics(include_gpu=False),
+        }
+        last_exc: Exception | None = None
+        for delay_s in (0.0, 0.25, 0.75):
+            if delay_s > 0:
+                time.sleep(delay_s)
+            try:
+                status, _ = target_client.post_json("/api/v1/worker/result", payload, token=self.token)
+                if status in (200, 404):
+                    return
+                last_exc = RuntimeError(f"result HTTP {status}")
+            except Exception as exc:
+                last_exc = exc
+                target_client.close()
+        print(
+            f"[worker_py] failed to report task={task.get('task_id')} type={task.get('type')}: {last_exc}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def run_once(self, *, async_dispatch: bool = False) -> int:
         payload = {

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -587,8 +588,75 @@ class WagtailBrain:
             return self.turn(sid, followup)
 
         try:
-            exec_res = self.hub.approve(aid, wait_s=12.0)
+            exec_res = self.hub.approve(aid, wait_s=20.0)
         except Exception as exc:
+            code = getattr(exc, "http_status", None)
+            if not isinstance(code, int):
+                m = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
+                code = int(m.group(1)) if m else None
+            if code in (404, 410):
+                try:
+                    fresh = self.hub.request_approval(
+                        pending["worker_id"],
+                        pending["action"],
+                        pending.get("params") or {},
+                    )
+                except Exception as renew_exc:
+                    r_code = getattr(renew_exc, "http_status", None)
+                    if not isinstance(r_code, int):
+                        rm = re.search(r"\bHTTP\s+(\d{3})\b", str(renew_exc))
+                        r_code = int(rm.group(1)) if rm else None
+                    if r_code in (400, 403, 404):
+                        state["pending_approval"] = None
+                        self.sessions.save(state)
+                        return BrainReply(
+                            session_id=sid,
+                            text=f"原审批单（{aid}）已失效且无法自动续期，已清理待确认状态：{renew_exc}",
+                            pending_approval=None,
+                            tool_trace=[],
+                            model_calls=0,
+                        )
+                    return BrainReply(
+                        session_id=sid,
+                        text=f"原审批单（{aid}）已超时，尝试续期时控制面暂不可达（审批仍保留，稍后可重试或取消）：{renew_exc}",
+                        pending_approval=pending,
+                        tool_trace=[],
+                        model_calls=0,
+                    )
+                new_aid = str(fresh["approval_id"])
+                pending = dict(pending)
+                pending["approval_id"] = new_aid
+                if "expires_at" in fresh:
+                    pending["expires_at"] = fresh["expires_at"]
+                state["pending_approval"] = pending
+                self.sessions.save(state)
+                self.sessions.append_raw_event(
+                    sid,
+                    "approval.renewed",
+                    {"old_approval_id": aid, "approval_id": new_aid},
+                )
+                return BrainReply(
+                    session_id=sid,
+                    text=(
+                        f"原审批单（{aid}）已超时或因控制面重启失效，已自动为你续期生成新确认卡（{new_aid}）：\n"
+                        f"- 目标：{pending['worker_id']}\n"
+                        f"- 动作：{pending['action']} {json.dumps(pending.get('params') or {}, ensure_ascii=False)}\n"
+                        "请再点一次下方【✅ 批准执行】（或回复 ok）即可立即执行。"
+                    ),
+                    pending_approval=pending,
+                    tool_trace=[],
+                    model_calls=0,
+                )
+            if code in (400, 403, 409):
+                state["pending_approval"] = None
+                self.sessions.save(state)
+                return BrainReply(
+                    session_id=sid,
+                    text=f"远程操作审批已终结，已清理本地待确认状态：{exc}",
+                    pending_approval=None,
+                    tool_trace=[],
+                    model_calls=0,
+                )
             return BrainReply(
                 session_id=sid,
                 text=f"远程操作审批执行异常（审批仍保留，可重试或取消）：{exc}",

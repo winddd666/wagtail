@@ -17,6 +17,7 @@ from wagtail.hub_tools import HubClient
 from wagtail.protocol import MUTATING_TASK_TYPES, validate_task_payload
 from wagtail.telegram_bot import WagtailTelegramBot
 from wagtail.worker_py import (
+    PersistentHTTPClient,
     PythonWorker,
     _detect_git_branch,
     _detect_tui_state,
@@ -179,13 +180,17 @@ class TmuxProtocolAndPolicyTests(unittest.TestCase):
                     self.assertFalse(ok, msg=bypass_cmd)
                     self.assertIn("propose_tmux_action", err)
 
-                # Outside allowed_roots cwd blocked in tmux_new
-                outside = pathlib.Path(td).parent
+                # Sensitive .ssh / .gnupg cwd blocked in tmux_new, while non-sensitive cwd outside allowed_roots (e.g. .config) resolves cleanly
+                ssh_dir = pathlib.Path(td) / ".ssh"
+                ssh_dir.mkdir()
                 ok_cwd, _, err_cwd = w_sbx.execute_task(
-                    {"type": "tmux_new", "params": {"session": "badcwd", "cwd": str(outside)}}
+                    {"type": "tmux_new", "params": {"session": "badcwd", "cwd": str(ssh_dir)}}
                 )
                 self.assertFalse(ok_cwd)
-                self.assertIn("allowed_roots", err_cwd)
+                self.assertIn("sensitive cwd blocked", err_cwd)
+                with tempfile.TemporaryDirectory() as ext_cfg:
+                    resolved = w_sbx._resolve_tmux_cwd(ext_cfg)
+                    self.assertEqual(resolved, pathlib.Path(ext_cfg).resolve())
             finally:
                 w_sbx.close()
 
@@ -396,12 +401,84 @@ class TmuxEndToEndIntegrationTests(unittest.TestCase):
 
                 bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/unbind"}})
                 self.assertIn("已解除", api.sent[-1][1])
+
+                # 6. Expired HTTP 410 approval auto-renews a fresh card instead of looping on dead 410,
+                #    AND allows cwd outside allowed_roots (e.g. ~/.config)
+                cfg_dir = base / ".config"
+                cfg_dir.mkdir()
+                apr_old = hub.request_approval(
+                    "nju-beast",
+                    "tmux_new",
+                    {"session": "cfg-agy", "cwd": str(cfg_dir), "command": "echo CFG_DIR_OK"},
+                )
+                old_aid = apr_old["approval_id"]
+                cp_state.approvals[old_aid]["expires_at"] = time.time() - 5.0
+                sid = bot._session_id_for_chat(1001)
+                st = brain.sessions.load(sid)
+                st["pending_approval"] = {
+                    "approval_id": old_aid,
+                    "worker_id": "nju-beast",
+                    "action": "tmux_new",
+                    "params": {"session": "cfg-agy", "cwd": str(cfg_dir), "command": "echo CFG_DIR_OK"},
+                }
+                brain.sessions.save(st)
+
+                # First tap on expired card mints a fresh approval_id
+                renew_reply = brain.resolve_approval(sid, approve=True, approval_id=old_aid)
+                self.assertIsNotNone(renew_reply.pending_approval)
+                new_aid = renew_reply.pending_approval["approval_id"]
+                self.assertNotEqual(new_aid, old_aid)
+                self.assertIn("已自动为你续期", renew_reply.text)
+
+                # Second tap executes immediately and succeeds in .config outside allowed_roots
+                step["mode"] = "send"  # post-approval turn summary response
+                step["n"] = 1
+                exec_reply = brain.resolve_approval(sid, approve=True, approval_id=new_aid)
+                self.assertIsNone(exec_reply.pending_approval)
+                cfg_list = hub.run_readonly_task("nju-beast", "tmux_list", {"session": "cfg-agy"})
+                self.assertEqual(len(cfg_list["result"]["panes"]), 1)
             finally:
                 stop_ev.set()
                 w_thread.join(timeout=3.0)
                 srv.close()
                 brain.close()
                 subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+    def test_idle_persistent_client_eviction_and_idempotent_result_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cp_state = ControlPlaneState(state_dir=td)
+            w_tok = cp_state.enroll_worker("laptop-arch")
+            cp_state.register_worker("laptop-arch", {
+                "tier": "tier1",
+                "policy_mode": "sandbox_exec",
+                "capabilities": ["host_metrics"],
+                "named_tasks": [],
+            })
+            srv = ControlPlaneServer("127.0.0.1", 0, state=cp_state).start()
+            client = PersistentHTTPClient(srv.base_url, timeout_s=5.0, max_idle_s=0.05, allow_insecure_http=True)
+            try:
+                st1, _ = client.post_json("/api/v1/worker/poll", {"timeout_s": 0}, token=w_tok)
+                self.assertEqual(st1, 200)
+                first_conn = client._conn
+                self.assertIsNotNone(first_conn)
+
+                # Exceed max_idle_s -> old Keep-Alive socket is dropped proactively before request
+                time.sleep(0.08)
+                st2, _ = client.post_json("/api/v1/worker/poll", {"timeout_s": 0}, token=w_tok)
+                self.assertEqual(st2, 200)
+                self.assertIsNot(client._conn, first_conn)
+
+                # Duplicate submit_result is idempotent and does not duplicate audit log entries
+                _, queued = cp_state.request_task("laptop-arch", "host_metrics", {}, require_approval=False)
+                tid = queued["task_id"]
+                cp_state.poll_worker("laptop-arch", {}, 0.0)
+                v1 = cp_state.submit_result("laptop-arch", {"task_id": tid, "ok": True, "data": {"cpu": 1}})
+                v2 = cp_state.submit_result("laptop-arch", {"task_id": tid, "ok": True, "data": {"cpu": 99}})
+                self.assertEqual(v1["status"], "completed")
+                self.assertEqual(v2["result"], {"cpu": 1})
+            finally:
+                client.close()
+                srv.close()
 
 
 if __name__ == "__main__":

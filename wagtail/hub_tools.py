@@ -16,6 +16,15 @@ DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluste
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
 
 
+class HubHTTPError(RuntimeError):
+    """HTTP status error returned by the control-plane Hub."""
+
+    def __init__(self, http_status: int, message: str, payload: dict | None = None):
+        super().__init__(message)
+        self.http_status = int(http_status)
+        self.payload = payload if isinstance(payload, dict) else {}
+
+
 class HubClient:
     """Admin API client with CA pinning and automatic multi-hub failover."""
 
@@ -25,7 +34,7 @@ class HubClient:
         admin_token: str,
         *,
         ca_cert: str | pathlib.Path | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = 25.0,
     ):
         self.hub_urls = [u.strip().rstrip("/") for u in hub_urls if u and u.strip()]
         if not self.hub_urls:
@@ -66,18 +75,26 @@ class HubClient:
             ca_cert=ca if ca.is_file() else None,
         )
 
-    def _request(self, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> tuple[int, dict]:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         headers = {"Authorization": f"Bearer {self.admin_token}"}
         if data is not None:
             headers["Content-Type"] = "application/json"
+        eff_timeout = max(self.timeout_s, float(timeout_s)) if timeout_s is not None else self.timeout_s
 
         last_err: Exception | None = None
         for base in self.hub_urls:
             req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers)
             ctx = self._ssl_ctx if base.startswith("https://") else None
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_s, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=eff_timeout, context=ctx) as resp:
                     raw = resp.read().decode("utf-8")
                     return resp.status, (json.loads(raw) if raw else {})
             except urllib.error.HTTPError as exc:
@@ -115,9 +132,10 @@ class HubClient:
                 "require_approval": False,
                 "wait_s": wait_s,
             },
+            timeout_s=float(wait_s) + 5.0,
         )
         if code not in (200, 201):
-            raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def run_approved_task(
@@ -138,9 +156,10 @@ class HubClient:
                 "approved": True,
                 "wait_s": wait_s,
             },
+            timeout_s=float(wait_s) + 5.0,
         )
         if code not in (200, 201):
-            raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def request_approval(self, worker_id: str, task_type: str, params: dict | None = None) -> dict:
@@ -155,19 +174,24 @@ class HubClient:
             },
         )
         if code != 202:
-            raise RuntimeError(f"request_approval HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"request_approval HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def approve(self, approval_id: str, *, wait_s: float = 12.0) -> dict:
-        code, data = self._request("POST", f"/api/v1/approvals/{approval_id}/approve", {"wait_s": wait_s})
+        code, data = self._request(
+            "POST",
+            f"/api/v1/approvals/{approval_id}/approve",
+            {"wait_s": wait_s},
+            timeout_s=float(wait_s) + 5.0,
+        )
         if code not in (200, 201):
-            raise RuntimeError(f"approve HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"approve HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def reject(self, approval_id: str) -> dict:
         code, data = self._request("POST", f"/api/v1/approvals/{approval_id}/reject", {})
         if code != 200:
-            raise RuntimeError(f"reject HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"reject HTTP {code}: {data.get('error', data)}", data)
         return data
 
 

@@ -356,15 +356,18 @@ class ControlPlaneState:
             task = self.tasks.get(task_id)
             if task is None or task["worker_id"] != worker_id:
                 raise LookupError("unknown task_id for worker")
+            if isinstance(body.get("metrics"), dict):
+                self.workers[worker_id]["metrics"] = dict(body["metrics"])
+            self.workers[worker_id]["last_seen"] = time.time()
+            ev = self.task_events[task_id]
+            if task["status"] in ("completed", "failed"):
+                ev.set()
+                return self._task_view_locked(task)
             ok = bool(body.get("ok"))
             task["status"] = "completed" if ok else "failed"
             task["result"] = body.get("data")
             task["error"] = body.get("error") or ""
             task["completed_at"] = time.time()
-            if isinstance(body.get("metrics"), dict):
-                self.workers[worker_id]["metrics"] = dict(body["metrics"])
-            self.workers[worker_id]["last_seen"] = time.time()
-            ev = self.task_events[task_id]
             ev.set()
             view = self._task_view_locked(task)
             self._emit_sse_locked("task.done", {"task_id": task_id, "worker_id": worker_id, "type": task["type"], "status": task["status"]})

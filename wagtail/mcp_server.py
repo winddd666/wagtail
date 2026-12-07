@@ -1472,7 +1472,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
             decision = form.get("decision")
             try:
                 if decision == "approve":
-                    res = st.hub.approve(aid, wait_s=12.0)
+                    res = st.hub.approve(aid, wait_s=20.0)
                     title = "已批准并下发执行"
                     box_cls = "ok"
                 else:
