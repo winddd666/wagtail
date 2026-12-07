@@ -1,4 +1,4 @@
-# Wagtail External Worker Bus Protocol (v2)
+# Wagtail External Worker Bus Protocol (v3)
 
 > Applies to the **Wagtail primary agent** and external Personal Bot workers (e.g. QBot, Dot, or other agentic platforms).
 
@@ -11,18 +11,19 @@
   2. **Private forum repository** (`<owner>/wagtail-forum`): Cross-repo coordination, ops investigations, research reports, and private drafts (`tasks/<issue_number>/`, `reports/`, `drafts/`).
 - **Zero-polling event triggers**:
   - **Inbound HTTP Webhook** (e.g. QBot inbound webhook → `HTTP 202 Accepted`);
-  - **Send-only HTTPS Doorbell Email (Resend)** or SMTP fallback: matches `[wagtail:dot]` subject prefix (e.g. `[wagtail:dot] PR #<N> (<owner>/<repo>)` or `[wagtail:dot] Issue #<N>`); receiver extracts only target repo & number and never executes email body text;
+  - **Send-only HTTPS Doorbell Email (Resend)** or SMTP fallback: matches `[wagtail:dot]` subject prefix with round-specific task ID (e.g. `[wagtail:dot] PR #<N> (<owner>/<repo>) [t:<task_id>]` or `[wagtail:dot] Issue #<N> [t:<task_id>]`); receiver extracts only target repo, number, and `task_id` and never executes email body text;
   - **SEP-3415 `MCP Events`** (`wagtail.task.created` via Standard Webhooks HMAC-SHA256) on `/mcp` for future native MCP 2.0 event subscribers.
 
 ## 2. ACK + Retry + Idempotency Protocol
 
 1. **Immediate ACK (within 5–15 seconds, before heavy reading)**:
-   - **PR tasks**: Add an `eyes` (`👀`) reaction directly on the target PR (or post `ACK: deferred` if queued).
-   - **Issue tasks**: Switch label `status:todo` → `status:running` and add an `eyes` (`👀`) reaction.
+   - **PR tasks**: Add an `eyes` (`👀`) reaction directly on the target PR and post a round-specific comment `ACK <!-- wagtail-task:<task_id> -->` (so re-reviews on the same PR are unambiguously distinguished from prior rounds).
+   - **Issue tasks**: Switch label `status:todo` → `status:running`, add an `eyes` (`👀`) reaction, and post `ACK <!-- wagtail-task:<task_id> -->`.
 2. **ACK probing & retry**:
-   - Probe via `python3 scripts/dispatch_worker.py --worker <w> --dispatch-repo <owner/repo> --pr <N> --check-ack` (exit `0` = ACKed, `2` = not ACKed).
+   - Probe via `python3 scripts/dispatch_worker.py --worker <w> --dispatch-repo <owner/repo> --pr <N> --check-ack` (or pass `--repo <target_owner/target_repo>` for cross-repo PRs; exit `0` = ACKed, `2` = not ACKed).
+   - In `WagtailBrain`, use read-only `worker_check_ack` with `task_id` (and optionally `since_iso` / `target_repo`).
    - If unacknowledged after 3–5 minutes, re-ring once with `--no-issue-update` and the same `--task-id`.
-3. **Idempotency**: Prefix formal reviews/comments with `<!-- wagtail-task:<task_id> -->`.
+3. **Idempotency & Inline Comments**: Prefix formal reviews/comments with `<!-- wagtail-task:<task_id> -->`. Attach concrete code-level findings as GitHub native line-level inline PR review comments.
 
 ## 3. Standard Issue Labels
 
@@ -82,3 +83,28 @@ python3 scripts/github_app_token.py \
   --key ~/.config/wagtail-workers/<app>.private-key.pem \
   --check --verify-repo "<owner>/<repo>"
 ```
+
+## 7. Watcher-Driven `auto_dispatch` & `/review` Commands
+
+A `github_prs` watch rule can optionally include an `auto_dispatch` block in its `config`:
+
+```json
+{
+  "repo": "<owner>/<repo>",
+  "auto_dispatch": {
+    "workers": ["qbot", "dot"],
+    "on_events": ["pr_open", "pr_ready", "pr_review_cmd"],
+    "mode": "auto",
+    "max_daily": 4,
+    "command_authors": ["<owner>"]
+  }
+}
+```
+
+- **Trigger granularity**:
+  - `pr_open` (non-draft new PR) and `pr_ready` (Draft → Ready) trigger Round 1 automatically.
+  - Draft opens (`pr_open_draft`) and ordinary commits (`pr_update`) never auto-dispatch.
+  - Subsequent re-reviews are triggered explicitly by an allowlisted author commenting `/review`, `/review qbot`, or `/review dot` on the PR (`pr_review_cmd`).
+- **Safety & modes**:
+  - `mode: "auto"` dispatches immediately and posts a Telegram receipt; `mode: "confirm"` stages a multi-worker HITL approval card in Telegram before sending.
+  - Hard loop guard ignores `pr_review`, `pr_comment`, `pr_open_draft`, and bot-authored PRs. Persistent SQLite `watch_meta` deduplication and `max_daily` prevent bursts.
