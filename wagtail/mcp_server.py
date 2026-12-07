@@ -20,6 +20,7 @@ import urllib.parse
 
 from tool_registry import ToolRegistry
 
+from .calendar_tools import configured_calendar_tools
 from .core_state import WagtailCoreStore
 from .core_tools import CoreStateTools
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools
@@ -590,6 +591,7 @@ class MCPGatewayState:
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._pending_approvals: dict[str, dict] = {}
+        self._calendar_tools = configured_calendar_tools()
         self._tool_specs = self._build_tool_specs()
 
     def _make_toolsets(self) -> tuple[MultiMachineTools, CoreStateTools]:
@@ -605,7 +607,7 @@ class MCPGatewayState:
     def _build_tool_specs(self) -> list[dict]:
         mt, ct = self._make_toolsets()
         specs = []
-        for tool in [*mt.tools(), *ct.tools()]:
+        for tool in [*mt.tools(), *ct.tools(), *self._calendar_tools]:
             fn = tool.schema()["function"]
             specs.append({
                 "name": fn["name"],
@@ -751,7 +753,7 @@ class MCPGatewayState:
                 }, None
 
             mt, ct = self._make_toolsets()
-            registry = ToolRegistry([*mt.tools(), *ct.tools()])
+            registry = ToolRegistry([*mt.tools(), *ct.tools(), *self._calendar_tools])
             prepared = registry.prepare(
                 {
                     "function": {
