@@ -96,6 +96,19 @@ python3 -m wagtail.telegram_bot \
 
 See [`systemd/`](systemd/) for production deployment templates (Hub, MCP, Telegram Bot, Worker, and nightly Consolidation timer).
 
+### 5. Read a CalDAV account
+
+Set `WAGTAIL_CALDAV_HOME` to the account's calendar home URL, such as
+`http://127.0.0.1:5232/username/`. Configure a read-only account and provide its
+netrc file as the systemd credential `caldav.netrc`, or set
+`WAGTAIL_CALDAV_NETRC` to a mode-0600 file. Set `WAGTAIL_CALDAV_TZ` to the
+owner's IANA timezone (default `Asia/Shanghai`).
+
+Install `icalendar` and `recurring-ical-events` in the service's Python
+environment when enabling CalDAV. The Brain and OAuth-protected MCP gateway then
+offer `calendar_today`, `calendar_upcoming`, and `calendar_free_slots`.
+The owner-approved Telegram bot offers these tools in private chats.
+
 ## Roadmap
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the Phase 2 (`M2.0`–`M2.3`) Personal Agent roadmap covering:
