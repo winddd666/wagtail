@@ -16,7 +16,12 @@ from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
 from wagtail.hub_tools import HubClient
 from wagtail.protocol import MUTATING_TASK_TYPES, validate_task_payload
 from wagtail.telegram_bot import WagtailTelegramBot
-from wagtail.worker_py import PythonWorker, _detect_git_branch, _sanitize_terminal_text
+from wagtail.worker_py import (
+    PythonWorker,
+    _detect_git_branch,
+    _detect_tui_state,
+    _sanitize_terminal_text,
+)
 
 
 class _FakeTG:
@@ -72,6 +77,39 @@ class TmuxProtocolAndPolicyTests(unittest.TestCase):
             validate_task_payload("tmux_kill", {"target": "dev:0.0", "scope": "session"})
         clean_pane_kill = validate_task_payload("tmux_kill", {"target": "dev:0.0"})
         self.assertEqual(clean_pane_kill["scope"], "pane")
+
+        # Agent preset validation & TUI navigation keys
+        clean_agent = validate_task_payload("tmux_new", {"session": "agy-1", "agent": "agyp"})
+        self.assertEqual(clean_agent["agent"], "agyp")
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_new", {"session": "agy-1", "agent": "unknown_bot"})
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_new", {"session": "agy-1", "agent": "codex", "command": "echo conflict"})
+        for nav_key in ("Enter", "Escape", "Up", "Down", "BTab", "C-c"):
+            self.assertEqual(validate_task_payload("tmux_interrupt", {"target": "dev:0.0", "key": nav_key})["key"], nav_key)
+
+    def test_tui_state_classifier_and_braille_banner_stripping(self) -> None:
+        braille_logo = "   ⣠⣶⣿⣿⣿⣿⣿⣿⣿⣿⣦⣤⣤⣤⣤⣤⣤⡀\n› Ask Codex to do anything\n  ? for shortcuts"
+        stripped = _sanitize_terminal_text(braille_logo)
+        self.assertNotIn("⣠⣶", stripped)
+        self.assertIn("Ask Codex to do anything", stripped)
+        self.assertEqual(_detect_tui_state(stripped), "idle_prompt")
+        self.assertEqual(
+            _detect_tui_state("Do you trust the contents of this project?\n> Yes, I trust this folder\n↑/↓ Navigate · enter Confirm"),
+            "modal_trust",
+        )
+        self.assertEqual(
+            _detect_tui_state("Update available · 0.169.0 → 0.172.0\nenter continue · esc skip"),
+            "modal_update",
+        )
+        self.assertEqual(
+            _detect_tui_state("Allow command execution?\n↑/↓ Navigate · enter Confirm"),
+            "modal_approval",
+        )
+        self.assertEqual(
+            _detect_tui_state("Thinking... (esc to interrupt)"),
+            "running",
+        )
 
     def test_sanitizer_redacts_secrets_and_strips_ansi_and_detects_git_branch(self) -> None:
         raw = "\x1b[32mOK\x1b[0m token=sk-1234567890abcdefghijklmnop pat=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
@@ -306,13 +344,27 @@ class TmuxEndToEndIntegrationTests(unittest.TestCase):
                 self.assertEqual(pane0["session"], "scx-lab")
                 self.assertEqual(pane0["git_branch"], "feat/scx-lab")
 
-                # 3. Telegram /bind + /new persistence + /tmux overview + bound prompt injection
+                # 3. Telegram /bind + guard against typo/tier0/hub-failure overwriting existing binding
                 bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/bind nju-beast:scx-lab:0.0"}})
                 self.assertIn("已将当前对话绑定到", api.sent[-1][1])
+                # Typo worker or nonexistent pane must NOT overwrite existing valid binding!
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/bind typo-node:scx-lab:0.0"}})
+                self.assertIn("未修改当前绑定", api.sent[-1][1])
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/bind nju-beast:no-such-pane:0.0"}})
+                self.assertIn("未修改当前绑定", api.sent[-1][1])
+                # Hub transient error must NOT overwrite or allow tier0 bind
+                orig_list = hub.list_workers
+                hub.list_workers = lambda: (_ for _ in ()).throw(ConnectionError("hub down"))  # type: ignore[assignment]
+                try:
+                    bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/bind vps-dmit:dev:0.0"}})
+                    self.assertIn("节点列表暂不可用", api.sent[-1][1])
+                finally:
+                    hub.list_workers = orig_list  # type: ignore[assignment]
+
                 bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/new"}})
                 bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/tmux"}})
                 self.assertIn("scx-lab:0.0", api.sent[-1][1])
-                self.assertIn("实时尾部", api.sent[-1][1])
+                self.assertIn("📌 绑定窗格", api.sent[-1][1])
 
                 # 4. HITL tmux_send on bound pane
                 step["mode"] = "send"

@@ -420,8 +420,10 @@ class WagtailTelegramBot:
             if res.get("status") != "completed":
                 self._send_reply(chat_id, f"抓取 `{wid}` → `{target}` 未完成：{res.get('error') or res.get('status')}")
                 return
-            content = ((res.get("result") or {}).get("content") or "(空窗格)").strip()
-            self._send_reply(chat_id, f"🖥 **`{wid}` → `{target}` 最近输出**\n```text\n{content[-3000:]}\n```")
+            res_obj = res.get("result") or {}
+            content = (res_obj.get("content") or "(空窗格)").strip()
+            tstate = res_obj.get("tui_state") or "active"
+            self._send_reply(chat_id, f"🖥 **`{wid}` → `{target}`** (`{tstate}`)\n```text\n{content[-3000:]}\n```")
             return
 
         # List tmux panes across specified worker or all online tmux-capable workers
@@ -474,8 +476,9 @@ class WagtailTelegramBot:
             for p in panes[:16]:
                 br = f" @ `{p['git_branch']}`" if p.get("git_branch") else ""
                 att = " [attached]" if p.get("attached") else ""
+                ag = f" **[{p['agent']}]**" if p.get("agent") else ""
                 lines.append(
-                    f"  - `{p['target']}` (`{p.get('pane_id', '')}`) `{p.get('command', '?')}` — `{p.get('cwd', '')}`{br}{att}"
+                    f"  - `{p['target']}` (`{p.get('pane_id', '')}`){ag} `{p.get('command', '?')}` — `{p.get('cwd', '')}`{br}{att}"
                 )
         if bound and not parts:
             try:
@@ -486,8 +489,10 @@ class WagtailTelegramBot:
                     wait_s=8.0,
                 )
                 if cap.get("status") == "completed":
-                    tail_txt = ((cap.get("result") or {}).get("content") or "(空窗格)").strip()
-                    lines.append(f"\n**📌 绑定窗格 `{bound['worker_id']}:{bound['target']}` 实时尾部**\n```text\n{tail_txt[-1800:]}\n```")
+                    cap_res = cap.get("result") or {}
+                    tail_txt = (cap_res.get("content") or "(空窗格)").strip()
+                    tstate = cap_res.get("tui_state") or "active"
+                    lines.append(f"\n**📌 绑定窗格 `{bound['worker_id']}:{bound['target']}` (`{tstate}`)**\n```text\n{tail_txt[-1800:]}\n```")
             except Exception:
                 pass
         self._send_reply(chat_id, "\n".join(lines))
@@ -662,27 +667,39 @@ class WagtailTelegramBot:
                 return True
             try:
                 workers = {w.get("worker_id"): w for w in self.brain.hub.list_workers()}
-            except Exception:
-                workers = {}
-            if workers and wid in workers:
-                w_info = workers[wid]
-                if w_info.get("tier") == "tier0" or (
-                    w_info.get("capabilities") and "tmux_capture" not in (w_info.get("capabilities") or [])
-                ):
-                    self._send_reply(chat_id, f"节点 `{wid}` 未启用 tmux 能力（仅限 `nju-beast` / `laptop-arch` 等主力节点）。")
-                    return True
-            bound_obj = {"worker_id": wid, "target": target}
-            self._set_bound_tmux(chat_id, sid, bound_obj)
-            msg_lines = [f"📌 已将当前对话绑定到 `{wid}` → `{target}`。"]
+            except Exception as exc:
+                self._send_reply(chat_id, f"节点列表暂不可用，未修改当前绑定：{exc}")
+                return True
+            if wid not in workers:
+                self._send_reply(chat_id, f"未找到节点 `{wid}`，未修改当前绑定。")
+                return True
+            w_info = workers[wid]
+            if w_info.get("tier") == "tier0" or (
+                w_info.get("capabilities") and "tmux_capture" not in (w_info.get("capabilities") or [])
+            ) or (not w_info.get("capabilities") and w_info.get("policy_mode") != "sandbox_exec"):
+                self._send_reply(chat_id, f"节点 `{wid}` 未启用 tmux 能力（仅限 `nju-beast` / `laptop-arch` 等主力节点），未修改当前绑定。")
+                return True
+            if not w_info.get("online"):
+                self._send_reply(chat_id, f"节点 `{wid}` 当前离线，无法核验窗格 `{target}`，未修改当前绑定。")
+                return True
             try:
                 cap = self.brain.hub.run_readonly_task(wid, "tmux_capture", {"target": target, "lines": 20, "max_bytes": 3072}, wait_s=8.0)
-                if cap.get("status") == "completed":
-                    preview = ((cap.get("result") or {}).get("content") or "(空窗格)").strip()
-                    msg_lines.append(f"```text\n{preview[-1500:]}\n```")
-                else:
-                    msg_lines.append(f"（提示：当前暂未抓到该窗格实时输出：{cap.get('error') or cap.get('status')}）")
             except Exception as exc:
-                msg_lines.append(f"（提示：实时预览暂不可用：{exc}）")
+                self._send_reply(chat_id, f"校验窗格 `{wid}:{target}` 失败，未修改当前绑定：{exc}")
+                return True
+            if cap.get("status") != "completed":
+                self._send_reply(chat_id, f"未找到或无法读取窗格 `{wid}:{target}`（{cap.get('error') or cap.get('status')}），未修改当前绑定。")
+                return True
+
+            bound_obj = {"worker_id": wid, "target": target}
+            self._set_bound_tmux(chat_id, sid, bound_obj)
+            cap_res = cap.get("result") or {}
+            preview = (cap_res.get("content") or "(空窗格)").strip()
+            tstate = cap_res.get("tui_state") or "active"
+            msg_lines = [
+                f"📌 已将当前对话绑定到 `{wid}` → `{target}` (`{tstate}`)。",
+                f"```text\n{preview[-1500:]}\n```",
+            ]
             self._send_reply(chat_id, "\n".join(msg_lines))
             return True
 

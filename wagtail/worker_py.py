@@ -25,6 +25,7 @@ from .protocol import (  # noqa: E402
     DEFAULT_POLL_TIMEOUT_S,
     DEFAULT_RING_BYTES,
     MAX_LOG_READ_BYTES,
+    TMUX_AGENT_PRESETS,
     TMUX_INTERRUPT_KEYS,
     TMUX_SESSION_RE,
     TMUX_TARGET_RE,
@@ -66,18 +67,84 @@ _SECRET_REDACT_RES = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bre_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}"),
 )
+_BEARER_REDACT_RE = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}")
 
 
-def _sanitize_terminal_text(text: str) -> str:
+def _sanitize_terminal_text(text: str, *, strip_braille_art: bool = True) -> str:
     cleaned = _ANSI_ESCAPE_RE.sub("", text or "").replace("\r\n", "\n").replace("\r", "\n")
-    for idx, pat in enumerate(_SECRET_REDACT_RES):
-        if idx == 4:
-            cleaned = pat.sub(r"\1<REDACTED>", cleaned)
-        else:
-            cleaned = pat.sub("<REDACTED>", cleaned)
-    return cleaned
+    for pat in _SECRET_REDACT_RES:
+        cleaned = pat.sub("<REDACTED>", cleaned)
+    cleaned = _BEARER_REDACT_RE.sub(r"\1<REDACTED>", cleaned)
+    if not strip_braille_art:
+        return cleaned
+    out_lines: list[str] = []
+    for ln in cleaned.splitlines():
+        non_space = [ch for ch in ln if not ch.isspace()]
+        if len(non_space) >= 6:
+            braille_n = sum(1 for ch in non_space if 0x2800 <= ord(ch) <= 0x28FF)
+            if braille_n / len(non_space) >= 0.6:
+                continue
+        out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
+def _detect_tui_state(text: str) -> str:
+    """Classify interactive CLI agent TUI screen state (agy / agyp / codex / claude / shell)."""
+    if not text or not text.strip():
+        return "empty"
+    tail = "\n".join(text.splitlines()[-25:])
+    low = tail.lower()
+    if "update available" in low and ("esc skip" in low or "update now" in low):
+        return "modal_update"
+    if "do you trust the contents of this project" in low or "trust this folder?" in low:
+        return "modal_trust"
+    if (
+        ("↑/↓ navigate" in low and "enter confirm" in low)
+        or ("allow" in low and "deny" in low and ("enter" in low or "y/n" in low))
+        or ("approve" in low and "reject" in low)
+    ):
+        return "modal_approval"
+    if "esc to interrupt" in low or "esc to cancel" in low or "thinking..." in low:
+        return "running"
+    if "? for shortcuts" in low or "ask codex to do anything" in low or "shift+tab to cycle" in low:
+        return "idle_prompt"
+    return "active"
+
+
+def _detect_pane_agent(root_pid: int | None, fallback_cmd: str) -> str | None:
+    """Inspect /proc descendant cmdlines under pane PID so bwrap/node wrappers reveal agyp/agy/codex/claude."""
+    known = ("agyp", "agy", "codex", "claude")
+    fb = (fallback_cmd or "").strip().lower()
+    if fb in known:
+        return fb
+    if not root_pid or root_pid <= 0 or not pathlib.Path("/proc").is_dir():
+        return None
+    visited: set[int] = set()
+    frontier = [root_pid]
+    found: str | None = None
+    while frontier and len(visited) < 24:
+        pid = frontier.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        try:
+            raw_cmd = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")
+            for token in raw_cmd.split():
+                base = token.rsplit("/", 1)[-1].lower()
+                if base == "agyp":
+                    return "agyp"
+                if base in known and found is None:
+                    found = base
+            task_dir = pathlib.Path(f"/proc/{pid}/task")
+            if task_dir.is_dir():
+                for child_file in task_dir.glob("*/children"):
+                    for c_str in child_file.read_text(encoding="utf-8", errors="ignore").split():
+                        if c_str.isdigit():
+                            frontier.append(int(c_str))
+        except OSError:
+            continue
+    return found
 
 
 def _detect_git_branch(path_str: str) -> str | None:
@@ -298,6 +365,7 @@ class PythonWorker:
             stop_with_sigint=True,
         )
         self._job_lock = threading.Lock()
+        self._tmux_lock = threading.Lock()
         self._rings: dict[str, RingBuffer] = {}
         self._file_pos: dict[str, int] = {}
 
@@ -763,6 +831,7 @@ class PythonWorker:
                 pidx = int(pidx_s)
             except ValueError:
                 pidx = 0
+            os_pid = int(os_pid_s) if os_pid_s.isdigit() else None
             panes.append({
                 "target": f"{sname}:{widx}.{pidx}",
                 "pane_id": pid_tag,
@@ -772,10 +841,11 @@ class PythonWorker:
                 "pane_index": pidx,
                 "active": (p_active_s == "1" and w_active_s == "1"),
                 "attached": int(attached_s) if attached_s.isdigit() else 0,
-                "pid": int(os_pid_s) if os_pid_s.isdigit() else None,
+                "pid": os_pid,
                 "size": geom,
                 "last_activity": int(activity_s) if activity_s.isdigit() else None,
                 "command": cmd_name,
+                "agent": _detect_pane_agent(os_pid, cmd_name),
                 "cwd": cur_path,
                 "git_branch": _detect_git_branch(cur_path),
             })
@@ -815,6 +885,7 @@ class PythonWorker:
             "target": clean_target,
             "lines_requested": line_count,
             "truncated": truncated,
+            "tui_state": _detect_tui_state(joined),
             "content": joined,
         }
 
@@ -832,58 +903,120 @@ class PythonWorker:
             raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
         return run_cwd
 
+    @staticmethod
+    def _resolve_agent_command(agent: str) -> str:
+        clean_a = agent.strip().lower()
+        if clean_a not in TMUX_AGENT_PRESETS:
+            raise ValueError(f"unsupported agent preset: {agent!r}")
+        found = shutil.which(clean_a)
+        if not found:
+            for cand in (
+                pathlib.Path.home() / ".local" / "bin" / clean_a,
+                pathlib.Path.home() / ".npm-global" / "bin" / clean_a,
+            ):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    found = str(cand)
+                    break
+        if not found:
+            raise FileNotFoundError(f"CLI agent binary {clean_a!r} not found in PATH or ~/.local/bin")
+        if clean_a == "codex":
+            return f"{found} -c check_for_update_on_startup=false"
+        return found
+
+    def _safe_capture_preview(self, target: str, *, lines: int = 36, max_bytes: int = 6144) -> dict:
+        try:
+            snap = self._tmux_capture(target, lines=lines, max_bytes=max_bytes)
+            return {"tui_state": snap["tui_state"], "preview": snap["content"], "preview_error": None}
+        except Exception as exc:
+            return {"tui_state": "closed", "preview": "", "preview_error": str(exc)[:180]}
+
     def _tmux_new(
         self,
         session: str,
         command: str | None = None,
         cwd: str | None = None,
         window_name: str | None = None,
+        agent: str | None = None,
     ) -> dict:
         clean_sess = (session or "").strip()
         if not TMUX_SESSION_RE.fullmatch(clean_sess):
             raise ValueError(f"invalid tmux session name: {session!r}")
-        if command:
-            if "\r" in command or "\n" in command or "\x00" in command:
+        if agent and command:
+            raise ValueError("tmux_new cannot specify both agent preset and raw command")
+        eff_cmd = self._resolve_agent_command(agent) if agent else command
+        if eff_cmd:
+            if "\r" in eff_cmd or "\n" in eff_cmd or "\x00" in eff_cmd:
                 raise ValueError("tmux_new command must be single-line")
             for pat in _DANGEROUS_SHELL_RES:
-                if pat.search(command):
+                if pat.search(eff_cmd):
                     raise PermissionError("policy_denied: dangerous or secret-reading shell pattern blocked")
         run_cwd = self._resolve_tmux_cwd(cwd)
 
-        chk = self._run_tmux_cmd(["has-session", "-t", f"={clean_sess}"])
-        if chk.returncode == 0:
-            raise ValueError(f"tmux session already exists: {clean_sess}")
+        with self._tmux_lock:
+            chk = self._run_tmux_cmd(["has-session", "-t", f"={clean_sess}"])
+            if chk.returncode == 0:
+                raise ValueError(f"tmux session already exists: {clean_sess}")
 
-        new_args = ["new-session", "-d", "-s", clean_sess, "-c", str(run_cwd)]
-        if window_name and window_name.strip():
-            clean_win = window_name.strip()
-            if not TMUX_SESSION_RE.fullmatch(clean_win):
-                raise ValueError(f"invalid window_name: {window_name!r}")
-            new_args.extend(["-n", clean_win])
-        proc = self._run_tmux_cmd(new_args)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            raise RuntimeError(f"tmux new-session failed: {err[:240]}")
+            # Use 120x36 detached viewport so rich TUI agents (agy/codex/claude) render status bars cleanly
+            new_args = ["new-session", "-d", "-x", "120", "-y", "36", "-s", clean_sess, "-c", str(run_cwd)]
+            if window_name and window_name.strip():
+                clean_win = window_name.strip()
+                if not TMUX_SESSION_RE.fullmatch(clean_win):
+                    raise ValueError(f"invalid window_name: {window_name!r}")
+                new_args.extend(["-n", clean_win])
+            proc = self._run_tmux_cmd(new_args)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                if "duplicate session" in err.lower():
+                    raise ValueError(f"tmux session already exists: {clean_sess}")
+                raise RuntimeError(f"tmux new-session failed: {err[:240]}")
 
-        pane_info = self._tmux_list(session=clean_sess)
-        first_target = (
-            pane_info["panes"][0]["target"]
-            if pane_info.get("panes")
-            else f"{clean_sess}:0.0"
-        )
-        if command and command.strip():
-            self._tmux_send(first_target, command.strip(), press_enter=True)
-        else:
-            time.sleep(0.1)
-        snap = self._tmux_capture(first_target, lines=30, max_bytes=4096)
-        return {
+            pane_info = self._tmux_list(session=clean_sess)
+            first_target = (
+                pane_info["panes"][0]["target"]
+                if pane_info.get("panes")
+                else f"{clean_sess}:0.0"
+            )
+            if eff_cmd and eff_cmd.strip():
+                if agent:
+                    time.sleep(0.25)
+                self._tmux_send_unlocked(first_target, eff_cmd.strip(), press_enter=True)
+                if agent:
+                    # Wait up to ~3.2s for the TUI agent's trust modal or composer prompt to render
+                    for _ in range(8):
+                        time.sleep(0.4)
+                        probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
+                        if probe["tui_state"] in ("modal_trust", "modal_update", "modal_approval", "idle_prompt", "closed"):
+                            break
+            else:
+                time.sleep(0.1)
+            snap = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
+        out = {
             "created": True,
             "session": clean_sess,
             "target": first_target,
             "cwd": str(run_cwd),
-            "command": command.strip() if command else None,
-            "preview": snap["content"],
+            "agent": agent,
+            "command": eff_cmd.strip() if eff_cmd else None,
+            "tui_state": snap["tui_state"],
+            "preview": snap["content"] if "content" in snap else snap["preview"],
         }
+        if snap["preview_error"]:
+            out["preview_error"] = snap["preview_error"]
+        return out
+
+    def _tmux_send_unlocked(self, clean_target: str, text: str, *, press_enter: bool = True) -> None:
+        p1 = self._run_tmux_cmd(["send-keys", "-t", clean_target, "-l", "--", text])
+        if p1.returncode != 0:
+            err = (p1.stderr or p1.stdout or "").strip()
+            raise RuntimeError(f"tmux send-keys ({clean_target}) failed: {err[:240]}")
+        if press_enter:
+            # 120ms pause prevents Ink/Crossterm/Ratatui TUIs (agy/codex/claude) from treating text+CR as multiline paste
+            time.sleep(0.12)
+            p2 = self._run_tmux_cmd(["send-keys", "-t", clean_target, "Enter"])
+            if p2.returncode != 0:
+                err = (p2.stderr or p2.stdout or "").strip()
+                raise RuntimeError(f"tmux send-keys Enter ({clean_target}) failed: {err[:240]}")
 
     def _tmux_send(self, target: str, text: str, press_enter: bool = True) -> dict:
         clean_target = (target or "").strip()
@@ -895,23 +1028,20 @@ class PythonWorker:
             if pat.search(text):
                 raise PermissionError("policy_denied: dangerous or secret-reading shell pattern blocked")
 
-        p1 = self._run_tmux_cmd(["send-keys", "-t", clean_target, "-l", "--", text])
-        if p1.returncode != 0:
-            err = (p1.stderr or p1.stdout or "").strip()
-            raise RuntimeError(f"tmux send-keys ({clean_target}) failed: {err[:240]}")
-        if press_enter:
-            p2 = self._run_tmux_cmd(["send-keys", "-t", clean_target, "Enter"])
-            if p2.returncode != 0:
-                err = (p2.stderr or p2.stdout or "").strip()
-                raise RuntimeError(f"tmux send-keys Enter ({clean_target}) failed: {err[:240]}")
-        time.sleep(0.2)
-        snap = self._tmux_capture(clean_target, lines=30, max_bytes=4096)
-        return {
+        with self._tmux_lock:
+            self._tmux_send_unlocked(clean_target, text, press_enter=press_enter)
+            time.sleep(0.25)
+            snap = self._safe_capture_preview(clean_target, lines=36, max_bytes=6144)
+        out = {
             "sent": True,
             "target": clean_target,
             "press_enter": bool(press_enter),
-            "preview": snap["content"],
+            "tui_state": snap["tui_state"],
+            "preview": snap["preview"],
         }
+        if snap["preview_error"]:
+            out["preview_error"] = snap["preview_error"]
+        return out
 
     def _tmux_interrupt(self, target: str, key: str = "C-c") -> dict:
         clean_target = (target or "").strip()
@@ -920,35 +1050,41 @@ class PythonWorker:
         clean_key = (key or "C-c").strip()
         if clean_key not in TMUX_INTERRUPT_KEYS:
             raise ValueError(f"unsupported interrupt key: {key!r}")
-        proc = self._run_tmux_cmd(["send-keys", "-t", clean_target, clean_key])
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            raise RuntimeError(f"tmux interrupt ({clean_target}) failed: {err[:240]}")
-        time.sleep(0.15)
-        snap = self._tmux_capture(clean_target, lines=25, max_bytes=4096)
-        return {
+        with self._tmux_lock:
+            proc = self._run_tmux_cmd(["send-keys", "-t", clean_target, clean_key])
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"tmux interrupt ({clean_target}) failed: {err[:240]}")
+            time.sleep(0.35)
+            snap = self._safe_capture_preview(clean_target, lines=36, max_bytes=6144)
+        out = {
             "interrupted": True,
             "target": clean_target,
             "key": clean_key,
-            "preview": snap["content"],
+            "tui_state": snap["tui_state"],
+            "preview": snap["preview"],
         }
+        if snap["preview_error"]:
+            out["preview_error"] = snap["preview_error"]
+        return out
 
     def _tmux_kill(self, target: str, scope: str = "session") -> dict:
         clean_target = (target or "").strip()
         if not TMUX_TARGET_RE.fullmatch(clean_target):
             raise ValueError(f"invalid tmux target: {target!r}")
         clean_scope = (scope or "session").strip()
-        if clean_scope == "pane":
-            proc = self._run_tmux_cmd(["kill-pane", "-t", clean_target])
-        elif clean_scope == "session":
-            if not TMUX_SESSION_RE.fullmatch(clean_target):
-                raise ValueError("tmux_kill with scope='session' requires a plain session name")
-            proc = self._run_tmux_cmd(["kill-session", "-t", f"={clean_target}"])
-        else:
-            raise ValueError(f"invalid tmux_kill scope: {scope!r}")
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            raise RuntimeError(f"tmux kill-{clean_scope} ({clean_target}) failed: {err[:240]}")
+        with self._tmux_lock:
+            if clean_scope == "pane":
+                proc = self._run_tmux_cmd(["kill-pane", "-t", clean_target])
+            elif clean_scope == "session":
+                if not TMUX_SESSION_RE.fullmatch(clean_target):
+                    raise ValueError("tmux_kill with scope='session' requires a plain session name")
+                proc = self._run_tmux_cmd(["kill-session", "-t", f"={clean_target}"])
+            else:
+                raise ValueError(f"invalid tmux_kill scope: {scope!r}")
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"tmux kill-{clean_scope} ({clean_target}) failed: {err[:240]}")
         return {"killed": True, "target": clean_target, "scope": clean_scope}
 
     def execute_task(self, task: dict) -> tuple[bool, dict | None, str]:
@@ -1090,6 +1226,7 @@ class PythonWorker:
                         params.get("command"),
                         params.get("cwd"),
                         params.get("window_name"),
+                        params.get("agent"),
                     ),
                     "",
                 )

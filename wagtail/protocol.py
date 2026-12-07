@@ -50,7 +50,21 @@ TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 TMUX_TARGET_RE = re.compile(
     r"^(%[0-9]+|@[0-9]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(:[A-Za-z0-9_.-]{1,64}(\.[0-9]+)?)?)$"
 )
-TMUX_INTERRUPT_KEYS = ("C-c", "C-d", "C-z", "Escape")
+TMUX_INTERRUPT_KEYS = (
+    "C-c",
+    "C-d",
+    "C-z",
+    "Escape",
+    "Enter",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+    "Tab",
+    "BTab",
+    "Space",
+)
+TMUX_AGENT_PRESETS = ("agy", "agyp", "codex", "claude")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -227,11 +241,18 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if not isinstance(sess, str) or not TMUX_SESSION_RE.fullmatch(sess.strip()):
             raise ValueError("tmux_new session must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
         clean["session"] = sess.strip()
+        agent = clean.get("agent")
+        if agent is not None:
+            if not isinstance(agent, str) or agent.strip().lower() not in TMUX_AGENT_PRESETS:
+                raise ValueError(f"tmux_new agent must be one of {TMUX_AGENT_PRESETS}")
+            clean["agent"] = agent.strip().lower()
         cmd = clean.get("command")
         if cmd is not None:
             if not isinstance(cmd, str) or "\x00" in cmd or "\r" in cmd or "\n" in cmd or len(cmd) > 4096:
                 raise ValueError("tmux_new command must be a single-line string <= 4096 chars")
             clean["command"] = cmd.strip() or None
+        if clean.get("agent") and clean.get("command"):
+            raise ValueError("tmux_new cannot specify both agent preset and raw command")
         cwd = clean.get("cwd")
         if cwd is not None:
             if not isinstance(cwd, str) or "\x00" in cwd or len(cwd) > 512:

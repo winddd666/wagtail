@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 from tool_registry import Parameter, Tool
-from .protocol import TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE
+from .protocol import TMUX_AGENT_PRESETS, TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE
 
 DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluster"
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
@@ -353,6 +353,7 @@ class MultiMachineTools:
         reason: str,
         target: str | None = None,
         session: str | None = None,
+        agent: str | None = None,
         command: str | None = None,
         text: str | None = None,
         cwd: str | None = None,
@@ -374,7 +375,14 @@ class MultiMachineTools:
             if not TMUX_SESSION_RE.fullmatch(clean_s):
                 return "错误：tmux_new 必须提供合法的 session 名称（如 'scx-bench'）。"
             params["session"] = clean_s
+            if agent is not None and agent.strip():
+                clean_a = agent.strip().lower()
+                if clean_a not in TMUX_AGENT_PRESETS:
+                    return f"错误：agent 预设只能是 {TMUX_AGENT_PRESETS} 之一。"
+                params["agent"] = clean_a
             if command is not None and command.strip():
+                if params.get("agent"):
+                    return "错误：指定 agent 预设时请勿同时传 raw command（启动进入输入框后再用 tmux_send 发 prompt）。"
                 if "\r" in command or "\n" in command or "\x00" in command:
                     return "错误：command 必须是单行命令（禁止包含换行符）。"
                 params["command"] = command.strip()
@@ -730,19 +738,20 @@ class MultiMachineTools:
         items.append(
             Tool(
                 "propose_tmux_action",
-                "在主力开发机（nju-beast、laptop-arch）上提议变更类 tmux 终端托管操作（tmux_new 新建会话、tmux_send 发送单行命令、tmux_interrupt 发送 C-c 等中断键、tmux_kill 关闭会话/窗格）。始终要求人工审批后才真正执行。",
+                "在主力开发机（nju-beast、laptop-arch）上提议变更类 tmux 终端与本地 CLI Agent（agyp/agy/codex/claude）托管操作：tmux_new 新建会话（支持 agent 预设）、tmux_send 发送单行指令/prompt、tmux_interrupt 发送控制与菜单导航键（C-c / Escape / Enter / Up / Down / BTab Shift+Tab 切模式）、tmux_kill 关闭会话/窗格。始终要求人工审批后才真正执行。",
                 {
                     "worker_id": Parameter("目标 worker_id（仅限 nju-beast、laptop-arch 等开启 tmux 的节点）。"),
                     "action": Parameter("tmux_new、tmux_send、tmux_interrupt 或 tmux_kill。"),
                     "reason": Parameter("向用户解释此操作目的的简短中文理由。"),
                     "target": Parameter("当 action 为 tmux_send / tmux_interrupt / tmux_kill 时必填的目标窗格或会话（如 'dev:0.0'、'%1'、'dev'）。", required=False),
-                    "session": Parameter("当 action=tmux_new 时必填的新会话名称（如 'scx-build'）。", required=False),
-                    "command": Parameter("当 action=tmux_new 时可选：创建会话后立即执行的单行初始命令。", required=False),
-                    "text": Parameter("当 action=tmux_send 时必填：要字面量发送到窗格的单行命令或输入。", required=False),
-                    "cwd": Parameter("当 action=tmux_new 时可选的工作目录。", required=False),
+                    "session": Parameter("当 action=tmux_new 时必填的新会话名称（如 'codex-wagtail'）。", required=False),
+                    "agent": Parameter("当 action=tmux_new 时可选：一键拉起本地交互式 CLI Agent 预设（'agyp'、'agy'、'codex'、'claude'），自动解析 ~/.local/bin 路径并适配 TUI 视口。", required=False),
+                    "command": Parameter("当 action=tmux_new 且未传 agent 时可选：创建会话后立即执行的单行初始 shell 命令。", required=False),
+                    "text": Parameter("当 action=tmux_send 时必填：要字面量发送到窗格的单行命令或 Agent prompt。", required=False),
+                    "cwd": Parameter("当 action=tmux_new 时可选的工作目录（如 '/home/xzq/projects/wagtail'）。", required=False),
                     "window_name": Parameter("当 action=tmux_new 时可选的初始窗口名。", required=False),
                     "press_enter": Parameter("当 action=tmux_send 时是否在末尾发送回车（默认 true）。", "boolean", required=False),
-                    "key": Parameter("当 action=tmux_interrupt 时发送的控制键（C-c / C-d / C-z / Escape，默认 C-c）。", required=False),
+                    "key": Parameter("当 action=tmux_interrupt 时发送的按键：C-c / C-d / C-z / Escape / Enter（确认弹窗）/ Up / Down（移动菜单）/ Tab / BTab（Shift+Tab 切换 agy 模式）/ Space。", required=False),
                     "scope": Parameter("当 action=tmux_kill 时关闭范围：'session' 或 'pane'。", required=False),
                 },
                 self._propose_tmux_action,
