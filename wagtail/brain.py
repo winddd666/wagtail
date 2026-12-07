@@ -18,6 +18,7 @@ from model import chat as default_chat  # noqa: E402
 from scheduler import ToolScheduler  # noqa: E402
 from tool_registry import ToolRegistry  # noqa: E402
 
+from .calendar_tools import configured_calendar_tools  # noqa: E402
 from .core_state import WagtailCoreStore, resolve_deepseek_key  # noqa: E402
 from .core_tools import CoreStateTools  # noqa: E402
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools  # noqa: E402
@@ -245,7 +246,13 @@ class WagtailBrain:
         "read_tool_result",
     })
 
-    def _build_registry(self, ctx: RequestContext, *, readonly_ops: bool = False) -> tuple[ToolRegistry, MultiMachineTools]:
+    def _build_registry(
+        self,
+        ctx: RequestContext,
+        *,
+        readonly_ops: bool = False,
+        allow_calendar: bool = True,
+    ) -> tuple[ToolRegistry, MultiMachineTools]:
         mm_tools = MultiMachineTools(
             self.hub,
             allow_direct_named_tasks=False if readonly_ops else self.allow_direct_named_tasks,
@@ -255,16 +262,26 @@ class WagtailBrain:
             return ToolRegistry(allowed), mm_tools
         core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
         watch_tools = WatchTools(self.watcher)
+        calendar_tools = configured_calendar_tools() if allow_calendar else []
         return ToolRegistry([
             *mm_tools.tools(),
             *core_tools.tools(),
             *watch_tools.tools(),
+            *calendar_tools,
             *self.skills.tools(),
             *self.memory.tools(),
             ctx.result_tool(),
         ]), mm_tools
 
-    def turn(self, session_id: str, user_text: str, *, tier: str = "resident", readonly_ops: bool = False) -> BrainReply:
+    def turn(
+        self,
+        session_id: str,
+        user_text: str,
+        *,
+        tier: str = "resident",
+        readonly_ops: bool = False,
+        allow_calendar: bool = True,
+    ) -> BrainReply:
         eff_tier = tier
         eff_text = user_text
         for prefix in ("/think ", "/smart "):
@@ -278,7 +295,7 @@ class WagtailBrain:
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
         ctx = RequestContext(self.tool_output_chars)
-        registry, mm_tools = self._build_registry(ctx, readonly_ops=readonly_ops)
+        registry, mm_tools = self._build_registry(ctx, readonly_ops=readonly_ops, allow_calendar=allow_calendar)
         schemas = registry.schemas()
         events = EventSink()
 

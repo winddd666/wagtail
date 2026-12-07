@@ -20,9 +20,11 @@ import urllib.parse
 
 from tool_registry import ToolRegistry
 
+from .calendar_tools import configured_calendar_tools
 from .core_state import WagtailCoreStore
 from .core_tools import CoreStateTools
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools
+from .mcp_events import MCPEventStore
 from .protocol import (
     APPROVAL_TTL_S,
     MAX_BODY_BYTES,
@@ -32,7 +34,7 @@ from .protocol import (
     write_token_file,
 )
 
-SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_MCP_VERSIONS = ("2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MCP_VERSION = "2025-06-18"
 SUPPORTED_SCOPES = ("mcp:tools",)
 MAX_CLIENTS = 64
@@ -579,6 +581,7 @@ class MCPGatewayState:
         self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
         self.verbose = bool(verbose)
         self.oauth = OAuthStore(state_dir=state_dir, passphrase=passphrase)
+        self.events = MCPEventStore(state_dir=state_dir, verbose=self.verbose)
         resolved_core_dir = core_state_dir if core_state_dir is not None else state_dir
         self.core_store = WagtailCoreStore(resolved_core_dir)
         self.export_dir = (
@@ -590,6 +593,7 @@ class MCPGatewayState:
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._pending_approvals: dict[str, dict] = {}
+        self._calendar_tools = configured_calendar_tools()
         self._tool_specs = self._build_tool_specs()
 
     def _make_toolsets(self) -> tuple[MultiMachineTools, CoreStateTools]:
@@ -605,7 +609,7 @@ class MCPGatewayState:
     def _build_tool_specs(self) -> list[dict]:
         mt, ct = self._make_toolsets()
         specs = []
-        for tool in [*mt.tools(), *ct.tools()]:
+        for tool in [*mt.tools(), *ct.tools(), *self._calendar_tools]:
             fn = tool.schema()["function"]
             specs.append({
                 "name": fn["name"],
@@ -664,7 +668,13 @@ class MCPGatewayState:
         self.stop_event.set()
         self.core_store.close()
 
-    def handle_jsonrpc(self, msg: object, *, session_id: str | None) -> tuple[object | None, str | None]:
+    def handle_jsonrpc(
+        self,
+        msg: object,
+        *,
+        session_id: str | None,
+        client_id: str | None = None,
+    ) -> tuple[object | None, str | None]:
         """Process a single JSON-RPC dict; return (response_dict_or_None, new_session_id_or_None)."""
         if not isinstance(msg, dict):
             return {
@@ -707,7 +717,7 @@ class MCPGatewayState:
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {"tools": {"listChanged": False}, "events": {}},
                     "serverInfo": {"name": "wagtail-mcp", "version": "1.0.0"},
                     "instructions": (
                         (
@@ -735,6 +745,48 @@ class MCPGatewayState:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}, None
 
+        if method == "server/discover":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2026-07-28",
+                    "capabilities": {"tools": {"listChanged": False}, "events": {}},
+                    "serverInfo": {"name": "wagtail-mcp", "version": "1.0.0"},
+                },
+            }, None
+
+        if method == "events/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": self.events.list_events()}, None
+
+        if method == "events/subscribe":
+            try:
+                res = self.events.subscribe(params, client_id=client_id)
+            except ValueError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": str(exc)},
+                }, None
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": str(exc)},
+                }, None
+            return {"jsonrpc": "2.0", "id": req_id, "result": res}, None
+
+        if method == "events/unsubscribe":
+            try:
+                res = self.events.unsubscribe(params)
+            except ValueError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": str(exc)},
+                }, None
+            return {"jsonrpc": "2.0", "id": req_id, "result": res}, None
+
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(self._tool_specs)}}, None
 
@@ -751,7 +803,7 @@ class MCPGatewayState:
                 }, None
 
             mt, ct = self._make_toolsets()
-            registry = ToolRegistry([*mt.tools(), *ct.tools()])
+            registry = ToolRegistry([*mt.tools(), *ct.tools(), *self._calendar_tools])
             prepared = registry.prepare(
                 {
                     "function": {
@@ -991,6 +1043,14 @@ class _MCPHandler(BaseHTTPRequestHandler):
             hdrs.update(extra)
         return hdrs
 
+    def _is_local_internal_request(self) -> bool:
+        peer = self.client_address[0] if self.client_address else ""
+        if peer not in ("127.0.0.1", "::1"):
+            return False
+        if self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"):
+            return False
+        return True
+
     def _require_mcp_auth(self) -> dict | None:
         st = self.server.gateway_state
         rec = st.oauth.authenticate_access_token(self._bearer_token())
@@ -1135,6 +1195,13 @@ class _MCPHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "service": "wagtail-mcp"})
+            return
+
+        if path == "/internal/events/subscriptions":
+            if not self._is_local_internal_request():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "loopback only"})
+                return
+            self._send_json(HTTPStatus.OK, {"subscriptions": st.events.list_subscriptions_safe()})
             return
 
         if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
@@ -1430,9 +1497,31 @@ class _MCPHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/mcp":
-            if self._require_mcp_auth() is None:
+        if path == "/internal/events/publish":
+            if not self._is_local_internal_request():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "loopback only"})
                 return
+            try:
+                body = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("name"), str) or not isinstance(body.get("data"), dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "requires string 'name' and object 'data'"})
+                return
+            try:
+                res = st.events.publish(body["name"], body["data"])
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/mcp":
+            auth_rec = self._require_mcp_auth()
+            if auth_rec is None:
+                return
+            client_id = str(auth_rec.get("client_id") or "") or None
             try:
                 msg = json.loads(raw_bytes.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1455,7 +1544,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     return
                 responses = []
                 for item in msg:
-                    resp, new_sid = st.handle_jsonrpc(item, session_id=req_sid)
+                    resp, new_sid = st.handle_jsonrpc(item, session_id=req_sid, client_id=client_id)
                     if new_sid:
                         extra_headers["Mcp-Session-Id"] = new_sid
                     if resp is not None:
@@ -1482,7 +1571,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 return
 
             method_name = str(msg.get("method") or "?") if isinstance(msg, dict) else "invalid"
-            resp, new_sid = st.handle_jsonrpc(msg, session_id=req_sid)
+            resp, new_sid = st.handle_jsonrpc(msg, session_id=req_sid, client_id=client_id)
             if new_sid:
                 extra_headers["Mcp-Session-Id"] = new_sid
             elif req_sid:

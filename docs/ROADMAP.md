@@ -8,9 +8,11 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 
 ## M2.0 — Time Anchor, Terminal Awareness & Session Continuity
 
-1. **Calendar Perception (CalDAV First)**
-   - Add a read-only CalDAV connector (supporting iCloud / Nextcloud / Radicale / Fastmail / Mi Calendar via CalDAV) with incremental sync into SQLite.
-   - Provide `calendar_today`, `calendar_upcoming`, and `calendar_free_slots` tools so the agent understands real-world time blocks, deadlines, and meetings ("the human side" of a personal agent).
+1. **Personal Calendar (CalDAV First)**
+   - **Available now.** Self-hosted Radicale holds the personal calendar and the automatically synced NJU timetable. Wagtail reads both on demand through `calendar_today`, `calendar_upcoming`, and `calendar_free_slots`.
+   - **First week of real use.** Use Xiaomi Calendar for the day view and quick manual edits. Create a real event on the phone, confirm Wagtail sees it, then change the event through CalDAV and check that the phone reflects the change. Track missed or delayed syncs, friction when entering an event, and whether reminders arrive as intended. Revisit the phone client after that trial.
+   - **Planned write access.** Let Wagtail propose creating or rescheduling events in the personal calendar. Show the interpreted date and time, and show both the old and new times for a reschedule. Write after confirmation and keep the automatically synced NJU timetable outside this write scope.
+   - **Later.** Reassess additional CalDAV providers and incremental sync into SQLite after the first week of actual use.
 2. **`tmux` Active Session Perception**
    - Extend worker Tier-1 read-only tools with safe `tmux` inspection (`list-sessions`, `list-windows`, bounded `capture-pane`) to see live builds, long-running training/tests, or stalled terminal panes without invasive hooks.
 3. **Logical Session Sync & Auto-Matching**
@@ -36,6 +38,7 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
    - Scheduled Telegram cards combining CalDAV schedule, active `logical_sessions`, pending PRs/jobs, and open blockers.
 2. **Event-Driven Nudges (Anti-Nagging)**
    - Trigger notifications only on high-signal state transitions (e.g., a 2-hour build finishes/fails, an upcoming calendar block collides with an active task, or a PR review arrives), respecting quiet hours and cooldowns.
+   - Start with routine classes visible in the calendar and alerts for time-sensitive events such as exams, appointments, departures, or near-term schedule changes. Record a deadline separately from any time reserved to work on it. Use one reminder channel per event and adjust the defaults after the trial.
 3. **Interactive Telegram Approvals & Quick Actions**
    - Inline confirmation buttons for Tier-2 actions, session checkpoint approval, and quick `/snooze` or `/defer` controls.
 
