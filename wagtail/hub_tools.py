@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 from tool_registry import Parameter, Tool
-from .protocol import TMUX_AGENT_PRESETS, TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE
+from .protocol import TMUX_AGENT_PRESETS, TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE, normalize_tmux_agent
 
 DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluster"
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
@@ -378,6 +378,7 @@ class MultiMachineTools:
         target: str | None = None,
         session: str | None = None,
         agent: str | None = None,
+        prompt: str | None = None,
         command: str | None = None,
         text: str | None = None,
         cwd: str | None = None,
@@ -400,16 +401,22 @@ class MultiMachineTools:
                 return "错误：tmux_new 必须提供合法的 session 名称（如 'scx-bench'）。"
             params["session"] = clean_s
             if agent is not None and agent.strip():
-                clean_a = agent.strip().lower()
-                if clean_a not in TMUX_AGENT_PRESETS:
-                    return f"错误：agent 预设只能是 {TMUX_AGENT_PRESETS} 之一。"
-                params["agent"] = clean_a
+                try:
+                    params["agent"] = normalize_tmux_agent(agent)
+                except ValueError:
+                    return f"错误：agent 预设只能是 {TMUX_AGENT_PRESETS} 之一（固定仅使用 Plus 账号预设 'agyp' 或 'codexp'）。"
             if command is not None and command.strip():
                 if params.get("agent"):
-                    return "错误：指定 agent 预设时请勿同时传 raw command（启动进入输入框后再用 tmux_send 发 prompt）。"
+                    return "错误：指定 agent 预设时请勿同时传 raw command（如需首条任务请填在 prompt 参数中）。"
                 if "\r" in command or "\n" in command or "\x00" in command:
                     return "错误：command 必须是单行命令（禁止包含换行符）。"
                 params["command"] = command.strip()
+            if prompt is not None and prompt.strip():
+                if not params.get("agent"):
+                    return "错误：prompt 参数仅在指定 agent（'agyp' 或 'codexp'）时可用。"
+                if "\r" in prompt or "\n" in prompt or "\x00" in prompt:
+                    return "错误：prompt 必须是单行文本（禁止包含换行符）。"
+                params["prompt"] = prompt.strip()
             if cwd is not None and cwd.strip():
                 params["cwd"] = cwd.strip()
             if window_name is not None and window_name.strip():
@@ -458,7 +465,7 @@ class MultiMachineTools:
             f"- 目标机器: {worker_id}\n"
             f"- 动作: {act} {json.dumps(params, ensure_ascii=False)}\n"
             f"- 理由: {clean_reason}\n"
-            "请立即停止继续调用修改类工具，向用户清晰展示目标窗格与将执行的命令/按键，等待用户点击批准或回复 ok。"
+            "请立即停止调用任何工具，用不超过 5 行的极简要点向用户展示待确认动作（不要输出长篇前置核查报告），等待用户点批准或回复“批准/ok”。"
         )
 
     def _run_remote_task(self, worker_id: str, task_name: str, wait_seconds: int = 4) -> str:
@@ -762,20 +769,21 @@ class MultiMachineTools:
         items.append(
             Tool(
                 "propose_tmux_action",
-                "在主力开发机（nju-beast、laptop-arch）上提议变更类 tmux 终端与本地 CLI Agent（agyp/agy/codex/claude）托管操作：tmux_new 新建会话（支持 agent 预设）、tmux_send 发送单行指令/prompt、tmux_interrupt 发送控制与菜单导航键（C-c / Escape / Enter / Up / Down / BTab Shift+Tab 切模式）、tmux_kill 关闭会话/窗格。始终要求人工审批后才真正执行。",
+                "在主力开发机（nju-beast、laptop-arch）上提议变更类 tmux 终端与本地 CLI Agent（固定仅用 Plus 预设 agyp 或 codexp）托管操作：tmux_new 新建会话（启动后自动跳过升级提示并自动确认审批目录的信任弹窗 modal_trust，支持通过 prompt 一步附带首条任务）、tmux_send 发送单行指令、tmux_interrupt 发送控制/导航键（C-c / Escape / Enter / Up / Down / BTab）、tmux_kill 关闭会话/窗格。提案前勿跑 remote_shell 做冗余核查。",
                 {
-                    "worker_id": Parameter("目标 worker_id（仅限 nju-beast、laptop-arch 等开启 tmux 的节点）。"),
+                    "worker_id": Parameter("目标 worker_id（仅限 nju-beast、laptop-arch）。"),
                     "action": Parameter("tmux_new、tmux_send、tmux_interrupt 或 tmux_kill。"),
-                    "reason": Parameter("向用户解释此操作目的的简短中文理由。"),
+                    "reason": Parameter("向用户解释此操作目的的一句话简短理由。"),
                     "target": Parameter("当 action 为 tmux_send / tmux_interrupt / tmux_kill 时必填的目标窗格或会话（如 'dev:0.0'、'%1'、'dev'）。", required=False),
-                    "session": Parameter("当 action=tmux_new 时必填的新会话名称（如 'codex-wagtail'）。", required=False),
-                    "agent": Parameter("当 action=tmux_new 时可选：一键拉起本地交互式 CLI Agent 预设（'agyp'、'agy'、'codex'、'claude'），自动解析 ~/.local/bin 路径并适配 TUI 视口。", required=False),
-                    "command": Parameter("当 action=tmux_new 且未传 agent 时可选：创建会话后立即执行的单行初始 shell 命令。", required=False),
+                    "session": Parameter("当 action=tmux_new 时必填的新会话名称（如 'agyp-cfg'）。", required=False),
+                    "agent": Parameter("当 action=tmux_new 时可选：固定仅支持 'agyp' 或 'codexp'（用户口头说 agy/codex 时一律填 'agyp'/'codexp'，严禁使用裸 agy/codex）。", required=False),
+                    "prompt": Parameter("当 action=tmux_new 且指定了 agent 时可选：会话就绪后立即自动提交的单行首条任务指令（一次批准即可完成建会话+过信任弹窗+发任务）。", required=False),
+                    "command": Parameter("当 action=tmux_new 且未传 agent 时可选：创建普通终端会话后立即执行的单行 shell 命令。", required=False),
                     "text": Parameter("当 action=tmux_send 时必填：要字面量发送到窗格的单行命令或 Agent prompt。", required=False),
-                    "cwd": Parameter("当 action=tmux_new 时可选的工作目录（如 '/home/xzq/projects/wagtail'）。", required=False),
+                    "cwd": Parameter("当 action=tmux_new 时可选的工作目录（如 '/home/xzq/.config'）。", required=False),
                     "window_name": Parameter("当 action=tmux_new 时可选的初始窗口名。", required=False),
                     "press_enter": Parameter("当 action=tmux_send 时是否在末尾发送回车（默认 true）。", "boolean", required=False),
-                    "key": Parameter("当 action=tmux_interrupt 时发送的按键：C-c / C-d / C-z / Escape / Enter（确认弹窗）/ Up / Down（移动菜单）/ Tab / BTab（Shift+Tab 切换 agy 模式）/ Space。", required=False),
+                    "key": Parameter("当 action=tmux_interrupt 时发送的按键：C-c / C-d / C-z / Escape / Enter / Up / Down / Tab / BTab（Shift+Tab）/ Space。", required=False),
                     "scope": Parameter("当 action=tmux_kill 时关闭范围：'session' 或 'pane'。", required=False),
                 },
                 self._propose_tmux_action,

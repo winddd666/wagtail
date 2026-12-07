@@ -30,7 +30,7 @@ import uuid
 from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
-from .protocol import TMUX_TARGET_RE, load_token_file
+from .protocol import TMUX_INTERRUPT_KEYS, TMUX_TARGET_RE, load_token_file
 
 
 TG_API_BASE = "https://api.telegram.org"
@@ -403,6 +403,14 @@ class WagtailTelegramBot:
             json.dumps(bound, ensure_ascii=False) if bound else "",
         )
 
+    def _sync_bound_tmux_meta(self, chat_id: int, sid: str) -> None:
+        bound = self.brain.sessions.load(sid).get("bound_tmux")
+        clean = bound if (isinstance(bound, dict) and bound.get("worker_id") and bound.get("target")) else None
+        self.brain.watch_store.set_meta(
+            f"tg_bound_tmux:{chat_id}",
+            json.dumps(clean, ensure_ascii=False) if clean else "",
+        )
+
     def _handle_tmux_command(self, chat_id: int, sid: str, arg_text: str) -> None:
         parts = [p for p in arg_text.split() if p]
         bound = self._get_bound_tmux(chat_id, sid)
@@ -606,6 +614,7 @@ class WagtailTelegramBot:
                 placeholder_id = None
             try:
                 reply = self.brain.resolve_approval(sid, approve=True, approval_id=cb_aid or None)
+                self._sync_bound_tmux_meta(c_id, sid)
             finally:
                 stop_typing.set()
                 if typing_thread is not None:
@@ -682,6 +691,92 @@ class WagtailTelegramBot:
         if text == "/tmux" or text.startswith("/tmux "):
             arg = text[len("/tmux"):].strip()
             self._handle_tmux_command(chat_id, sid, arg)
+            return True
+
+        if text == "/send" or text.startswith("/send "):
+            payload = text[len("/send"):].strip()
+            bound = self._get_bound_tmux(chat_id, sid)
+            if not bound:
+                self._send_reply(chat_id, "当前未绑定 tmux 窗格，请先 `/bind <节点>:<窗格>`（或新建会话后自动绑定）。")
+                return True
+            if not payload or "\n" in payload or "\r" in payload:
+                self._send_reply(chat_id, "用法：`/send <单行指令或 prompt>`（直接零延迟发送到当前绑定窗格并回车）")
+                return True
+            try:
+                res = self.brain.hub.run_approved_task(
+                    bound["worker_id"],
+                    "tmux_send",
+                    {"target": bound["target"], "text": payload, "press_enter": True},
+                    wait_s=12.0,
+                )
+            except Exception as exc:
+                self._send_reply(chat_id, f"发送失败：{exc}")
+                return True
+            if res.get("status") != "completed":
+                self._send_reply(chat_id, f"发送未完成：{res.get('error') or res.get('status')}")
+                return True
+            r_obj = res.get("result") or {}
+            prev = (r_obj.get("preview") or "(空窗格)").strip()
+            tstate = r_obj.get("tui_state") or "active"
+            self._send_reply(
+                chat_id,
+                f"⚡ 已发送到 `{bound['worker_id']}:{bound['target']}` (`{tstate}`)\n```text\n{prev[-2200:]}\n```",
+            )
+            return True
+
+        if text == "/key" or text.startswith("/key "):
+            raw_k = text[len("/key"):].strip()
+            bound = self._get_bound_tmux(chat_id, sid)
+            if not bound:
+                self._send_reply(chat_id, "当前未绑定 tmux 窗格，请先 `/bind <节点>:<窗格>`。")
+                return True
+            key_aliases = {
+                "enter": "Enter",
+                "return": "Enter",
+                "esc": "Escape",
+                "escape": "Escape",
+                "c-c": "C-c",
+                "ctrl-c": "C-c",
+                "c-d": "C-d",
+                "ctrl-d": "C-d",
+                "c-z": "C-z",
+                "up": "Up",
+                "down": "Down",
+                "left": "Left",
+                "right": "Right",
+                "tab": "Tab",
+                "btab": "BTab",
+                "shift-tab": "BTab",
+                "shift+tab": "BTab",
+                "space": "Space",
+            }
+            norm_k = key_aliases.get(raw_k.lower(), raw_k)
+            if norm_k not in TMUX_INTERRUPT_KEYS:
+                self._send_reply(
+                    chat_id,
+                    f"用法：`/key <按键>`（支持：`{', '.join(TMUX_INTERRUPT_KEYS)}`，如 `/key Enter`、`/key Escape`、`/key C-c`、`/key BTab`）",
+                )
+                return True
+            try:
+                res = self.brain.hub.run_approved_task(
+                    bound["worker_id"],
+                    "tmux_interrupt",
+                    {"target": bound["target"], "key": norm_k},
+                    wait_s=10.0,
+                )
+            except Exception as exc:
+                self._send_reply(chat_id, f"按键发送失败：{exc}")
+                return True
+            if res.get("status") != "completed":
+                self._send_reply(chat_id, f"按键未完成：{res.get('error') or res.get('status')}")
+                return True
+            r_obj = res.get("result") or {}
+            prev = (r_obj.get("preview") or "(空窗格)").strip()
+            tstate = r_obj.get("tui_state") or "active"
+            self._send_reply(
+                chat_id,
+                f"⌨️ 已发送 `{norm_k}` 到 `{bound['worker_id']}:{bound['target']}` (`{tstate}`)\n```text\n{prev[-2200:]}\n```",
+            )
             return True
 
         if text in ("/unbind", "/bind clear", "/bind off"):
@@ -764,6 +859,8 @@ class WagtailTelegramBot:
                 "- /think <问题>：单轮升级到聪明档模型\n"
                 "- /tmux [节点] [窗格]：查看主力机 tmux 会话与实时输出\n"
                 "- /bind <节点>:<窗格>：绑定当前对话到指定 tmux 窗格（/unbind 解绑）\n"
+                "- /send <内容>：向当前绑定窗格零延迟直发单行指令或 prompt\n"
+                "- /key <按键>：向当前绑定窗格零延迟直发按键（Enter / Escape / C-c / BTab 等）\n"
                 "- /watch：查看后台 0-LLM 雷达规则\n"
                 "- /brief [midday|evening]：预览早报/午报/晚报\n"
                 "- /drill [说明]：五机只读体检与运维会诊\n"
@@ -811,6 +908,7 @@ class WagtailTelegramBot:
         if pending and norm_confirm in (*approve_words, *reject_words):
             approve = norm_confirm in approve_words
             reply = self.brain.resolve_approval(sid, approve=approve)
+            self._sync_bound_tmux_meta(chat_id, sid)
             self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
             return True
 

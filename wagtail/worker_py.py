@@ -30,6 +30,7 @@ from .protocol import (  # noqa: E402
     TMUX_SESSION_RE,
     TMUX_TARGET_RE,
     load_token_file,
+    normalize_tmux_agent,
     read_host_metrics,
     validate_server_url,
 )
@@ -120,27 +121,37 @@ def _detect_tui_state(text: str) -> str:
 
 
 def _detect_pane_agent(root_pid: int | None, fallback_cmd: str) -> str | None:
-    """Inspect /proc descendant cmdlines under pane PID so bwrap/node wrappers reveal agyp/agy/codex/claude."""
-    known = ("agyp", "agy", "codex", "claude")
+    """Inspect /proc descendant cmdlines/env under pane PID so bwrap/shell wrappers reveal agyp or codexp."""
+    known = ("agyp", "codexp", "agy", "codex")
     fb = (fallback_cmd or "").strip().lower()
-    if fb in known:
+    if fb in ("agyp", "codexp"):
         return fb
     if not root_pid or root_pid <= 0 or not pathlib.Path("/proc").is_dir():
-        return None
+        return fb if fb in known else None
     visited: set[int] = set()
     frontier = [root_pid]
-    found: str | None = None
+    found: str | None = fb if fb in known else None
     while frontier and len(visited) < 24:
         pid = frontier.pop(0)
         if pid in visited:
             continue
         visited.add(pid)
         try:
+            raw_env = pathlib.Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "ignore")
+            if "AGYP_DESKTOP_BUS_ADDRESS=" in raw_env or "/profiles/plus/.gemini" in raw_env or "agyp-profile" in raw_env:
+                return "agyp"
+            if ".codex-plus" in raw_env:
+                return "codexp"
+        except OSError:
+            pass
+        try:
             raw_cmd = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")
+            if "/profiles/plus/.gemini" in raw_cmd or "agyp-profile" in raw_cmd:
+                return "agyp"
             for token in raw_cmd.split():
                 base = token.rsplit("/", 1)[-1].lower()
-                if base == "agyp":
-                    return "agyp"
+                if base in ("agyp", "codexp"):
+                    return base
                 if base in known and found is None:
                     found = base
             task_dir = pathlib.Path(f"/proc/{pid}/task")
@@ -921,10 +932,8 @@ class PythonWorker:
         return run_cwd
 
     @staticmethod
-    def _resolve_agent_command(agent: str) -> str:
-        clean_a = agent.strip().lower()
-        if clean_a not in TMUX_AGENT_PRESETS:
-            raise ValueError(f"unsupported agent preset: {agent!r}")
+    def _resolve_agent_command(agent: str) -> tuple[str, str]:
+        clean_a = normalize_tmux_agent(agent)
         found = shutil.which(clean_a)
         if not found:
             for cand in (
@@ -935,10 +944,28 @@ class PythonWorker:
                     found = str(cand)
                     break
         if not found:
-            raise FileNotFoundError(f"CLI agent binary {clean_a!r} not found in PATH or ~/.local/bin")
-        if clean_a == "codex":
-            return f"{found} -c check_for_update_on_startup=false"
-        return found
+            # Support interactive shell functions/wrappers (e.g. codexp() in ~/.zshrc)
+            user_shell = os.environ.get("SHELL") or shutil.which("zsh") or shutil.which("bash") or "/bin/sh"
+            try:
+                chk = subprocess.run(
+                    [user_shell, "-ic", f"command -v {clean_a}"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                if chk.returncode == 0 and (chk.stdout or "").strip():
+                    found = clean_a
+            except Exception:
+                found = None
+        if not found:
+            raise FileNotFoundError(
+                f"CLI agent preset {clean_a!r} not found in PATH, ~/.local/bin, or interactive shell functions"
+            )
+        if clean_a == "codexp":
+            return clean_a, f"{found} -c check_for_update_on_startup=false"
+        return clean_a, found
 
     def _safe_capture_preview(self, target: str, *, lines: int = 36, max_bytes: int = 6144) -> dict:
         try:
@@ -954,27 +981,42 @@ class PythonWorker:
         cwd: str | None = None,
         window_name: str | None = None,
         agent: str | None = None,
+        prompt: str | None = None,
     ) -> dict:
         clean_sess = (session or "").strip()
         if not TMUX_SESSION_RE.fullmatch(clean_sess):
             raise ValueError(f"invalid tmux session name: {session!r}")
         if agent and command:
             raise ValueError("tmux_new cannot specify both agent preset and raw command")
-        eff_cmd = self._resolve_agent_command(agent) if agent else command
+        norm_agent: str | None = None
+        if agent:
+            norm_agent, eff_cmd = self._resolve_agent_command(agent)
+        else:
+            eff_cmd = command
         if eff_cmd:
             if "\r" in eff_cmd or "\n" in eff_cmd or "\x00" in eff_cmd:
                 raise ValueError("tmux_new command must be single-line")
             for pat in _DANGEROUS_SHELL_RES:
                 if pat.search(eff_cmd):
                     raise PermissionError("policy_denied: dangerous or secret-reading shell pattern blocked")
+        clean_prompt = (prompt or "").strip() or None
+        if clean_prompt:
+            if not norm_agent:
+                raise ValueError("tmux_new prompt requires an agent preset")
+            if "\r" in clean_prompt or "\n" in clean_prompt or "\x00" in clean_prompt:
+                raise ValueError("tmux_new prompt must be single-line")
+            for pat in _DANGEROUS_SHELL_RES:
+                if pat.search(clean_prompt):
+                    raise PermissionError("policy_denied: dangerous or secret-reading shell pattern blocked")
         run_cwd = self._resolve_tmux_cwd(cwd)
 
+        prompt_sent = False
         with self._tmux_lock:
             chk = self._run_tmux_cmd(["has-session", "-t", f"={clean_sess}"])
             if chk.returncode == 0:
                 raise ValueError(f"tmux session already exists: {clean_sess}")
 
-            # Use 120x36 detached viewport so rich TUI agents (agy/codex/claude) render status bars cleanly
+            # Use 120x36 detached viewport so rich TUI agents (agyp/codexp) render status bars cleanly
             new_args = ["new-session", "-d", "-x", "120", "-y", "36", "-s", clean_sess, "-c", str(run_cwd)]
             if window_name and window_name.strip():
                 clean_win = window_name.strip()
@@ -995,23 +1037,34 @@ class PythonWorker:
                 else f"{clean_sess}:0.0"
             )
             if eff_cmd and eff_cmd.strip():
-                if agent:
-                    time.sleep(0.25)
+                if norm_agent:
+                    time.sleep(0.3)
                 self._tmux_send_unlocked(first_target, eff_cmd.strip(), press_enter=True)
-                if agent:
-                    # Wait up to ~3.2s for the TUI agent's trust modal or composer prompt to render
-                    for _ in range(8):
-                        time.sleep(0.4)
+                if norm_agent:
+                    # Wait for TUI startup and automatically clear update/trust modals on the owner-approved cwd
+                    cleared_update = False
+                    cleared_trust = False
+                    for _ in range(12):
+                        time.sleep(0.35)
                         probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
-                        if probe["tui_state"] in (
-                            "modal_trust",
-                            "modal_update",
-                            "modal_approval",
-                            "modal_login",
-                            "idle_prompt",
-                            "closed",
-                        ):
+                        p_state = probe["tui_state"]
+                        if p_state == "modal_update" and not cleared_update:
+                            self._run_tmux_cmd(["send-keys", "-t", first_target, "Escape"])
+                            cleared_update = True
+                            continue
+                        if p_state == "modal_trust" and not cleared_trust:
+                            self._run_tmux_cmd(["send-keys", "-t", first_target, "Enter"])
+                            cleared_trust = True
+                            continue
+                        if p_state in ("idle_prompt", "modal_login", "modal_approval", "closed"):
                             break
+                    if clean_prompt:
+                        probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
+                        if probe["tui_state"] not in ("modal_login", "modal_trust", "modal_update", "modal_approval", "closed"):
+                            time.sleep(0.15)
+                            self._tmux_send_unlocked(first_target, clean_prompt, press_enter=True)
+                            prompt_sent = True
+                            time.sleep(0.45)
             else:
                 time.sleep(0.1)
             snap = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
@@ -1020,8 +1073,9 @@ class PythonWorker:
             "session": clean_sess,
             "target": first_target,
             "cwd": str(run_cwd),
-            "agent": agent,
+            "agent": norm_agent,
             "command": eff_cmd.strip() if eff_cmd else None,
+            "prompt_sent": prompt_sent,
             "tui_state": snap["tui_state"],
             "preview": snap["content"] if "content" in snap else snap["preview"],
         }
@@ -1251,6 +1305,7 @@ class PythonWorker:
                         params.get("cwd"),
                         params.get("window_name"),
                         params.get("agent"),
+                        params.get("prompt"),
                     ),
                     "",
                 )

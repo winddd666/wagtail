@@ -64,8 +64,22 @@ TMUX_INTERRUPT_KEYS = (
     "BTab",
     "Space",
 )
-TMUX_AGENT_PRESETS = ("agy", "agyp", "codex", "claude")
+TMUX_AGENT_PRESETS = ("agyp", "codexp")
+TMUX_AGENT_ALIASES = {
+    "agyp": "agyp",
+    "agy": "agyp",
+    "codexp": "codexp",
+    "codex": "codexp",
+}
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def normalize_tmux_agent(raw: str) -> str:
+    clean = (raw or "").strip().lower()
+    mapped = TMUX_AGENT_ALIASES.get(clean)
+    if mapped is None:
+        raise ValueError(f"tmux_new agent must be one of {TMUX_AGENT_PRESETS}")
+    return mapped
 
 
 def generate_token() -> str:
@@ -243,9 +257,9 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         clean["session"] = sess.strip()
         agent = clean.get("agent")
         if agent is not None:
-            if not isinstance(agent, str) or agent.strip().lower() not in TMUX_AGENT_PRESETS:
+            if not isinstance(agent, str):
                 raise ValueError(f"tmux_new agent must be one of {TMUX_AGENT_PRESETS}")
-            clean["agent"] = agent.strip().lower()
+            clean["agent"] = normalize_tmux_agent(agent)
         cmd = clean.get("command")
         if cmd is not None:
             if not isinstance(cmd, str) or "\x00" in cmd or "\r" in cmd or "\n" in cmd or len(cmd) > 4096:
@@ -253,6 +267,14 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
             clean["command"] = cmd.strip() or None
         if clean.get("agent") and clean.get("command"):
             raise ValueError("tmux_new cannot specify both agent preset and raw command")
+        prompt = clean.get("prompt")
+        if prompt is not None:
+            if not isinstance(prompt, str) or "\x00" in prompt or "\r" in prompt or "\n" in prompt or len(prompt) > 2048:
+                raise ValueError("tmux_new prompt must be a single-line string <= 2048 chars")
+            clean_p = prompt.strip() or None
+            if clean_p and not clean.get("agent"):
+                raise ValueError("tmux_new prompt requires an agent preset ('agyp' or 'codexp')")
+            clean["prompt"] = clean_p
         cwd = clean.get("cwd")
         if cwd is not None:
             if not isinstance(cwd, str) or "\x00" in cwd or len(cwd) > 512:

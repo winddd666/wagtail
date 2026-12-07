@@ -79,13 +79,21 @@ class TmuxProtocolAndPolicyTests(unittest.TestCase):
         clean_pane_kill = validate_task_payload("tmux_kill", {"target": "dev:0.0"})
         self.assertEqual(clean_pane_kill["scope"], "pane")
 
-        # Agent preset validation & TUI navigation keys
-        clean_agent = validate_task_payload("tmux_new", {"session": "agy-1", "agent": "agyp"})
+        # Agent preset validation (strictly agyp & codexp; agy->agyp, codex->codexp aliases; claude rejected)
+        clean_agent = validate_task_payload("tmux_new", {"session": "agy-1", "agent": "agyp", "prompt": "check config"})
         self.assertEqual(clean_agent["agent"], "agyp")
+        self.assertEqual(clean_agent["prompt"], "check config")
+        self.assertEqual(validate_task_payload("tmux_new", {"session": "agy-1", "agent": "agy"})["agent"], "agyp")
+        self.assertEqual(validate_task_payload("tmux_new", {"session": "cx-1", "agent": "codex"})["agent"], "codexp")
+        self.assertEqual(validate_task_payload("tmux_new", {"session": "cx-1", "agent": "codexp"})["agent"], "codexp")
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_new", {"session": "agy-1", "agent": "claude"})
         with self.assertRaises(ValueError):
             validate_task_payload("tmux_new", {"session": "agy-1", "agent": "unknown_bot"})
         with self.assertRaises(ValueError):
-            validate_task_payload("tmux_new", {"session": "agy-1", "agent": "codex", "command": "echo conflict"})
+            validate_task_payload("tmux_new", {"session": "agy-1", "prompt": "no agent"})
+        with self.assertRaises(ValueError):
+            validate_task_payload("tmux_new", {"session": "agy-1", "agent": "codexp", "command": "echo conflict"})
         for nav_key in ("Enter", "Escape", "Up", "Down", "BTab", "C-c"):
             self.assertEqual(validate_task_payload("tmux_interrupt", {"target": "dev:0.0", "key": nav_key})["key"], nav_key)
 
@@ -468,12 +476,26 @@ class TmuxEndToEndIntegrationTests(unittest.TestCase):
                 step["n"] = 1
                 batch_rep = brain.resolve_approval(sid, approve=True, approval_id=a_new["approval_id"])
                 self.assertIsNone(batch_rep.pending_approval)
+                self.assertEqual(batch_rep.model_calls, 0)  # 0-LLM instant post-approval formatting!
+                self.assertEqual(brain.sessions.load(sid).get("bound_tmux"), {"worker_id": "nju-beast", "target": "cfg-agy:0.0"})
                 for _ in range(25):
                     cap_b = hub.run_readonly_task("nju-beast", "tmux_capture", {"target": "cfg-agy:0.0", "lines": 30})
                     if "RECREATED_BATCH_OK" in cap_b["result"]["content"]:
                         break
                     time.sleep(0.1)
                 self.assertIn("RECREATED_BATCH_OK", cap_b["result"]["content"])
+
+                # 8. 0-LLM direct /send and /key commands on auto-bound pane
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/send echo ZERO_LLM_DIRECT_77"}})
+                self.assertIn("⚡ 已发送到", api.sent[-1][1])
+                for _ in range(25):
+                    cap_d = hub.run_readonly_task("nju-beast", "tmux_capture", {"target": "cfg-agy:0.0", "lines": 30})
+                    if "ZERO_LLM_DIRECT_77" in cap_d["result"]["content"]:
+                        break
+                    time.sleep(0.1)
+                self.assertIn("ZERO_LLM_DIRECT_77", cap_d["result"]["content"])
+                bot.handle_update({"message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/key c-c"}})
+                self.assertIn("⌨️ 已发送", api.sent[-1][1])
             finally:
                 stop_ev.set()
                 w_thread.join(timeout=3.0)

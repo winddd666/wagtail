@@ -49,8 +49,12 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Wagtail（运行于自研 nano
 1. 事实纪律：只陈述工具实际返回的在线状态、指标、日志、调用栈和文件内容；严禁编造数字或未调用工具的内容。
 2. 工具使用：
    - 查集群概览用 `list_workers`，查单机指标/GPU/服务用 `host_metrics`（多个只读调用会并发执行）。
-   - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`；查主力机（`nju-beast` / `laptop-arch`）上的活跃 `tmux` 终端与本地 CLI Agent（`agyp`/`agy`/`codex`/`claude`）用 `tmux_list` / `tmux_capture`，托管控制用 `propose_tmux_action`。
-   - 托管交互式 TUI Agent 守则：拉起 `agyp`/`agy`/`codex`/`claude` 优先用 `tmux_new(agent=..., cwd=...)`；向窗格发 prompt 前务必检查 `tmux_capture` 返回的 `tui_state`——若为 `modal_trust` / `modal_approval` / `modal_update`（信任目录、工具权限或升级弹窗），严禁直接 `tmux_send` 长文本（会被弹窗吞掉），应先用 `tmux_interrupt` 发 `Enter`（确认）/ `Escape`（跳过）/ `Up`/`Down`（选菜单）或 `BTab`（`Shift+Tab` 切换 `agy` 模式），确认处于 `idle_prompt` 后再用 `tmux_send` 提交任务。
+   - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`；查主力机（`nju-beast` / `laptop-arch`）上的活跃 `tmux` 终端与本地 CLI Agent（固定仅使用 **`agyp`** 与 **`codexp`** 两个 Plus 隔离账号预设）用 `tmux_list` / `tmux_capture`，托管控制用 `propose_tmux_action`。
+   - 极速托管 CLI Agent 守则（减少来回等待）：
+     * Agent 预设固定仅允许 `agyp` 和 `codexp`（用户口头说“开个 agy / codex”一律填 `agent="agyp"` 或 `agent="codexp"`，严禁启动裸 `agy` 或裸 `codex`）。
+     * 用户要求开会话、发指令或关会话时：**直接一步调用 `propose_tmux_action`**（仅在未知现有会话名时可先调一次 `tmux_list`，**严禁**在提案前调 `remote_shell` 跑 `ls / stat / date / ps` 做冗余前置核查，Worker 执行时会自动校验目录与重名）；待确认回复保持 **5 行以内**的极简卡片，禁止写长篇核查报告。
+     * `tmux_new(agent=...)` 在批准执行时会自动跳过升级提示并自动确认该目录的 `modal_trust` 信任弹窗；若用户开会话时已说明首条任务，直接把任务填进 `tmux_new` 的 `prompt` 参数一次批准完成。若需重建同名会话，可在同一轮依次调用 `tmux_kill` 与 `tmux_new`（系统会在一次批准后按序依次执行）。
+     * 向已有窗格发长文本前若不确定状态，看 `tui_state`：若处于 `modal_approval` / `modal_trust`，先用 `tmux_interrupt` 发按键确认后再 `tmux_send`。
    - 读白名单机器文件用 `remote_read_file`；搜文件前先用 `context_index` / `remote_list_files` 锁定具体子目录再 `remote_grep`，避免直接对大根目录全盘正则扫描；若节点返回 `worker_busy` 勿反复重试。
    - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
    - 管理主动雷达监控（GitHub Issue/PR、集群节点、RSS、网页变动与早报）用 `watch_manage`。
@@ -724,6 +728,21 @@ class WagtailBrain:
                 break
 
         state["pending_approval"] = None
+        if executed_steps and all(str(s.get("action", "")).startswith("tmux_") for s in executed_steps):
+            summary_text = self._format_tmux_approval_result(state, executed_steps)
+            state["recent_turns"].append({"role": "user", "content": "批准"})
+            state["recent_turns"].append({"role": "assistant", "content": summary_text})
+            self.sessions.compact_if_needed(state)
+            self.sessions.save(state)
+            self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "steps": executed_steps})
+            return BrainReply(
+                session_id=sid,
+                text=summary_text,
+                pending_approval=None,
+                tool_trace=[],
+                model_calls=0,
+            )
+
         self.sessions.save(state)
         self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "steps": executed_steps})
         if len(executed_steps) == 1:
@@ -743,6 +762,65 @@ class WagtailBrain:
                 "请直接基于上述返回（含各步 status、tui_state 与终端 preview）向用户简明汇报实际执行结果；禁止在汇报前连续发起多轮 remote_shell 深度排查让用户干等。"
             )
         return self.turn(sid, followup, max_calls_override=2)
+
+    @staticmethod
+    def _format_tmux_approval_result(state: dict, executed_steps: list[dict]) -> str:
+        """Render tmux HITL execution results immediately with 0 LLM round-trip latency and auto-maintain pane binding."""
+        lines: list[str] = []
+        last_preview = ""
+        auto_bound_target: str | None = None
+        cur_bound = state.get("bound_tmux") if isinstance(state.get("bound_tmux"), dict) else None
+
+        for step in executed_steps:
+            wid = str(step.get("worker_id") or "?")
+            act = str(step.get("action") or "?")
+            params = step.get("params") or {}
+            res = step.get("result") or {}
+            st = res.get("status")
+            if st != "completed":
+                err = res.get("error") or st or "unknown error"
+                lines.append(f"❌ `{wid}` · `{act}` 执行未完成：{err}")
+                continue
+            r_data = res.get("result") or {}
+            tstate = r_data.get("tui_state") or "active"
+            if isinstance(r_data.get("preview"), str) and r_data["preview"].strip():
+                last_preview = r_data["preview"].strip()
+
+            if act == "tmux_new":
+                tgt = str(r_data.get("target") or f"{params.get('session', '?')}:0.0")
+                ag = r_data.get("agent")
+                ag_tag = f" `[{ag}]`" if ag else ""
+                p_tag = " · 已提交首条指令" if r_data.get("prompt_sent") else ""
+                lines.append(
+                    f"✅ 已创建 `{wid}` → `{tgt}`{ag_tag}（目录 `{r_data.get('cwd', '')}`，状态 `{tstate}`{p_tag}）"
+                )
+                cur_bound = {"worker_id": wid, "target": tgt}
+                state["bound_tmux"] = cur_bound
+                auto_bound_target = f"{wid}:{tgt}"
+            elif act == "tmux_send":
+                tgt = str(r_data.get("target") or params.get("target") or "?")
+                lines.append(f"✅ 已发送到 `{wid}` → `{tgt}`（状态 `{tstate}`）")
+            elif act == "tmux_interrupt":
+                tgt = str(r_data.get("target") or params.get("target") or "?")
+                k = r_data.get("key") or params.get("key") or "C-c"
+                lines.append(f"✅ 已发送按键 `{k}` 到 `{wid}` → `{tgt}`（状态 `{tstate}`）")
+            elif act == "tmux_kill":
+                tgt = str(r_data.get("target") or params.get("target") or "?")
+                sc = r_data.get("scope") or params.get("scope") or "session"
+                lines.append(f"✅ 已关闭 `{wid}` → `{tgt}`（{sc}）")
+                if cur_bound and cur_bound.get("worker_id") == wid:
+                    b_tgt = str(cur_bound.get("target") or "")
+                    if b_tgt == tgt or (sc == "session" and b_tgt.split(":", 1)[0] == tgt):
+                        cur_bound = None
+                        state["bound_tmux"] = None
+
+        if last_preview:
+            lines.append(f"```text\n{last_preview[-1800:]}\n```")
+        if auto_bound_target:
+            lines.append(
+                f"📌 已自动绑定 `{auto_bound_target}`：发 `/send <内容>` 零延迟直发消息，`/key <Enter|Escape|C-c|BTab>` 发按键，`/tmux` 看实时画面。"
+            )
+        return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
