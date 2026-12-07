@@ -33,8 +33,9 @@ DEFAULT_CONSTRAINTS = [
     "Only operate on the repositories explicitly specified in data.dispatch_repo and data.target_repo.",
     "Never push directly to main/master; create a qbot/<task_id> (or worker/<task_id>) branch and open a PR for code changes.",
     "Never print or commit private keys (.pem) or full GitHub/Webhook tokens.",
-    "ACK protocol: within 5-15 seconds of waking up (before heavy reading), send an immediate ACK — add an 'eyes' reaction on the target Issue/PR, and for Issues switch status label to status:running.",
-    "For native PR review tasks (data.pr_number is set): clone/fetch the PR head locally, run relevant tests and minimal reproductions for high-severity findings (note any missing runtime deps explicitly), then submit a native GitHub PR review (COMMENT / REQUEST_CHANGES / APPROVE) directly on that PR with idempotent marker <!-- wagtail-task:<task_id> -->.",
+    "ACK protocol: within 5-15 seconds of waking up (before heavy reading), send an immediate ACK — add an 'eyes' reaction on the target Issue/PR (and for re-reviews/Issues with an existing eyes reaction, post a 1-line comment 'ACK <!-- wagtail-task:<task_id> -->' or switch Issue label to status:running).",
+    "For native PR review tasks (data.pr_number is set): clone/fetch the PR head locally, run all runnable tests (use unittest.mock / in-memory handlers if local sockets are restricted), and audit all 5 dimensions before concluding (state machine/retry/races, security/auth/env boundaries, cross-file call-chain callers, config/backwards-compat gaps, tests/docs) — do not stop early after 1-2 findings.",
+    "Severity calibration & native inline review: distinguish P0/P1 (merge blockers: data loss, security bypass, broken core flow — state realistic single-owner deployment trigger preconditions) vs P2 (should fix) vs Nit. Attach code-specific findings as native GitHub inline PR review comments (comments[] on exact file/line in Files changed) and keep the top-level review body concise (<=10 lines summary + verified/skipped tests + <!-- wagtail-task:<task_id> -->).",
     "For Issue tasks (data.issue_number is set): read all existing comments first, set status:running, post structured results back to the Issue, then set status:review (or status:blocked).",
     "Minimize token usage: prefer shell/python filtering over reading large files raw, and avoid opening a browser unless strictly required.",
     "If blocked or uncertain, report the blocker on the Issue/PR and stop instead of retrying blindly.",
@@ -96,9 +97,20 @@ class ExternalWorkerTools:
             out["mode"] = "webhook"
         elif worker == "dot":
             provider = out.get("provider", "").lower()
-            if provider == "resend" or (out.get("api_key") and out.get("from") and out.get("to") and not out.get("smtp_host")):
+            has_resend = bool(out.get("api_key", "").strip() and out.get("from", "").strip() and out.get("to", "").strip())
+            has_smtp = bool(
+                out.get("smtp_host", "").strip()
+                and out.get("username", "").strip()
+                and out.get("password", "").strip()
+                and out.get("to", "").strip()
+            )
+            if provider == "resend":
+                if not has_resend:
+                    return None
                 out["mode"] = "resend"
-            elif out.get("smtp_host") and out.get("username") and out.get("password") and out.get("to"):
+            elif has_resend and not out.get("smtp_host"):
+                out["mode"] = "resend"
+            elif has_smtp:
                 out["mode"] = "smtp"
             else:
                 return None
@@ -179,6 +191,8 @@ class ExternalWorkerTools:
         dispatch_repo: str,
         pr_number: int | None = None,
         issue_number: int | None = None,
+        task_id: str | None = None,
+        since_iso: str | None = None,
     ) -> str:
         w = (worker or "").strip().lower()
         if w not in VALID_WORKERS:
@@ -190,36 +204,66 @@ class ExternalWorkerTools:
         if num is None or int(num) <= 0:
             return "错误：必须提供 pr_number 或 issue_number。"
         num = int(num)
+        tid = (task_id or "").strip() or None
+        since = (since_iso or "").strip() or None
         logins = BOT_LOGINS.get(w, {w})
         signals: list[str] = []
+        hints: list[str] = []
         try:
             reactions = self._github_get_json(f"/repos/{repo}/issues/{num}/reactions?per_page=50")
             for item in reactions if isinstance(reactions, list) else []:
                 login = ((item.get("user") or {}).get("login") or "")
                 if login in logins and item.get("content") == "eyes":
-                    signals.append(f"reaction:eyes({login})")
+                    created = str(item.get("created_at") or "")
+                    if tid is not None:
+                        # On task_id-scoped probes, reaction alone cannot prove which round it belongs to
+                        if since and created >= since:
+                            signals.append(f"reaction:eyes({login}@{created})")
+                        else:
+                            hints.append(f"prior_reaction:eyes({login}@{created})")
+                    elif not since or created >= since:
+                        signals.append(f"reaction:eyes({login})")
 
             if pr_number is not None:
                 reviews = self._github_get_json(f"/repos/{repo}/pulls/{num}/reviews?per_page=30")
                 for rev in reviews if isinstance(reviews, list) else []:
                     login = ((rev.get("user") or {}).get("login") or "")
                     if login in logins:
+                        submitted = str(rev.get("submitted_at") or "")
+                        body = str(rev.get("body") or "")
+                        if tid and tid not in body:
+                            continue
+                        if since and submitted and submitted < since:
+                            continue
                         signals.append(f"pr_review:{rev.get('state', 'COMMENTED')}({login})")
                 comments = self._github_get_json(f"/repos/{repo}/issues/{num}/comments?per_page=30")
                 for c in comments if isinstance(comments, list) else []:
                     login = ((c.get("user") or {}).get("login") or "")
                     if login in logins:
+                        created = str(c.get("created_at") or "")
+                        body = str(c.get("body") or "")
+                        if tid and tid not in body:
+                            continue
+                        if since and created and created < since:
+                            continue
                         signals.append(f"pr_comment({login})")
             else:
                 issue = self._github_get_json(f"/repos/{repo}/issues/{num}")
                 labels = {lb.get("name", "") for lb in (issue.get("labels") or []) if isinstance(lb, dict)}
-                for st in ("status:running", "status:review", "status:done", "status:blocked"):
-                    if st in labels:
-                        signals.append(f"label:{st}")
+                if not tid and not since:
+                    for st in ("status:running", "status:review", "status:done", "status:blocked"):
+                        if st in labels:
+                            signals.append(f"label:{st}")
                 comments = self._github_get_json(f"/repos/{repo}/issues/{num}/comments?per_page=30")
                 for c in comments if isinstance(comments, list) else []:
                     login = ((c.get("user") or {}).get("login") or "")
                     if login in logins:
+                        created = str(c.get("created_at") or "")
+                        body = str(c.get("body") or "")
+                        if tid and tid not in body:
+                            continue
+                        if since and created and created < since:
+                            continue
                         signals.append(f"issue_comment({login})")
         except Exception as exc:
             return f"错误：检查 ACK 失败：{exc}"
@@ -230,7 +274,10 @@ class ExternalWorkerTools:
             "worker": w,
             "repo": repo,
             "target": f"PR #{num}" if pr_number is not None else f"Issue #{num}",
+            "task_id": tid,
+            "since_iso": since,
             "signals": signals,
+            "hints": hints,
         }, ensure_ascii=False)
 
     def propose_dispatch(
@@ -241,6 +288,7 @@ class ExternalWorkerTools:
         reason: str,
         pr_number: int | None = None,
         issue_number: int | None = None,
+        target_repo: str | None = None,
         task_type: str = "review",
     ) -> str:
         w = (worker or "").strip().lower()
@@ -252,6 +300,9 @@ class ExternalWorkerTools:
         repo = (dispatch_repo or "").strip()
         if "/" not in repo:
             return "错误：dispatch_repo 格式必须为 owner/repo。"
+        trepo = (target_repo or "").strip() or repo
+        if "/" not in trepo:
+            return "错误：target_repo 格式必须为 owner/repo。"
         if pr_number is None and issue_number is None:
             return "错误：必须指定 pr_number（原地 PR Review）或 issue_number（已有 Issue 编号）。"
         if pr_number is not None and issue_number is not None:
@@ -262,14 +313,16 @@ class ExternalWorkerTools:
 
         task_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         aid = f"wdisp-{uuid.uuid4().hex[:12]}"
-        target_label = f"PR #{int(pr_number)}" if pr_number is not None else f"Issue #{int(issue_number)}"
+        target_label = f"{trepo} PR #{int(pr_number)}" if pr_number is not None else f"{repo} Issue #{int(issue_number)}"
         params: dict[str, Any] = {
             "worker": w,
             "dispatch_repo": repo,
+            "target_repo": trepo,
             "pr_number": int(pr_number) if pr_number is not None else None,
             "issue_number": int(issue_number) if issue_number is not None else None,
             "task_type": (task_type or "review").strip(),
             "task_id": task_id,
+            "dispatched_at_iso": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "message": msg,
         }
         approval = {
@@ -278,13 +331,13 @@ class ExternalWorkerTools:
             "worker_id": f"external:{w}",
             "action": "worker_dispatch",
             "params": params,
-            "reason": (reason or "").strip() or f"派单给 {w} 处理 {repo} {target_label}",
+            "reason": (reason or "").strip() or f"派单给 {w} 处理 {target_label}",
         }
         self.pending_approvals.append(approval)
         return (
             f"已创建待确认外部派单申请（approval_id={aid}，尚未唤醒 {w}）：\n"
             f"- 目标 Worker: {w}（通道：{cfg['mode']}）\n"
-            f"- 目标对象: {repo} {target_label}\n"
+            f"- 目标对象: {target_label}\n"
             f"- Task ID: {task_id}\n"
             f"- 理由: {approval['reason']}\n"
             "请立即停止继续调用变更类工具，并向用户清晰列出上述派单信息，等待用户点击批准或回复 ok。"
@@ -297,6 +350,7 @@ class ExternalWorkerTools:
             return {"ok": False, "status": 0, "error": f"{w} credentials not configured"}
 
         repo = str(params["dispatch_repo"])
+        trepo = str(params.get("target_repo") or repo)
         pr_num = params.get("pr_number")
         issue_num = params.get("issue_number")
         task_id = str(params.get("task_id") or f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}")
@@ -309,15 +363,15 @@ class ExternalWorkerTools:
             "task_id": task_id,
             "dispatched_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
             "dispatch_repo": repo,
-            "target_repo": repo,
-            "repo": repo,
+            "target_repo": trepo,
+            "repo": trepo,
             "task_type": task_type,
             "action": "review_pr" if pr_num is not None else "issue_handoff",
             "constraints": DEFAULT_CONSTRAINTS,
         }
         if pr_num is not None:
             data["pr_number"] = int(pr_num)
-            data["pr_url"] = f"https://github.com/{repo}/pull/{int(pr_num)}"
+            data["pr_url"] = f"https://github.com/{trepo}/pull/{int(pr_num)}"
             data["review_mode"] = "native_pr"
         if issue_num is not None:
             data["issue_number"] = int(issue_num)
@@ -335,13 +389,13 @@ class ExternalWorkerTools:
             )
             return {"worker": w, "task_id": task_id, "transport": "webhook", **res}
 
-        # Dot doorbell (minimal anti-injection subject & body)
+        # Dot doorbell: include [t:<task_id>] in subject so Dot distinguishes re-reviews without reading email body
         if pr_num is not None:
-            subject = f"[wagtail:dot] PR #{int(pr_num)} ({repo})"
-            body_text = f"dispatch_repo: {repo}\npr_number: {int(pr_num)}\ntask_id: {task_id}\n"
+            subject = f"[wagtail:dot] PR #{int(pr_num)} ({trepo}) [t:{task_id}]"
+            body_text = f"dispatch_repo: {repo}\ntarget_repo: {trepo}\npr_number: {int(pr_num)}\ntask_id: {task_id}\n"
         else:
-            subject = f"[wagtail:dot] Issue #{int(issue_num)} ({repo})"
-            body_text = f"dispatch_repo: {repo}\nissue_number: {int(issue_num)}\ntask_id: {task_id}\n"
+            subject = f"[wagtail:dot] Issue #{int(issue_num)} ({repo}) [t:{task_id}]"
+            body_text = f"dispatch_repo: {repo}\ntarget_repo: {trepo}\nissue_number: {int(issue_num)}\ntask_id: {task_id}\n"
 
         if cfg["mode"] == "resend":
             to_list = [addr.strip() for addr in cfg["to"].split(",") if addr.strip()]
@@ -395,6 +449,8 @@ class ExternalWorkerTools:
                     "dispatch_repo": Parameter("GitHub repository in 'owner/repo' format, e.g. 'winddd666/wagtail'."),
                     "pr_number": Parameter("Pull Request number (for native PR review tasks).", kind="integer", required=False),
                     "issue_number": Parameter("Issue number (for Issue tasks).", kind="integer", required=False),
+                    "task_id": Parameter("Optional task_id to verify round-specific ACK/review instead of stale prior signals.", required=False),
+                    "since_iso": Parameter("Optional UTC ISO timestamp floor (e.g. '2026-12-07T04:00:00Z') to ignore older reactions/reviews.", required=False),
                 },
                 self.check_ack,
                 concurrency="shared",
@@ -404,11 +460,12 @@ class ExternalWorkerTools:
                 "Propose waking an external worker (qbot / dot) to review a PR or work on an existing Issue. Requires explicit owner approval before actually sending the trigger.",
                 {
                     "worker": Parameter("Target external worker: 'qbot' or 'dot'."),
-                    "dispatch_repo": Parameter("Target GitHub repository in 'owner/repo' format."),
+                    "dispatch_repo": Parameter("GitHub repository holding the dispatch Issue or PR in 'owner/repo' format."),
                     "message": Parameter("Clear task instruction for the worker."),
                     "reason": Parameter("Short Chinese reason shown to the owner on the approval card."),
                     "pr_number": Parameter("Pull Request number for native in-place PR review.", kind="integer", required=False),
                     "issue_number": Parameter("Existing Issue number for Issue handoff.", kind="integer", required=False),
+                    "target_repo": Parameter("Optional target code repo ('owner/repo') when different from dispatch_repo (e.g. forum Issue tracking code repo PR).", required=False),
                     "task_type": Parameter("Task type: review, coding, research, or ops (default review).", required=False),
                 },
                 self.propose_dispatch,

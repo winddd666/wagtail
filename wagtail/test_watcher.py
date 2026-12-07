@@ -976,6 +976,94 @@ class TestUnifiedWatcher(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_github_prs_retries_after_503_and_does_not_replay_old_reviews(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_state = {
+            "updated_at": "2026-12-07T01:00:00Z",
+            "fail_rev": False,
+            "reviews": [
+                {"id": 100, "state": "COMMENTED", "submitted_at": "2026-12-07T00:30:00Z", "user": {"login": "old"}, "body": "old rev"},
+            ],
+            "comments": [],
+        }
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            if "/pulls?" in url:
+                return 200, json.dumps([{
+                    "number": 4, "title": "Stage 2", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "1111111111"},
+                    "updated_at": pr_state["updated_at"], "html_url": "https://github.com/winddd666/wagtail/pull/4",
+                }])
+            if "/pulls/4/reviews" in url:
+                if pr_state["fail_rev"]:
+                    return 503, "Service Unavailable"
+                return 200, json.dumps(pr_state["reviews"])
+            return 200, json.dumps(pr_state["comments"])
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gh-503", kind="github_prs", name="PR 503",
+                    config={"repo": "winddd666/wagtail", "track_reviews": True},
+                    interval_s=60, cooldown_s=60, priority="normal",
+                )
+                # Baseline + 1 idle poll
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+
+                # New review arrives, updated_at advances, but reviews endpoint returns 503
+                pr_state["updated_at"] = "2026-12-07T02:00:00Z"
+                pr_state["reviews"].append({
+                    "id": 200, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-07T02:00:00Z",
+                    "user": {"login": "qbot-worker[bot]"}, "body": "Fix P1",
+                })
+                pr_state["fail_rev"] = True
+                r_503 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(r_503["immediate"], [])
+
+                # Next poll: reviews endpoint recovers, PR updated_at did NOT change -> must retry and emit ONLY new review #200 (never replay #100)
+                pr_state["fail_rev"] = False
+                r_rec = w.poll_due(force=True, now_ts=1300.0, now_dt=daytime)
+                self.assertEqual(len(r_rec["immediate"]), 1)
+                self.assertIn("qbot-worker[bot]", r_rec["immediate"][0]["title"])
+            finally:
+                st.close()
+
+    def test_script_probe_strips_secret_env_vars(self) -> None:
+        import os
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st)
+            wdir = pathlib.Path(td) / "watchers"
+            wdir.mkdir(parents=True, exist_ok=True)
+            (wdir / "env_check.py").write_text(
+                "import json, os\n"
+                "leaked = 'WAGTAIL_TEST_SECRET' in os.environ\n"
+                "print(json.dumps({'items': [{'id': 'e1', 'title': 'leaked=' + str(leaked)}]}))\n",
+                encoding="utf-8",
+            )
+            os.environ["WAGTAIL_TEST_SECRET"] = "top-secret-value"
+            try:
+                st.upsert_rule(rule_id="env-test", kind="script", name="Env", config={"script": "env_check.py"}, interval_s=60, cooldown_s=60)
+                # Baseline
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                # Mutate script id to verify output content
+                (wdir / "env_check.py").write_text(
+                    "import json, os\n"
+                    "leaked = 'WAGTAIL_TEST_SECRET' in os.environ\n"
+                    "print(json.dumps({'items': [{'id': 'e2', 'title': 'leaked=' + str(leaked)}]}))\n",
+                    encoding="utf-8",
+                )
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(len(r2["immediate"]), 1)
+                self.assertIn("leaked=False", r2["immediate"][0]["title"])
+            finally:
+                os.environ.pop("WAGTAIL_TEST_SECRET", None)
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

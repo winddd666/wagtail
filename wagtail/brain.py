@@ -341,8 +341,8 @@ class WagtailBrain:
                 final_text = (assistant_msg.get("content") or "").strip()
                 break
 
-            if mm_tools.pending_approvals:
-                # Defensive guard: do not run extra tools after an approval proposal is staged.
+            if mm_tools.pending_approvals or worker_tools.pending_approvals:
+                # Defensive guard: do not run extra tools after any approval proposal is staged.
                 final_text = (assistant_msg.get("content") or "").strip()
                 break
 
@@ -420,6 +420,9 @@ class WagtailBrain:
             final_text = "（已达到本轮工具调用上限，请缩小问题范围后重试。）"
 
         pending = all_pending[-1] if all_pending else None
+        if len(all_pending) > 1:
+            skipped_labels = ", ".join(f"{p.get('action')}({p.get('approval_id')})" for p in all_pending[:-1])
+            final_text = (final_text + f"\n\n（注：本轮仅保留最新待审批项，其余未入队项需单独申请：{skipped_labels}）").strip()
         if pending is not None and not final_text:
             final_text = (
                 f"已生成待确认操作（{pending['action']} @ {pending['worker_id']}），"
@@ -441,7 +444,7 @@ class WagtailBrain:
             model_calls=model_calls,
         )
 
-    def resolve_approval(self, session_id: str, approve: bool) -> BrainReply:
+    def resolve_approval(self, session_id: str, approve: bool, *, approval_id: str | None = None) -> BrainReply:
         state = self.sessions.load(session_id)
         sid = state["session_id"]
         pending = state.get("pending_approval")
@@ -454,11 +457,19 @@ class WagtailBrain:
                 model_calls=0,
             )
 
-        state["pending_approval"] = None
-        self.sessions.save(state)
         aid = pending["approval_id"]
+        if approval_id is not None and approval_id.strip() and approval_id.strip() != aid:
+            return BrainReply(
+                session_id=sid,
+                text=f"该审批按钮（{approval_id.strip()}）已过期，当前待确认项为 {aid}，请操作最新的审批卡片。",
+                pending_approval=pending,
+                tool_trace=[],
+                model_calls=0,
+            )
 
         if not approve:
+            state["pending_approval"] = None
+            self.sessions.save(state)
             if pending.get("kind") == "worker_dispatch":
                 msg = f"已取消外部派单申请：{pending['params'].get('worker')} → {pending['params'].get('dispatch_repo')}。"
             else:
@@ -481,8 +492,20 @@ class WagtailBrain:
             )
 
         if pending.get("kind") == "worker_dispatch":
-            wt = self._worker_tools_factory()
-            exec_res = wt.execute_dispatch(pending["params"])
+            try:
+                wt = self._worker_tools_factory()
+                exec_res = wt.execute_dispatch(pending["params"])
+            except Exception as exc:
+                # Keep pending_approval intact so the owner can retry or cancel cleanly
+                return BrainReply(
+                    session_id=sid,
+                    text=f"外部派单执行异常（审批仍保留，可重试或取消）：{exc}",
+                    pending_approval=pending,
+                    tool_trace=[],
+                    model_calls=0,
+                )
+            state["pending_approval"] = None
+            self.sessions.save(state)
             self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
             followup = (
                 "[系统已执行你刚才提议并经用户确认的外部 Worker 派单]\n"
@@ -493,6 +516,8 @@ class WagtailBrain:
             )
             return self.turn(sid, followup)
 
+        state["pending_approval"] = None
+        self.sessions.save(state)
         exec_res = self.hub.approve(aid, wait_s=12.0)
         self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
         followup = (

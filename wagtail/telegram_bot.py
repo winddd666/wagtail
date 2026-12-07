@@ -436,14 +436,16 @@ class WagtailTelegramBot:
         sid = self._session_id_for_chat(int(chat_id))
 
         if data.startswith("approve:"):
+            cb_aid = data[len("approve:"):].strip()
             self.api.answer_callback_query(cb_id, "已批准，正在执行…")
-            reply = self.brain.resolve_approval(sid, approve=True)
+            reply = self.brain.resolve_approval(sid, approve=True, approval_id=cb_aid or None)
             self._send_reply(int(chat_id), reply.text, pending_approval=reply.pending_approval)
             return True
         if data.startswith("reject:"):
+            cb_aid = data[len("reject:"):].strip()
             self.api.answer_callback_query(cb_id, "已取消操作")
-            reply = self.brain.resolve_approval(sid, approve=False)
-            self._send_reply(int(chat_id), reply.text)
+            reply = self.brain.resolve_approval(sid, approve=False, approval_id=cb_aid or None)
+            self._send_reply(int(chat_id), reply.text, pending_approval=reply.pending_approval)
             return True
         self.api.answer_callback_query(cb_id, "未知操作")
         return True

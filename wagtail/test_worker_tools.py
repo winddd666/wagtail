@@ -118,17 +118,70 @@ class TestExternalWorkerTools(unittest.TestCase):
                 self.assertIsNone(r2.pending_approval)
                 self.assertEqual(len(sent_posts), 1)
                 self.assertEqual(sent_posts[0][0], "https://api.resend.com/emails")
-                self.assertEqual(sent_posts[0][1]["subject"], "[wagtail:dot] PR #3 (winddd666/wagtail)")
+                self.assertTrue(sent_posts[0][1]["subject"].startswith("[wagtail:dot] PR #3 (winddd666/wagtail) [t:"))
 
-                # Verify reject does not call hub or send
+                # Verify stale approval_id is rejected without dropping current pending
                 step["n"] = 0
                 r3 = brain.turn("s-reject", "再派一次")
                 self.assertIsNotNone(r3.pending_approval)
-                r4 = brain.resolve_approval("s-reject", approve=False)
+                stale = brain.resolve_approval("s-reject", approve=True, approval_id="wdisp-stale-000")
+                self.assertIn("已过期", stale.text)
+                self.assertIsNotNone(stale.pending_approval)
+                self.assertEqual(len(sent_posts), 1)
+                # Real reject succeeds cleanly
+                r4 = brain.resolve_approval("s-reject", approve=False, approval_id=r3.pending_approval["approval_id"])
                 self.assertIn("已取消外部派单申请", r4.text)
                 self.assertEqual(len(sent_posts), 1)
             finally:
                 brain.close()
+
+    def test_round_specific_ack_cross_repo_and_incomplete_cfg_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            wdir = base / "workers"
+            wdir.mkdir(parents=True, exist_ok=True)
+            # Incomplete resend config must be rejected cleanly (never KeyError)
+            (wdir / "dot-mail.json").write_text(json.dumps({"provider": "resend"}), encoding="utf-8")
+            wt_bad = ExternalWorkerTools(base, config_dirs=[wdir])
+            listed = json.loads(wt_bad.list_workers_status())
+            dot_item = next(w for w in listed["workers"] if w["worker"] == "dot")
+            self.assertFalse(dot_item["configured"])
+
+            # Cross-repo target_repo separation
+            self._seed_configs(base)
+            sent_qbot = []
+            wt = ExternalWorkerTools(
+                base,
+                config_dirs=[wdir],
+                http_request=lambda m, u, h, b, t: (sent_qbot.append((u, json.loads(b.decode()))), (202, "{}"))[1],
+            )
+            wt.execute_dispatch({
+                "worker": "qbot",
+                "dispatch_repo": "winddd666/wagtail-forum",
+                "target_repo": "winddd666/wagtail",
+                "pr_number": 4,
+                "task_id": "t-round-2",
+                "message": "review",
+            })
+            d = sent_qbot[0][1]["data"]
+            self.assertEqual(d["dispatch_repo"], "winddd666/wagtail-forum")
+            self.assertEqual(d["target_repo"], "winddd666/wagtail")
+            self.assertEqual(d["pr_url"], "https://github.com/winddd666/wagtail/pull/4")
+
+            # Round-specific ACK ignores stale prior eyes/review
+            def fake_gh(m, u, h, b, t):
+                if "/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T01:00:00Z", "user": {"login": "dot-workerr[bot]"}}])
+                if "/reviews" in u:
+                    return 200, json.dumps([{"state": "COMMENTED", "submitted_at": "2026-12-07T01:05:00Z", "body": "<!-- wagtail-task:t-round-1 --> old", "user": {"login": "dot-workerr[bot]"}}])
+                return 200, "[]"
+
+            wt_ack = ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_gh)
+            r_old = json.loads(wt_ack.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-round-2", since_iso="2026-12-07T02:00:00Z"))
+            self.assertFalse(r_old["acked"])
+            self.assertTrue(r_old["hints"])
+            r_match = json.loads(wt_ack.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-round-1"))
+            self.assertTrue(r_match["acked"])
 
 
 if __name__ == "__main__":

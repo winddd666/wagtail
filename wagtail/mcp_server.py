@@ -1531,7 +1531,12 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 if auth_h.lower().startswith("bearer "):
                     provided_tok = auth_h[7:].strip()
             tok_ok = bool(expected_tok and provided_tok and hmac.compare_digest(expected_tok, provided_tok))
-            if not (self._is_local_internal_request() or tok_ok):
+            # If an ingest token is configured, require it unconditionally (prevents reverse-proxy loopback spoofing).
+            if expected_tok:
+                if not tok_ok:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "valid ingest token required"})
+                    return
+            elif not self._is_local_internal_request():
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "loopback or valid ingest token required"})
                 return
             if st.core_state_dir is None:

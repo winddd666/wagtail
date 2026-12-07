@@ -832,6 +832,9 @@ class UnifiedWatcher:
         prev = (rule.get("state") or {}).get("prs") if isinstance(rule.get("state"), dict) else None
         track_reviews = bool(cfg.get("track_reviews", True))
         if prev is None:
+            for info in current.values():
+                info["reviews_synced_at"] = info["updated_at"]
+                info["comments_synced_at"] = info["updated_at"]
             return {"prs": current}, []
 
         gh_headers = self._github_headers(cfg)
@@ -839,6 +842,8 @@ class UnifiedWatcher:
         for num, info in current.items():
             old = prev.get(num)
             if old is None:
+                info["reviews_synced_at"] = info["updated_at"]
+                info["comments_synced_at"] = info["updated_at"]
                 events.append(
                     {
                         "dedup_key": f"pr:{num}:open:{info['head_sha']}",
@@ -852,6 +857,10 @@ class UnifiedWatcher:
 
             seen_rev_ids = list(old.get("seen_review_ids") or [])
             seen_cmt_ids = list(old.get("seen_comment_ids") or [])
+            prev_rev_sync = str(old.get("reviews_synced_at") or old.get("updated_at") or "")
+            prev_cmt_sync = str(old.get("comments_synced_at") or old.get("updated_at") or "")
+            new_rev_sync = prev_rev_sync
+            new_cmt_sync = prev_cmt_sync
 
             if old.get("head_sha") != info["head_sha"] or old.get("draft") != info["draft"]:
                 note = "转为 Ready" if (old.get("draft") and not info["draft"]) else f"新提交 {info['head_sha']}"
@@ -865,8 +874,7 @@ class UnifiedWatcher:
                     }
                 )
 
-            if track_reviews and old.get("updated_at") != info["updated_at"]:
-                had_rev_baseline = "seen_review_ids" in old
+            if track_reviews and prev_rev_sync != info["updated_at"]:
                 st_r, body_r = self._http_get(
                     f"https://api.github.com/repos/{repo}/pulls/{num}/reviews?per_page=20",
                     gh_headers,
@@ -883,9 +891,8 @@ class UnifiedWatcher:
                                 continue
                             if rid not in prev_rev_set:
                                 seen_rev_ids.append(rid)
-                                if had_rev_baseline or (
-                                    str(rev.get("submitted_at") or "") > str(old.get("updated_at") or "")
-                                ):
+                                submitted = str(rev.get("submitted_at") or "")
+                                if not prev_rev_sync or not submitted or submitted > prev_rev_sync:
                                     author = str((rev.get("user") or {}).get("login") or "?")
                                     snippet = re.sub(r"\s+", " ", str(rev.get("body") or "")).strip()[:160]
                                     events.append(
@@ -903,7 +910,9 @@ class UnifiedWatcher:
                                             },
                                         }
                                     )
-                had_cmt_baseline = "seen_comment_ids" in old
+                        new_rev_sync = info["updated_at"]
+
+            if track_reviews and prev_cmt_sync != info["updated_at"]:
                 st_c, body_c = self._http_get(
                     f"https://api.github.com/repos/{repo}/issues/{num}/comments?per_page=20",
                     gh_headers,
@@ -919,9 +928,8 @@ class UnifiedWatcher:
                                 continue
                             if cid not in prev_cmt_set:
                                 seen_cmt_ids.append(cid)
-                                if had_cmt_baseline or (
-                                    str(cmt.get("created_at") or "") > str(old.get("updated_at") or "")
-                                ):
+                                created = str(cmt.get("created_at") or "")
+                                if not prev_cmt_sync or not created or created > prev_cmt_sync:
                                     author = str((cmt.get("user") or {}).get("login") or "?")
                                     snippet = re.sub(r"\s+", " ", str(cmt.get("body") or "")).strip()[:160]
                                     events.append(
@@ -938,9 +946,12 @@ class UnifiedWatcher:
                                             },
                                         }
                                     )
+                        new_cmt_sync = info["updated_at"]
 
             info["seen_review_ids"] = seen_rev_ids[-100:]
             info["seen_comment_ids"] = seen_cmt_ids[-100:]
+            info["reviews_synced_at"] = new_rev_sync
+            info["comments_synced_at"] = new_cmt_sync
 
         return {"prs": current}, events
 
@@ -1403,12 +1414,17 @@ class UnifiedWatcher:
 
         timeout_s = max(5, min(120, int(cfg.get("timeout_s") or 30)))
         cmd = [sys.executable, str(target)] if target.suffix == ".py" else [str(target)]
-        env = dict(os.environ)
+        # Minimal allowlisted env: never leak bot tokens / API keys into external probe scripts
+        safe_env_keys = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
+        extra_pass = {str(k).strip() for k in (cfg.get("pass_env") or []) if str(k).strip()}
+        env = {k: v for k, v in os.environ.items() if k in safe_env_keys or k in extra_pass}
         env["WAGTAIL_RULE_ID"] = rule["id"]
         env["WAGTAIL_RULE_CONFIG_JSON"] = json.dumps(cfg, ensure_ascii=False)
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout_s, env=env, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"script {script_name} exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
+        if len(proc.stdout.encode("utf-8")) > 1024 * 1024:
+            raise RuntimeError(f"script {script_name} stdout exceeded 1 MiB limit")
 
         data = json.loads(proc.stdout.strip() or "{}")
         if not isinstance(data, dict):
