@@ -82,8 +82,14 @@ def load_worker_config(worker: str, config_path: Path | None = None) -> dict[str
     if worker == "dot":
         provider = out.get("provider", "").lower()
         if provider == "resend" or (out.get("api_key") and out.get("from") and out.get("to") and not out.get("smtp_host")):
+            missing = [k for k in ("api_key", "from", "to") if not out.get(k)]
+            if missing:
+                raise ValueError(f"Invalid Resend config in {chosen}: missing required keys {missing}.")
             out["mode"] = "resend"
-        elif out.get("smtp_host") and out.get("username") and out.get("password") and out.get("to"):
+        elif provider == "smtp" or out.get("smtp_host"):
+            missing = [k for k in ("smtp_host", "username", "password", "to") if not out.get(k)]
+            if missing:
+                raise ValueError(f"Invalid SMTP config in {chosen}: missing required keys {missing}.")
             out["mode"] = "smtp"
     return out
 
@@ -235,10 +241,12 @@ def _build_dot_doorbell_content(payload: dict[str, Any]) -> tuple[str, str]:
     issue_num = payload["data"].get("issue_number")
     task_id = payload["data"]["task_id"]
     dispatch_repo = payload["data"].get("dispatch_repo") or DEFAULT_DISPATCH_REPO
+    target_repo = payload["data"].get("target_repo") or dispatch_repo
     if pr_num is not None:
-        subject = f"[wagtail:dot] PR #{pr_num} ({dispatch_repo}) [t:{task_id}]"
+        subject = f"[wagtail:dot] PR #{pr_num} ({target_repo}) [t:{task_id}]"
         body_lines = [
             f"dispatch_repo: {dispatch_repo}",
+            f"target_repo: {target_repo}",
             f"pr_number: {pr_num}",
             f"task_id: {task_id}",
         ]
@@ -485,8 +493,9 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.check_ack:
+        ack_repo = (args.target_repo or args.dispatch_repo) if args.pr is not None else args.dispatch_repo
         ack = check_worker_ack(
-            dispatch_repo=args.dispatch_repo,
+            dispatch_repo=ack_repo,
             worker=args.worker,
             issue_number=args.issue,
             pr_number=args.pr,
@@ -509,7 +518,8 @@ def main() -> int:
     issue_number = args.issue
     issue_url = f"https://github.com/{args.dispatch_repo}/issues/{issue_number}" if issue_number is not None else None
     pr_number = args.pr
-    pr_url = f"https://github.com/{args.dispatch_repo}/pull/{pr_number}" if pr_number is not None else None
+    pr_repo = args.target_repo or args.dispatch_repo
+    pr_url = f"https://github.com/{pr_repo}/pull/{pr_number}" if pr_number is not None else None
 
     if not args.dry_run:
         if args.create_issue:
@@ -539,7 +549,7 @@ def main() -> int:
                 comment=args.comment,
             )
         elif args.pr is not None and args.comment and not args.no_issue_update:
-            _run_gh(["pr", "comment", str(args.pr), "-R", args.dispatch_repo, "--body", args.comment])
+            _run_gh(["pr", "comment", str(args.pr), "-R", pr_repo, "--body", args.comment])
 
     payload = build_payload(
         worker=args.worker,

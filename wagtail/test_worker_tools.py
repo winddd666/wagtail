@@ -41,11 +41,11 @@ class TestExternalWorkerTools(unittest.TestCase):
             self._seed_configs(base)
 
             def fake_http(method, url, headers, body, timeout):
-                if url.endswith("/issues/3/reactions?per_page=50"):
+                if url.endswith("/issues/3/reactions?per_page=100"):
                     return 200, json.dumps([{"content": "eyes", "user": {"login": "dot-workerr[bot]"}}])
-                if url.endswith("/pulls/3/reviews?per_page=30"):
+                if url.endswith("/pulls/3/reviews?per_page=100"):
                     return 200, json.dumps([{"state": "COMMENTED", "user": {"login": "dot-workerr[bot]"}}])
-                if url.endswith("/issues/3/comments?per_page=30"):
+                if url.endswith("/issues/3/comments?per_page=100"):
                     return 200, "[]"
                 raise AssertionError(url)
 
@@ -182,6 +182,108 @@ class TestExternalWorkerTools(unittest.TestCase):
             self.assertTrue(r_old["hints"])
             r_match = json.loads(wt_ack.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-round-1"))
             self.assertTrue(r_match["acked"])
+
+            # First-round task_id-only check with fresh eyes & no prior review counts as ACK
+            def fake_gh_first_round(m, u, h, b, t):
+                if "/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T01:00:00Z", "user": {"login": "dot-workerr[bot]"}}])
+                return 200, "[]"
+
+            wt_first = ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_gh_first_round)
+            r_first = json.loads(wt_first.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-first"))
+            self.assertTrue(r_first["acked"])
+
+            # Re-review task_id-only check when prior review exists must NOT accept stale eyes
+            r_stale_rerev = json.loads(wt_ack.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-round-2"))
+            self.assertFalse(r_stale_rerev["acked"])
+
+    def test_resolve_approval_preserves_pending_on_http_failure_and_partial_multi_worker_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self._seed_configs(base)
+            fail_dot = {"fail": True}
+            calls: list[str] = []
+
+            def fake_http(method, url, headers, body, timeout):
+                if "resend.com" in url:
+                    calls.append("dot")
+                    if fail_dot["fail"]:
+                        return 502, '{"error":"upstream timeout"}'
+                    return 200, '{"id":"em_ok"}'
+                calls.append("qbot")
+                return 202, '{"ok":true}'
+
+            brain = WagtailBrain(
+                hub=_DummyHub(),  # type: ignore[arg-type]
+                state_dir=base,
+                chat_fn=lambda m, tools=None: {"role": "assistant", "content": "派单已完成。"},
+                worker_tools_factory=lambda: ExternalWorkerTools(base, config_dirs=[base / "workers"], http_request=fake_http),
+            )
+            try:
+                # Multi-worker approval: qbot succeeds, dot fails -> must keep ONLY dot for retry
+                st = brain.sessions.load("s-multi")
+                st["pending_approval"] = {
+                    "approval_id": "wdisp-multi-1",
+                    "kind": "worker_dispatch",
+                    "worker_id": "external:qbot,dot",
+                    "action": "worker_dispatch",
+                    "params": {
+                        "worker": "qbot",
+                        "workers": ["qbot", "dot"],
+                        "dispatch_repo": "winddd666/wagtail",
+                        "target_repo": "winddd666/wagtail",
+                        "pr_number": 4,
+                        "task_type": "review",
+                        "message": "blind review",
+                    },
+                    "reason": "auto confirm",
+                }
+                brain.sessions.save(st)
+
+                r1 = brain.resolve_approval("s-multi", approve=True, approval_id="wdisp-multi-1")
+                self.assertIn("失败", r1.text)
+                self.assertIsNotNone(r1.pending_approval)
+                self.assertEqual(r1.pending_approval["params"]["workers"], ["dot"])
+                self.assertEqual(calls, ["qbot", "dot"])
+
+                # Retry after dot recovers -> only dot is dispatched (qbot NOT duplicated)
+                fail_dot["fail"] = False
+                r2 = brain.resolve_approval("s-multi", approve=True, approval_id="wdisp-multi-1")
+                self.assertIsNone(r2.pending_approval)
+                self.assertEqual(calls, ["qbot", "dot", "dot"])
+            finally:
+                brain.close()
+
+    def test_dispatch_worker_cli_cross_repo_dot_subject(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "dispatch_worker_mod",
+            Path(__file__).resolve().parent.parent / "scripts" / "dispatch_worker.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        payload = mod.build_payload(
+            event="wagtail.task",
+            message="review",
+            worker="dot",
+            task_id="t-xrepo",
+            dispatch_repo="org/forum-repo",
+            target_repo="org/code-repo",
+            pr_number=7,
+            issue_number=None,
+            issue_url=None,
+            pr_url="https://github.com/org/code-repo/pull/7",
+            action="review_pr",
+            task_type="review",
+            callback_url=None,
+            extra_data={},
+        )
+        self.assertEqual(payload["data"]["dispatch_repo"], "org/forum-repo")
+        self.assertEqual(payload["data"]["target_repo"], "org/code-repo")
+        subject, body_text = mod._build_dot_doorbell_content(payload)
+        self.assertEqual(subject, "[wagtail:dot] PR #7 (org/code-repo) [t:t-xrepo]")
+        self.assertIn("target_repo: org/code-repo", body_text)
 
 
 if __name__ == "__main__":

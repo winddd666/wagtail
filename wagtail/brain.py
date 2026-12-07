@@ -196,7 +196,7 @@ class WagtailBrain:
             "收到一条经防抖确认的运维事件：\n"
             f"{raw}\n\n"
             "请你作为一级运维执行严格只读排查：\n"
-            "1. 调用 list_workers / host_metrics / remote_job_status / remote_job_logs（仅限只读工具，严禁直接修改生产状态）；\n"
+            "1. 先调用 list_workers 确认实时状态；若目标节点已显示 online=false，不要再向该离线节点调用 host_metrics/remote_job_status（避免等待超时），直接基于 list_workers 与在线节点信息汇总；仅限只读工具，严禁直接修改生产状态；\n"
             "2. 给出 3 行以内的初步根因、关键证据与建议的下一步动作（若需变更只给建议，不擅自执行）。"
         )
         try:
@@ -471,7 +471,9 @@ class WagtailBrain:
             state["pending_approval"] = None
             self.sessions.save(state)
             if pending.get("kind") == "worker_dispatch":
-                msg = f"已取消外部派单申请：{pending['params'].get('worker')} → {pending['params'].get('dispatch_repo')}。"
+                p = pending.get("params") or {}
+                w_label = ", ".join(p["workers"]) if isinstance(p.get("workers"), list) and p.get("workers") else str(p.get("worker") or "?")
+                msg = f"已取消外部派单申请：{w_label} → {p.get('dispatch_repo')}。"
             else:
                 try:
                     self.hub.reject(aid)
@@ -492,11 +494,13 @@ class WagtailBrain:
             )
 
         if pending.get("kind") == "worker_dispatch":
+            p = dict(pending.get("params") or {})
+            raw_workers = p.get("workers")
+            is_multi = isinstance(raw_workers, list) and len(raw_workers) > 0
+            workers_to_run = [str(w).strip().lower() for w in raw_workers if str(w).strip()] if is_multi else [str(p.get("worker") or "").strip().lower()]
             try:
                 wt = self._worker_tools_factory()
-                exec_res = wt.execute_dispatch(pending["params"])
             except Exception as exc:
-                # Keep pending_approval intact so the owner can retry or cancel cleanly
                 return BrainReply(
                     session_id=sid,
                     text=f"外部派单执行异常（审批仍保留，可重试或取消）：{exc}",
@@ -504,21 +508,73 @@ class WagtailBrain:
                     tool_trace=[],
                     model_calls=0,
                 )
+
+            ok_results: list[dict[str, Any]] = []
+            failed_workers: list[str] = []
+            failed_details: list[str] = []
+            for w in workers_to_run:
+                call_params = dict(p)
+                call_params["worker"] = w
+                if is_multi and len(workers_to_run) > 1:
+                    call_params.pop("task_id", None)
+                try:
+                    exec_res = wt.execute_dispatch(call_params)
+                except Exception as exc:
+                    failed_workers.append(w)
+                    failed_details.append(f"{w}: {exc}")
+                    continue
+                if not exec_res.get("ok"):
+                    err_detail = str(exec_res.get("error") or exec_res.get("body") or f"HTTP {exec_res.get('status')}")[:240]
+                    failed_workers.append(w)
+                    failed_details.append(f"{w}: {err_detail}")
+                else:
+                    ok_results.append(exec_res)
+
+            if failed_workers:
+                if is_multi:
+                    pending["params"]["workers"] = list(failed_workers)
+                    pending["params"]["worker"] = failed_workers[0]
+                    pending["worker_id"] = f"external:{','.join(failed_workers)}"
+                    state["pending_approval"] = pending
+                    self.sessions.save(state)
+                ok_prefix = (
+                    f"部分外部派单已成功（{', '.join(r.get('worker', '?') for r in ok_results)}），"
+                    if ok_results
+                    else ""
+                )
+                return BrainReply(
+                    session_id=sid,
+                    text=f"{ok_prefix}外部派单唤醒失败（审批仍保留失败项，可重试或取消）：{'; '.join(failed_details)}",
+                    pending_approval=pending,
+                    tool_trace=[],
+                    model_calls=0,
+                )
+
             state["pending_approval"] = None
             self.sessions.save(state)
-            self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
+            res_payload: Any = ok_results[0] if (not is_multi and len(ok_results) == 1) else ok_results
+            self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": res_payload})
             followup = (
                 "[系统已执行你刚才提议并经用户确认的外部 Worker 派单]\n"
-                f"目标 Worker：{pending['params'].get('worker')}\n"
+                f"目标 Worker：{', '.join(workers_to_run)}\n"
                 f"派单参数：{json.dumps(pending['params'], ensure_ascii=False)}\n"
-                f"实际唤醒返回：{json.dumps(exec_res, ensure_ascii=False)}\n"
+                f"实际唤醒返回：{json.dumps(res_payload, ensure_ascii=False)}\n"
                 "请向用户简明汇报实际唤醒结果（如状态码、task_id、以及几分钟后可用 worker_check_ack 检查 ACK）。"
             )
             return self.turn(sid, followup)
 
+        try:
+            exec_res = self.hub.approve(aid, wait_s=12.0)
+        except Exception as exc:
+            return BrainReply(
+                session_id=sid,
+                text=f"远程操作审批执行异常（审批仍保留，可重试或取消）：{exc}",
+                pending_approval=pending,
+                tool_trace=[],
+                model_calls=0,
+            )
         state["pending_approval"] = None
         self.sessions.save(state)
-        exec_res = self.hub.approve(aid, wait_s=12.0)
         self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "result": exec_res})
         followup = (
             "[系统已执行你刚才提议并经用户确认的远程操作]\n"

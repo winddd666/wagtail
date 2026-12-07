@@ -1064,6 +1064,246 @@ class TestUnifiedWatcher(unittest.TestCase):
                 os.environ.pop("WAGTAIL_TEST_SECRET", None)
                 st.close()
 
+    def test_github_prs_auto_dispatch_granularity_dedup_and_daily_cap(self) -> None:
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_list: list[dict] = []
+        comments_map: dict[int, list[dict]] = {}
+        reviews_map: dict[int, list[dict]] = {}
+
+        def fake_http(url: str, headers=None, timeout=15.0):
+            if "/pulls?" in url:
+                return 200, json.dumps(pr_list)
+            for num, cmts in comments_map.items():
+                if f"/issues/{num}/comments" in url:
+                    return 200, json.dumps(cmts)
+            for num, revs in reviews_map.items():
+                if f"/pulls/{num}/reviews" in url:
+                    return 200, json.dumps(revs)
+            return 200, "[]"
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_http)
+            try:
+                st.upsert_rule(
+                    rule_id="gh-auto",
+                    kind="github_prs",
+                    name="PR Auto",
+                    config={
+                        "repo": "winddd666/wagtail",
+                        "track_reviews": True,
+                        "auto_dispatch": {
+                            "workers": ["qbot", "dot"],
+                            "on_events": ["pr_open", "pr_ready", "pr_review_cmd"],
+                            "mode": "auto",
+                            "max_daily": 2,
+                            "command_authors": ["winddd666"],
+                        },
+                    },
+                    interval_s=60,
+                    cooldown_s=0,
+                    priority="normal",
+                )
+                # Baseline empty
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+
+                # 1. Draft PR opens -> pr_open_draft -> must NOT trigger auto_dispatch
+                pr_list.append({
+                    "number": 10, "title": "Draft feat", "draft": True,
+                    "user": {"login": "winddd666"}, "head": {"sha": "aaaaaaaaaa"},
+                    "updated_at": "2026-12-07T01:00:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/10",
+                })
+                r_draft = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_draft["immediate"], now_dt=daytime), [])
+
+                # 2. Ordinary commit while draft -> pr_update -> must NOT trigger
+                pr_list[0]["head"] = {"sha": "bbbbbbbbbb"}
+                pr_list[0]["updated_at"] = "2026-12-07T01:10:00Z"
+                r_upd = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_upd["immediate"], now_dt=daytime), [])
+
+                # 3. Draft -> Ready -> pr_ready -> triggers both qbot & dot (daily count 1/2)
+                pr_list[0]["draft"] = False
+                pr_list[0]["updated_at"] = "2026-12-07T01:20:00Z"
+                r_ready = w.poll_due(force=True, now_ts=1300.0, now_dt=daytime)
+                plans_ready = w.plan_auto_dispatches(r_ready["immediate"], now_dt=daytime)
+                self.assertEqual(len(plans_ready), 1)
+                self.assertEqual(plans_ready[0]["workers"], ["qbot", "dot"])
+                self.assertEqual(plans_ready[0]["event_type"], "pr_ready")
+                # Persist dedup + daily count as executor would
+                for wk in plans_ready[0]["workers"]:
+                    st.set_meta(f"auto_disp:gh-auto:{plans_ready[0]['dedup_scope']}:{wk}", "t1")
+                st.set_meta(plans_ready[0]["day_meta_key"], "1")
+                # Re-evaluating same event is deduped
+                self.assertEqual(w.plan_auto_dispatches(r_ready["immediate"], now_dt=daytime), [])
+
+                # 4. Non-owner /review comment + bot review -> must NOT trigger
+                pr_list[0]["updated_at"] = "2026-12-07T01:30:00Z"
+                comments_map[10] = [
+                    {"id": 501, "created_at": "2026-12-07T01:30:00Z", "user": {"login": "stranger"}, "body": "/review"},
+                ]
+                reviews_map[10] = [
+                    {"id": 601, "state": "COMMENTED", "submitted_at": "2026-12-07T01:30:00Z", "user": {"login": "qbot-worker[bot]"}, "body": "LGTM"},
+                ]
+                r_noise = w.poll_due(force=True, now_ts=1400.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_noise["immediate"], now_dt=daytime), [])
+
+                # 5. Owner /review qbot -> triggers ONLY qbot (daily count 2/2)
+                pr_list[0]["updated_at"] = "2026-12-07T01:40:00Z"
+                comments_map[10].append(
+                    {"id": 502, "created_at": "2026-12-07T01:40:00Z", "user": {"login": "winddd666"}, "body": "/review qbot"},
+                )
+                r_cmd = w.poll_due(force=True, now_ts=1500.0, now_dt=daytime)
+                plans_cmd = w.plan_auto_dispatches(r_cmd["immediate"], now_dt=daytime)
+                self.assertEqual(len(plans_cmd), 1)
+                self.assertEqual(plans_cmd[0]["workers"], ["qbot"])
+                self.assertEqual(plans_cmd[0]["event_type"], "pr_review_cmd")
+                st.set_meta(plans_cmd[0]["day_meta_key"], "2")
+
+                # 6. Next owner /review exceeds max_daily=2 -> blocked by daily budget
+                pr_list[0]["updated_at"] = "2026-12-07T01:50:00Z"
+                comments_map[10].append(
+                    {"id": 503, "created_at": "2026-12-07T01:50:00Z", "user": {"login": "winddd666"}, "body": "/review"},
+                )
+                r_cap = w.poll_due(force=True, now_ts=1600.0, now_dt=daytime)
+                self.assertEqual(w.plan_auto_dispatches(r_cap["immediate"], now_dt=daytime), [])
+            finally:
+                st.close()
+
+    def test_telegram_bot_tick_watcher_auto_dispatch_auto_and_confirm_modes(self) -> None:
+        from .worker_tools import ExternalWorkerTools
+
+        daytime = dt.datetime(2026, 12, 7, 14, 0, tzinfo=SH_TZ)
+        pr_list: list[dict] = []
+        dispatched_calls: list[tuple[str, dict]] = []
+
+        def fake_gh(url: str, headers=None, timeout=15.0):
+            if "/pulls?" in url:
+                return 200, json.dumps(pr_list)
+            return 200, "[]"
+
+        def fake_worker_http(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8"))
+            dispatched_calls.append((url, payload))
+            return 202, '{"ok":true}'
+
+        class _FakeTG:
+            def __init__(self) -> None:
+                self.sent: list[tuple[int, str, dict | None]] = []
+                self.cb_acks: list[str] = []
+
+            def send_message(self, chat_id: int, text: str, reply_markup=None, parse_mode=None):
+                self.sent.append((chat_id, text, reply_markup))
+                return {"message_id": len(self.sent)}
+
+            def answer_callback_query(self, cb_id: str, text: str = ""):
+                self.cb_acks.append(text)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            wdir = base / "workers"
+            wdir.mkdir(parents=True, exist_ok=True)
+            (wdir / "qbot-webhook.json").write_text(json.dumps({"url": "https://qbot.local/hook", "token": "tok"}), encoding="utf-8")
+            (wdir / "dot-mail.json").write_text(
+                json.dumps({"provider": "resend", "api_key": "re_test", "from": "bot@example.com", "to": "dot@example.com"}),
+                encoding="utf-8",
+            )
+            brain = WagtailBrain(
+                hub=_FakeHub([]),  # type: ignore[arg-type]
+                state_dir=base,
+                chat_fn=lambda m, tools=None: {"role": "assistant", "content": "已派发。"},
+                worker_tools_factory=lambda: ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_worker_http),
+            )
+            brain.watcher._http_get = fake_gh  # type: ignore[assignment]
+            api = _FakeTG()
+            bot = WagtailTelegramBot(
+                api, brain, allowed_user_ids={1001}, notify_chat_ids={1001},
+                enable_watcher=True, polish_notifications=False,
+            )  # type: ignore[arg-type]
+            try:
+                brain.watcher.mark_brief_sent("morning", "2026-12-07")
+                brain.watcher.mark_brief_sent("midday", "2026-12-07")
+                brain.watch_store.upsert_rule(
+                    rule_id="gh-auto-live",
+                    kind="github_prs",
+                    name="Wagtail PRs",
+                    config={
+                        "repo": "winddd666/wagtail",
+                        "auto_dispatch": {
+                            "workers": ["qbot", "dot"],
+                            "on_events": ["pr_open", "pr_ready", "pr_review_cmd"],
+                            "mode": "auto",
+                            "max_daily": 4,
+                        },
+                    },
+                    interval_s=60,
+                    cooldown_s=600,
+                    priority="normal",
+                )
+                # Baseline
+                bot.tick_watcher(now_ts=1000.0, now_dt=daytime)
+                # PR #11 opens -> triggers auto dispatch to both qbot and dot
+                pr_list.append({
+                    "number": 11, "title": "Auto feat", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "1111111111"},
+                    "updated_at": "2026-12-07T02:00:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/11",
+                })
+                t1 = bot.tick_watcher(now_ts=1100.0, now_dt=daytime)
+                self.assertEqual(t1["auto_dispatched"], 1)
+                self.assertEqual(len(dispatched_calls), 2)
+                self.assertTrue(any("自动派发审查" in m[1] for m in api.sent))
+
+                # Second PR #12 opens DURING cooldown (queued_digest, not immediate) -> still auto-dispatches!
+                pr_list.append({
+                    "number": 12, "title": "Second PR in cooldown", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "2222222222"},
+                    "updated_at": "2026-12-07T02:02:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/12",
+                })
+                t2 = bot.tick_watcher(now_ts=1200.0, now_dt=daytime)
+                self.assertEqual(t2["auto_dispatched"], 1)
+                self.assertEqual(len(dispatched_calls), 4)
+
+                # Switch rule to confirm mode & open PR #13 -> stages approval card, no dispatch until button clicked
+                brain.watch_store.upsert_rule(
+                    rule_id="gh-auto-live",
+                    kind="github_prs",
+                    name="Wagtail PRs",
+                    config={
+                        "repo": "winddd666/wagtail",
+                        "auto_dispatch": {
+                            "workers": ["qbot", "dot"],
+                            "on_events": ["pr_open"],
+                            "mode": "confirm",
+                            "max_daily": 4,
+                        },
+                    },
+                    interval_s=60,
+                    cooldown_s=0,
+                    priority="normal",
+                )
+                pr_list.append({
+                    "number": 13, "title": "Confirm PR", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "3333333333"},
+                    "updated_at": "2026-12-07T02:05:00Z", "html_url": "https://github.com/winddd666/wagtail/pull/13",
+                })
+                t3 = bot.tick_watcher(now_ts=1300.0, now_dt=daytime)
+                self.assertEqual(t3["auto_dispatched"], 1)
+                self.assertEqual(len(dispatched_calls), 4)  # Still 4 before approval!
+                card = next(m for m in api.sent if m[2] is not None)
+                cb_data = card[2]["inline_keyboard"][0][0]["callback_data"]
+                self.assertTrue(cb_data.startswith("approve:wdisp-"))
+                bot.handle_update({
+                    "callback_query": {
+                        "id": "cb-confirm-1",
+                        "from": {"id": 1001},
+                        "data": cb_data,
+                        "message": {"chat": {"id": 1001}},
+                    }
+                })
+                self.assertEqual(len(dispatched_calls), 6)
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

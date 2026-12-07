@@ -377,8 +377,13 @@ class WatchStore:
                     ),
                 )
             else:
-                # Reset baseline if config changed meaningfully
-                reset_state = existing["config_json"] != cfg_json
+                # Reset baseline only if source-scanning config changed (editing auto_dispatch hook alone preserves state)
+                try:
+                    old_cfg_cmp = {k: v for k, v in json.loads(existing["config_json"]).items() if k != "auto_dispatch"}
+                except Exception:
+                    old_cfg_cmp = None
+                new_cfg_cmp = {k: v for k, v in config.items() if k != "auto_dispatch"}
+                reset_state = old_cfg_cmp != new_cfg_cmp
                 if reset_state:
                     self._conn.execute(
                         """
@@ -397,12 +402,12 @@ class WatchStore:
                     self._conn.execute(
                         """
                         UPDATE watch_rules
-                        SET kind=?, name=?, interval_s=?, cooldown_s=?, priority=?, enabled=?,
+                        SET kind=?, name=?, config_json=?, interval_s=?, cooldown_s=?, priority=?, enabled=?,
                             confirm_failures=?, investigate_on_alert=?, updated_at=?
                         WHERE id=?
                         """,
                         (
-                            kind, name.strip() or rid, interval_val, cooldown_val,
+                            kind, name.strip() or rid, cfg_json, interval_val, cooldown_val,
                             priority, int(enabled), confirm_val, investigate_val, now_iso, rid,
                         ),
                     )
@@ -623,17 +628,19 @@ class WatchStore:
         src_clean = _clean_rule_id(source or "external")
         rule_id = f"ingest-{src_clean}"
         prio = priority if priority in VALID_PRIORITIES else "normal"
-        if self.get_rule(rule_id) is None:
-            self.upsert_rule(
-                rule_id=rule_id,
-                kind="script",
-                name=f"外部推入: {src_clean}",
-                config={"passive_ingest": True, "source": src_clean},
-                interval_s=86400,
-                cooldown_s=300,
-                priority=prio,
-                enabled=False,
+        now_iso = _iso_utc()
+        cfg_json = json.dumps({"passive_ingest": True, "source": src_clean}, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO watch_rules
+                (id, kind, name, config_json, interval_s, cooldown_s, priority, enabled,
+                 confirm_failures, investigate_on_alert, created_at, updated_at)
+                VALUES (?, 'script', ?, ?, 86400, 300, ?, 0, 1, 0, ?, ?)
+                """,
+                (rule_id, f"外部推入: {src_clean}", cfg_json, prio, now_iso, now_iso),
             )
+            self._conn.commit()
         clean_title = (title or "").strip()[:240]
         if not clean_title:
             raise ValueError("title is required")
@@ -844,13 +851,14 @@ class UnifiedWatcher:
             if old is None:
                 info["reviews_synced_at"] = info["updated_at"]
                 info["comments_synced_at"] = info["updated_at"]
+                ev_type = "pr_open_draft" if info["draft"] else "pr_open"
                 events.append(
                     {
                         "dedup_key": f"pr:{num}:open:{info['head_sha']}",
                         "title": f"[{repo}] 新 PR #{num} ({info['author']})",
                         "summary": info["title"],
                         "url": info["url"],
-                        "payload": {"repo": repo, "pr_number": int(num), **info},
+                        "payload": {"event_type": ev_type, "repo": repo, "pr_number": int(num), **info},
                     }
                 )
                 continue
@@ -863,20 +871,26 @@ class UnifiedWatcher:
             new_cmt_sync = prev_cmt_sync
 
             if old.get("head_sha") != info["head_sha"] or old.get("draft") != info["draft"]:
-                note = "转为 Ready" if (old.get("draft") and not info["draft"]) else f"新提交 {info['head_sha']}"
+                became_ready = bool(old.get("draft") and not info["draft"])
+                note = "转为 Ready" if became_ready else f"新提交 {info['head_sha']}"
                 events.append(
                     {
                         "dedup_key": f"pr:{num}:upd:{info['head_sha']}:{info['draft']}",
                         "title": f"[{repo}] PR #{num} 更新",
                         "summary": f"{info['title']}（{note}）",
                         "url": info["url"],
-                        "payload": {"repo": repo, "pr_number": int(num), **info},
+                        "payload": {
+                            "event_type": "pr_ready" if became_ready else "pr_update",
+                            "repo": repo,
+                            "pr_number": int(num),
+                            **info,
+                        },
                     }
                 )
 
             if track_reviews and prev_rev_sync != info["updated_at"]:
                 st_r, body_r = self._http_get(
-                    f"https://api.github.com/repos/{repo}/pulls/{num}/reviews?per_page=20",
+                    f"https://api.github.com/repos/{repo}/pulls/{num}/reviews?per_page=100",
                     gh_headers,
                     15.0,
                 )
@@ -902,6 +916,7 @@ class UnifiedWatcher:
                                             "summary": snippet or f"{info['title']}（状态：{rstate}）",
                                             "url": str(rev.get("html_url") or info["url"]),
                                             "payload": {
+                                                "event_type": "pr_review",
                                                 "repo": repo,
                                                 "pr_number": int(num),
                                                 "review_id": rid,
@@ -914,7 +929,7 @@ class UnifiedWatcher:
 
             if track_reviews and prev_cmt_sync != info["updated_at"]:
                 st_c, body_c = self._http_get(
-                    f"https://api.github.com/repos/{repo}/issues/{num}/comments?per_page=20",
+                    f"https://api.github.com/repos/{repo}/issues/{num}/comments?per_page=100",
                     gh_headers,
                     15.0,
                 )
@@ -922,6 +937,15 @@ class UnifiedWatcher:
                     cmts = json.loads(body_c)
                     if isinstance(cmts, list):
                         prev_cmt_set = set(seen_cmt_ids)
+                        cmd_authors = {
+                            str(a).strip().lower()
+                            for a in (
+                                cfg.get("command_authors")
+                                or (cfg.get("auto_dispatch") or {}).get("command_authors")
+                                or [repo.split("/")[0]]
+                            )
+                            if str(a).strip()
+                        }
                         for cmt in cmts:
                             cid = str(cmt.get("id") or "")
                             if not cid:
@@ -931,18 +955,33 @@ class UnifiedWatcher:
                                 created = str(cmt.get("created_at") or "")
                                 if not prev_cmt_sync or not created or created > prev_cmt_sync:
                                     author = str((cmt.get("user") or {}).get("login") or "?")
-                                    snippet = re.sub(r"\s+", " ", str(cmt.get("body") or "")).strip()[:160]
+                                    raw_body = str(cmt.get("body") or "").strip()
+                                    snippet = re.sub(r"\s+", " ", raw_body).strip()[:160]
+                                    # Check for owner /review [qbot|dot|all] trigger command
+                                    ev_type = "pr_comment"
+                                    req_workers: list[str] = []
+                                    first_line = raw_body.splitlines()[0].strip().lower() if raw_body else ""
+                                    if author.lower() in cmd_authors and re.match(r"^/review(?:\s|$)", first_line):
+                                        ev_type = "pr_review_cmd"
+                                        tokens = first_line.split()[1:]
+                                        if not tokens or "all" in tokens or "both" in tokens:
+                                            req_workers = ["qbot", "dot"]
+                                        else:
+                                            req_workers = [t for t in tokens if t in ("qbot", "dot")]
                                     events.append(
                                         {
                                             "dedup_key": f"pr:{num}:cmt:{cid}",
-                                            "title": f"[{repo}] PR #{num} 新评论 ({author})",
+                                            "title": f"[{repo}] PR #{num} {'复审指令' if ev_type == 'pr_review_cmd' else '新评论'} ({author})",
                                             "summary": snippet or info["title"],
                                             "url": str(cmt.get("html_url") or info["url"]),
                                             "payload": {
+                                                "event_type": ev_type,
                                                 "repo": repo,
                                                 "pr_number": int(num),
+                                                "head_sha": info["head_sha"],
                                                 "comment_id": cid,
                                                 "author": author,
+                                                "requested_workers": req_workers,
                                             },
                                         }
                                     )
@@ -1744,6 +1783,109 @@ class UnifiedWatcher:
                 line += f"\n{ev['url']}"
             lines.append(line)
         return "\n\n".join(lines)
+
+    _BOT_LOOP_AUTHORS = frozenset({"qbot-worker", "qbot-worker[bot]", "dot-workerr", "dot-workerr[bot]"})
+
+    def plan_auto_dispatches(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        now_dt: dt.datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Evaluate captured events against each rule's optional `auto_dispatch` hook with idempotency & daily cap."""
+        if not events:
+            return []
+        tz = ZoneInfo(self.tz_name)
+        today = (now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)).strftime("%Y-%m-%d")
+        plans: list[dict[str, Any]] = []
+        rule_cache: dict[str, dict[str, Any] | None] = {}
+        day_counts: dict[str, int] = {}
+
+        for ev in events:
+            rid = str(ev.get("rule_id") or "")
+            if not rid:
+                continue
+            if rid not in rule_cache:
+                rule_cache[rid] = self.store.get_rule(rid)
+            rule = rule_cache[rid]
+            if not rule:
+                continue
+            ad = (rule.get("config") or {}).get("auto_dispatch")
+            if not isinstance(ad, dict) or not ad.get("workers"):
+                continue
+
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            ev_type = str(payload.get("event_type") or payload.get("source_kind") or "event")
+            # Hard loop guard: never auto-dispatch on review/comment chatter
+            if ev_type in ("pr_review", "pr_comment", "pr_open_draft"):
+                continue
+            on_events = [str(x) for x in (ad.get("on_events") or ["pr_open", "pr_ready", "pr_review_cmd"])]
+            if on_events and ev_type not in on_events:
+                continue
+
+            author = str(payload.get("author") or "").lower()
+            if author in self._BOT_LOOP_AUTHORS and not ad.get("allow_bot_prs"):
+                continue
+
+            configured_workers = [str(w).strip().lower() for w in (ad.get("workers") or []) if str(w).strip().lower() in ("qbot", "dot")]
+            if ev_type == "pr_review_cmd" and payload.get("requested_workers"):
+                req_set = {str(w).lower() for w in payload["requested_workers"]}
+                target_workers = [w for w in configured_workers if w in req_set]
+            else:
+                target_workers = configured_workers
+            if not target_workers:
+                continue
+
+            mode = str(ad.get("mode") or "auto").strip().lower()
+            if mode not in ("auto", "confirm"):
+                mode = "auto"
+            max_daily = max(1, int(ad.get("max_daily") or 4))
+            day_key = f"auto_disp_day:{rid}:{today}"
+            if day_key not in day_counts:
+                try:
+                    day_counts[day_key] = int(self.store.get_meta(day_key, "0") or "0")
+                except ValueError:
+                    day_counts[day_key] = 0
+
+            repo = str(payload.get("repo") or (rule.get("config") or {}).get("repo") or "").strip()
+            pr_num = payload.get("pr_number")
+            head_sha = str(payload.get("head_sha") or "")
+            if pr_num is None or not repo:
+                continue
+
+            dedup_scope = f"cmd:{payload.get('comment_id')}" if ev_type == "pr_review_cmd" else f"pr:{pr_num}:{head_sha}"
+            eligible_workers: list[str] = []
+            for w in target_workers:
+                dmeta = f"auto_disp:{rid}:{dedup_scope}:{w}"
+                if self.store.get_meta(dmeta, ""):
+                    continue
+                eligible_workers.append(w)
+            if not eligible_workers:
+                continue
+            if day_counts[day_key] >= max_daily:
+                continue
+            day_counts[day_key] += 1
+
+            trigger_desc = "显式 /review 复审指令" if ev_type == "pr_review_cmd" else ("PR 转为 Ready" if ev_type == "pr_ready" else "新 PR 开启")
+            plans.append({
+                "rule_id": rid,
+                "mode": mode,
+                "repo": repo,
+                "pr_number": int(pr_num),
+                "head_sha": head_sha,
+                "event_type": ev_type,
+                "trigger_desc": trigger_desc,
+                "workers": eligible_workers,
+                "dedup_scope": dedup_scope,
+                "day_meta_key": day_key,
+                "day_count_next": day_counts[day_key],
+                "message": (
+                    f"由 Wagtail Watcher 自动触发（{trigger_desc}）：请盲审 {repo} PR #{int(pr_num)}"
+                    f"（HEAD {head_sha or 'latest'}）。请按 v3 约束回本轮 ACK、完成 5 维深度审计清单并运行测试，"
+                    "具体代码行缺陷挂 GitHub 原生行级 Inline PR Review Comments。"
+                ),
+            })
+        return plans
 
     def due_brief_slots(self, now_dt: dt.datetime | None = None) -> list[tuple[str, str]]:
         """Return at most the latest due (slot_name, YYYY-MM-DD) within grace window, respecting quiet hours."""
