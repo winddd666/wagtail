@@ -14,7 +14,7 @@ PROTOCOL_VERSION = "v1"
 MAX_BODY_BYTES = 1024 * 1024
 DEFAULT_RING_BYTES = 256 * 1024
 DEFAULT_POLL_TIMEOUT_S = 25
-APPROVAL_TTL_S = 120
+APPROVAL_TTL_S = 1800
 MAX_LOG_READ_BYTES = 65536
 
 TIERS = ("tier0", "tier1", "tier2")
@@ -30,9 +30,56 @@ ALLOWED_TASK_TYPES = (
     "list_files",
     "grep_files",
     "shell_exec",
+    "tmux_list",
+    "tmux_capture",
+    "tmux_new",
+    "tmux_send",
+    "tmux_interrupt",
+    "tmux_kill",
 )
-MUTATING_TASK_TYPES = frozenset({"job_start", "job_cancel", "shell_exec"})
+MUTATING_TASK_TYPES = frozenset({
+    "job_start",
+    "job_cancel",
+    "shell_exec",
+    "tmux_new",
+    "tmux_send",
+    "tmux_interrupt",
+    "tmux_kill",
+})
+TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+TMUX_TARGET_RE = re.compile(
+    r"^(%[0-9]+|@[0-9]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(:[A-Za-z0-9_.-]{1,64}(\.[0-9]+)?)?)$"
+)
+TMUX_INTERRUPT_KEYS = (
+    "C-c",
+    "C-d",
+    "C-z",
+    "Escape",
+    "Enter",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+    "Tab",
+    "BTab",
+    "Space",
+)
+TMUX_AGENT_PRESETS = ("agyp", "codexp")
+TMUX_AGENT_ALIASES = {
+    "agyp": "agyp",
+    "agy": "agyp",
+    "codexp": "codexp",
+    "codex": "codexp",
+}
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def normalize_tmux_agent(raw: str) -> str:
+    clean = (raw or "").strip().lower()
+    mapped = TMUX_AGENT_ALIASES.get(clean)
+    if mapped is None:
+        raise ValueError(f"tmux_new agent must be one of {TMUX_AGENT_PRESETS}")
+    return mapped
 
 
 def generate_token() -> str:
@@ -184,6 +231,103 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if type(max_bytes) is not int or max_bytes < 1 or max_bytes > MAX_LOG_READ_BYTES:
             raise ValueError(f"shell_exec max_bytes must be 1..{MAX_LOG_READ_BYTES}")
         clean["max_bytes"] = max_bytes
+    elif task_type == "tmux_list":
+        sess = clean.get("session")
+        if sess is not None:
+            if not isinstance(sess, str) or not TMUX_SESSION_RE.fullmatch(sess.strip()):
+                raise ValueError("tmux_list session must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+            clean["session"] = sess.strip()
+    elif task_type == "tmux_capture":
+        target = clean.get("target")
+        if not isinstance(target, str) or not TMUX_TARGET_RE.fullmatch(target.strip()):
+            raise ValueError("tmux_capture requires a safe target (e.g. 'dev', 'dev:0.0', or '%1')")
+        clean["target"] = target.strip()
+        lines = clean.get("lines", 80)
+        if type(lines) is not int or lines < 1 or lines > 400:
+            raise ValueError("tmux_capture lines must be an integer 1..400")
+        clean["lines"] = lines
+        max_bytes = clean.get("max_bytes", 12288)
+        if type(max_bytes) is not int or max_bytes < 256 or max_bytes > 32768:
+            raise ValueError("tmux_capture max_bytes must be an integer 256..32768")
+        clean["max_bytes"] = max_bytes
+    elif task_type == "tmux_new":
+        sess = clean.get("session")
+        if not isinstance(sess, str) or not TMUX_SESSION_RE.fullmatch(sess.strip()):
+            raise ValueError("tmux_new session must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+        clean["session"] = sess.strip()
+        agent = clean.get("agent")
+        if agent is not None:
+            if not isinstance(agent, str):
+                raise ValueError(f"tmux_new agent must be one of {TMUX_AGENT_PRESETS}")
+            clean["agent"] = normalize_tmux_agent(agent)
+        cmd = clean.get("command")
+        if cmd is not None:
+            if not isinstance(cmd, str) or "\x00" in cmd or "\r" in cmd or "\n" in cmd or len(cmd) > 4096:
+                raise ValueError("tmux_new command must be a single-line string <= 4096 chars")
+            clean["command"] = cmd.strip() or None
+        if clean.get("agent") and clean.get("command"):
+            raise ValueError("tmux_new cannot specify both agent preset and raw command")
+        prompt = clean.get("prompt")
+        if prompt is not None:
+            if not isinstance(prompt, str) or "\x00" in prompt or "\r" in prompt or "\n" in prompt or len(prompt) > 2048:
+                raise ValueError("tmux_new prompt must be a single-line string <= 2048 chars")
+            clean_p = prompt.strip() or None
+            if clean_p and not clean.get("agent"):
+                raise ValueError("tmux_new prompt requires an agent preset ('agyp' or 'codexp')")
+            clean["prompt"] = clean_p
+        cwd = clean.get("cwd")
+        if cwd is not None:
+            if not isinstance(cwd, str) or "\x00" in cwd or len(cwd) > 512:
+                raise ValueError("tmux_new cwd must be a string <= 512 chars")
+            clean["cwd"] = cwd.strip() or None
+        wname = clean.get("window_name")
+        if wname is not None:
+            if not isinstance(wname, str) or (wname.strip() and not TMUX_SESSION_RE.fullmatch(wname.strip())):
+                raise ValueError("tmux_new window_name must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+            clean["window_name"] = wname.strip() or None
+    elif task_type == "tmux_send":
+        target = clean.get("target")
+        if not isinstance(target, str) or not TMUX_TARGET_RE.fullmatch(target.strip()):
+            raise ValueError("tmux_send requires a safe target (e.g. 'dev', 'dev:0.0', or '%1')")
+        clean["target"] = target.strip()
+        text = clean.get("text")
+        if (
+            not isinstance(text, str)
+            or not text
+            or "\x00" in text
+            or "\r" in text
+            or "\n" in text
+            or len(text) > 2048
+        ):
+            raise ValueError("tmux_send text must be a non-empty single-line string <= 2048 chars")
+        clean["text"] = text
+        press_enter = clean.get("press_enter", True)
+        if type(press_enter) is not bool:
+            raise ValueError("tmux_send press_enter must be a boolean")
+        clean["press_enter"] = press_enter
+    elif task_type == "tmux_interrupt":
+        target = clean.get("target")
+        if not isinstance(target, str) or not TMUX_TARGET_RE.fullmatch(target.strip()):
+            raise ValueError("tmux_interrupt requires a safe target")
+        clean["target"] = target.strip()
+        key = clean.get("key", "C-c")
+        if not isinstance(key, str) or key.strip() not in TMUX_INTERRUPT_KEYS:
+            raise ValueError(f"tmux_interrupt key must be one of {TMUX_INTERRUPT_KEYS}")
+        clean["key"] = key.strip()
+    elif task_type == "tmux_kill":
+        target = clean.get("target")
+        if not isinstance(target, str) or not TMUX_TARGET_RE.fullmatch(target.strip()):
+            raise ValueError("tmux_kill requires a safe target")
+        target_s = target.strip()
+        clean["target"] = target_s
+        default_scope = "pane" if (target_s.startswith("%") or ":" in target_s) else "session"
+        scope = clean.get("scope", default_scope)
+        if not isinstance(scope, str) or scope.strip() not in ("session", "pane"):
+            raise ValueError("tmux_kill scope must be 'session' or 'pane'")
+        scope_s = scope.strip()
+        if scope_s == "session" and not TMUX_SESSION_RE.fullmatch(target_s):
+            raise ValueError("tmux_kill with scope='session' requires a plain session name")
+        clean["scope"] = scope_s
     return clean
 
 

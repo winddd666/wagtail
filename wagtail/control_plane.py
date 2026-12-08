@@ -356,15 +356,18 @@ class ControlPlaneState:
             task = self.tasks.get(task_id)
             if task is None or task["worker_id"] != worker_id:
                 raise LookupError("unknown task_id for worker")
+            if isinstance(body.get("metrics"), dict):
+                self.workers[worker_id]["metrics"] = dict(body["metrics"])
+            self.workers[worker_id]["last_seen"] = time.time()
+            ev = self.task_events[task_id]
+            if task["status"] in ("completed", "failed"):
+                ev.set()
+                return self._task_view_locked(task)
             ok = bool(body.get("ok"))
             task["status"] = "completed" if ok else "failed"
             task["result"] = body.get("data")
             task["error"] = body.get("error") or ""
             task["completed_at"] = time.time()
-            if isinstance(body.get("metrics"), dict):
-                self.workers[worker_id]["metrics"] = dict(body["metrics"])
-            self.workers[worker_id]["last_seen"] = time.time()
-            ev = self.task_events[task_id]
             ev.set()
             view = self._task_view_locked(task)
             self._emit_sse_locked("task.done", {"task_id": task_id, "worker_id": worker_id, "type": task["type"], "status": task["status"]})
@@ -422,6 +425,11 @@ class ControlPlaneState:
                 raise LookupError(f"unknown worker_id: {worker_id}")
             if self.workers[worker_id]["revoked"]:
                 raise PermissionError(f"worker {worker_id} is revoked")
+            if task_type.startswith("tmux_"):
+                w_rec = self.workers[worker_id]
+                w_caps = w_rec.get("capabilities") or []
+                if w_rec.get("tier") == "tier0" or (w_caps and task_type not in w_caps):
+                    raise PermissionError(f"worker {worker_id} does not support {task_type}")
             if require_approval and not approved:
                 aid = "apr-" + uuid.uuid4().hex[:12]
                 now = time.time()
@@ -474,13 +482,17 @@ class ControlPlaneState:
             if apr is None:
                 return HTTPStatus.NOT_FOUND, {"error": "unknown approval_id"}
             if apr["consumed"]:
-                return HTTPStatus.CONFLICT, {"error": "approval already consumed"}
+                resp_body: dict = {"error": "approval already consumed"}
+                if not apr.get("rejected") and apr.get("task_id"):
+                    resp_body["task_id"] = apr["task_id"]
+                return HTTPStatus.CONFLICT, resp_body
             if time.time() > apr["expires_at"]:
                 return HTTPStatus.GONE, {"error": "approval expired"}
             if self.workers[apr["worker_id"]]["revoked"]:
                 return HTTPStatus.FORBIDDEN, {"error": "worker revoked"}
             apr["consumed"] = True
             task = self._enqueue_task_locked(apr["worker_id"], apr["type"], apr["params"])
+            apr["task_id"] = task["task_id"]
             view = self._task_view_locked(task)
         self.audit_log("approval.approved", approval_id=approval_id, task_id=view["task_id"], worker_id=view["worker_id"])
         return HTTPStatus.CREATED, view

@@ -30,7 +30,7 @@ import uuid
 from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
-from .protocol import load_token_file
+from .protocol import TMUX_INTERRUPT_KEYS, TMUX_TARGET_RE, load_token_file
 
 
 TG_API_BASE = "https://api.telegram.org"
@@ -324,6 +324,11 @@ class TelegramAPI:
 
 
 DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "tmux", "description": "查看主力机活跃 tmux 窗格或绑定窗格输出"},
+    {"command": "bind", "description": "绑定当前对话到指定 tmux 窗格 (worker:target)"},
+    {"command": "unbind", "description": "解除当前对话绑定的 tmux 窗格"},
+    {"command": "send", "description": "向绑定窗格直接发送一行指令或 prompt"},
+    {"command": "key", "description": "向绑定窗格发送按键（Enter / Escape / C-c / BTab 等）"},
     {"command": "watch", "description": "查看后台 0-LLM 雷达规则"},
     {"command": "brief", "description": "预览早报（支持 midday / evening）"},
     {"command": "drill", "description": "五机只读体检与运维会诊"},
@@ -373,6 +378,157 @@ class WagtailTelegramBot:
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)
         return f"{self.session_prefix}-{chat_id}" if epoch == 0 else f"{self.session_prefix}-{chat_id}-{epoch}"
+
+    def _get_bound_tmux(self, chat_id: int, sid: str) -> dict | None:
+        st = self.brain.sessions.load(sid)
+        bound = st.get("bound_tmux")
+        if isinstance(bound, dict) and bound.get("worker_id") and bound.get("target"):
+            return bound
+        raw = self.brain.watch_store.get_meta(f"tg_bound_tmux:{chat_id}", "") or ""
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("worker_id") and parsed.get("target"):
+                    st["bound_tmux"] = parsed
+                    self.brain.sessions.save(st)
+                    return parsed
+            except Exception:
+                pass
+        return None
+
+    def _set_bound_tmux(self, chat_id: int, sid: str, bound: dict | None) -> None:
+        st = self.brain.sessions.load(sid)
+        st["bound_tmux"] = bound
+        self.brain.sessions.save(st)
+        self.brain.watch_store.set_meta(
+            f"tg_bound_tmux:{chat_id}",
+            json.dumps(bound, ensure_ascii=False) if bound else "",
+        )
+
+    def _sync_bound_tmux_meta(self, chat_id: int, sid: str) -> None:
+        bound = self.brain.sessions.load(sid).get("bound_tmux")
+        clean = bound if (isinstance(bound, dict) and bound.get("worker_id") and bound.get("target")) else None
+        self.brain.watch_store.set_meta(
+            f"tg_bound_tmux:{chat_id}",
+            json.dumps(clean, ensure_ascii=False) if clean else "",
+        )
+
+    def _handle_tmux_command(self, chat_id: int, sid: str, arg_text: str) -> None:
+        parts = [p for p in arg_text.split() if p]
+        bound = self._get_bound_tmux(chat_id, sid)
+        # /tmux <worker_id> <target> -> direct capture preview
+        if len(parts) >= 2:
+            wid, target = parts[0], parts[1]
+            if not TMUX_TARGET_RE.fullmatch(target):
+                self._send_reply(chat_id, "用法：`/tmux [worker_id] [target]`（target 示例：`dev:0.0` 或 `%1`）")
+                return
+            try:
+                res = self.brain.hub.run_readonly_task(wid, "tmux_capture", {"target": target, "lines": 40, "max_bytes": 6144})
+            except Exception as exc:
+                self._send_reply(chat_id, f"抓取 `{wid}` → `{target}` 失败：{exc}")
+                return
+            if res.get("status") != "completed":
+                self._send_reply(chat_id, f"抓取 `{wid}` → `{target}` 未完成：{res.get('error') or res.get('status')}")
+                return
+            res_obj = res.get("result") or {}
+            content = (res_obj.get("content") or "(空窗格)").strip()
+            tstate = res_obj.get("tui_state") or "active"
+            self._send_reply(chat_id, f"🖥 **`{wid}` → `{target}`** (`{tstate}`)\n```text\n{content[-3000:]}\n```")
+            return
+
+        # List tmux panes across specified worker or all online tmux-capable workers
+        try:
+            workers = self.brain.hub.list_workers()
+        except Exception as exc:
+            self._send_reply(chat_id, f"读取节点列表失败：{exc}")
+            return
+
+        if len(parts) == 1:
+            target_workers = [w for w in workers if w.get("worker_id") == parts[0]]
+            if not target_workers:
+                self._send_reply(chat_id, f"未找到节点 `{parts[0]}`。")
+                return
+        else:
+            target_workers = [
+                w for w in workers
+                if "tmux_list" in (w.get("capabilities") or []) or w.get("policy_mode") == "sandbox_exec"
+            ]
+
+        if not target_workers:
+            self._send_reply(chat_id, "当前没有已声明 `tmux` 能力的主力节点。")
+            return
+
+        lines = ["🖥 **主力机 tmux 终端概览**"]
+        if bound:
+            lines.append(f"📌 当前绑定：`{bound['worker_id']}:{bound['target']}`（发 `/unbind` 可解绑）")
+
+        queryable_wids = [
+            str(w.get("worker_id") or "?")
+            for w in target_workers
+            if w.get("online") and (not w.get("capabilities") or "tmux_list" in (w.get("capabilities") or []))
+        ]
+        results_by_wid: dict[str, tuple[dict | None, Exception | None]] = {}
+        if len(queryable_wids) > 1:
+            def _query_one(q_wid: str) -> tuple[str, dict | None, Exception | None]:
+                try:
+                    return q_wid, self.brain.hub.run_readonly_task(q_wid, "tmux_list", {}, wait_s=10.0), None
+                except Exception as q_exc:
+                    return q_wid, None, q_exc
+
+            with ThreadPoolExecutor(max_workers=min(4, len(queryable_wids))) as pool:
+                for q_wid, q_res, q_exc in pool.map(_query_one, queryable_wids):
+                    results_by_wid[q_wid] = (q_res, q_exc)
+        elif len(queryable_wids) == 1:
+            only_wid = queryable_wids[0]
+            try:
+                results_by_wid[only_wid] = (self.brain.hub.run_readonly_task(only_wid, "tmux_list", {}, wait_s=10.0), None)
+            except Exception as q_exc:
+                results_by_wid[only_wid] = (None, q_exc)
+
+        for w in target_workers:
+            wid = str(w.get("worker_id") or "?")
+            if not w.get("online"):
+                lines.append(f"\n• **`{wid}`**：离线")
+                continue
+            if w.get("capabilities") and "tmux_list" not in (w.get("capabilities") or []):
+                lines.append(f"\n• **`{wid}`**：未启用 `tmux_list` 能力")
+                continue
+            res, exc = results_by_wid.get(wid, (None, None))
+            if exc is not None or res is None:
+                lines.append(f"\n• **`{wid}`**：查询失败（{exc}）")
+                continue
+            if res.get("status") != "completed":
+                lines.append(f"\n• **`{wid}`**：{res.get('error') or res.get('status')}")
+                continue
+            data = res.get("result") or {}
+            panes = data.get("panes") or []
+            if not data.get("running") or not panes:
+                lines.append(f"\n• **`{wid}`**：无运行中的 tmux 会话")
+                continue
+            lines.append(f"\n• **`{wid}`**（{len(panes)} 个窗格）：")
+            for p in panes[:16]:
+                br = f" @ `{p['git_branch']}`" if p.get("git_branch") else ""
+                att = " [attached]" if p.get("attached") else ""
+                ag = f" **[{p['agent']}]**" if p.get("agent") else ""
+                lines.append(
+                    f"  - `{p['target']}` (`{p.get('pane_id', '')}`){ag} `{p.get('command', '?')}` — `{p.get('cwd', '')}`{br}{att}"
+                )
+        if bound and not parts:
+            try:
+                cap = self.brain.hub.run_readonly_task(
+                    bound["worker_id"],
+                    "tmux_capture",
+                    {"target": bound["target"], "lines": 25, "max_bytes": 4096},
+                    wait_s=8.0,
+                )
+                if cap.get("status") == "completed":
+                    cap_res = cap.get("result") or {}
+                    tail_txt = (cap_res.get("content") or "(空窗格)").strip()
+                    tstate = cap_res.get("tui_state") or "active"
+                    lines.append(f"\n**📌 绑定窗格 `{bound['worker_id']}:{bound['target']}` (`{tstate}`)**\n```text\n{tail_txt[-1800:]}\n```")
+            except Exception:
+                pass
+        self._send_reply(chat_id, "\n".join(lines))
 
     def _send_reply(
         self,
@@ -439,8 +595,38 @@ class WagtailTelegramBot:
         if data.startswith("approve:"):
             cb_aid = data[len("approve:"):].strip()
             self.api.answer_callback_query(cb_id, "已批准，正在执行…")
-            reply = self.brain.resolve_approval(sid, approve=True, approval_id=cb_aid or None)
-            self._send_reply(int(chat_id), reply.text, pending_approval=reply.pending_approval)
+            c_id = int(chat_id)
+            placeholder_id: int | None = None
+            stop_typing = threading.Event()
+            typing_thread: threading.Thread | None = None
+            if hasattr(self.api, "send_chat_action"):
+                self.api.send_chat_action(c_id, "typing")
+                typing_thread = threading.Thread(
+                    target=self._keep_typing, args=(c_id, stop_typing), daemon=True
+                )
+                typing_thread.start()
+            try:
+                try:
+                    ph = self.api.send_message(c_id, "⏳ 已批准，正在执行远程操作…", disable_notification=True)
+                except TypeError:
+                    ph = self.api.send_message(c_id, "⏳ 已批准，正在执行远程操作…")
+                if isinstance(ph, dict) and ph.get("message_id") is not None:
+                    placeholder_id = int(ph["message_id"])
+            except Exception:
+                placeholder_id = None
+            try:
+                reply = self.brain.resolve_approval(sid, approve=True, approval_id=cb_aid or None)
+                self._sync_bound_tmux_meta(c_id, sid)
+            finally:
+                stop_typing.set()
+                if typing_thread is not None:
+                    typing_thread.join(timeout=0.2)
+                if placeholder_id is not None and hasattr(self.api, "delete_message"):
+                    try:
+                        self.api.delete_message(c_id, placeholder_id)
+                    except Exception:
+                        pass
+            self._send_reply(c_id, reply.text, pending_approval=reply.pending_approval)
             return True
         if data.startswith("reject:"):
             cb_aid = data[len("reject:"):].strip()
@@ -504,6 +690,168 @@ class WagtailTelegramBot:
             self._send_reply(chat_id, report, pending_approval=pending)
             return True
 
+        if text == "/tmux" or text.startswith("/tmux "):
+            arg = text[len("/tmux"):].strip()
+            self._handle_tmux_command(chat_id, sid, arg)
+            return True
+
+        if text == "/send" or text.startswith("/send "):
+            payload = text[len("/send"):].strip()
+            bound = self._get_bound_tmux(chat_id, sid)
+            if not bound:
+                self._send_reply(chat_id, "当前未绑定 tmux 窗格，请先 `/bind <节点>:<窗格>`（或新建会话后自动绑定）。")
+                return True
+            if not payload or "\n" in payload or "\r" in payload:
+                self._send_reply(chat_id, "用法：`/send <单行指令或 prompt>`（直接零延迟发送到当前绑定窗格并回车）")
+                return True
+            try:
+                res = self.brain.hub.run_approved_task(
+                    bound["worker_id"],
+                    "tmux_send",
+                    {"target": bound["target"], "text": payload, "press_enter": True},
+                    wait_s=12.0,
+                )
+            except Exception as exc:
+                self._send_reply(chat_id, f"发送失败：{exc}")
+                return True
+            if res.get("status") != "completed":
+                self._send_reply(chat_id, f"发送未完成：{res.get('error') or res.get('status')}")
+                return True
+            r_obj = res.get("result") or {}
+            prev = (r_obj.get("preview") or "(空窗格)").strip()
+            tstate = r_obj.get("tui_state") or "active"
+            self._send_reply(
+                chat_id,
+                f"⚡ 已发送到 `{bound['worker_id']}:{bound['target']}` (`{tstate}`)\n```text\n{prev[-2200:]}\n```",
+            )
+            return True
+
+        if text == "/key" or text.startswith("/key "):
+            raw_k = text[len("/key"):].strip()
+            bound = self._get_bound_tmux(chat_id, sid)
+            if not bound:
+                self._send_reply(chat_id, "当前未绑定 tmux 窗格，请先 `/bind <节点>:<窗格>`。")
+                return True
+            key_aliases = {
+                "enter": "Enter",
+                "return": "Enter",
+                "esc": "Escape",
+                "escape": "Escape",
+                "c-c": "C-c",
+                "ctrl-c": "C-c",
+                "c-d": "C-d",
+                "ctrl-d": "C-d",
+                "c-z": "C-z",
+                "up": "Up",
+                "down": "Down",
+                "left": "Left",
+                "right": "Right",
+                "tab": "Tab",
+                "btab": "BTab",
+                "shift-tab": "BTab",
+                "shift+tab": "BTab",
+                "space": "Space",
+            }
+            norm_k = key_aliases.get(raw_k.lower(), raw_k)
+            if norm_k not in TMUX_INTERRUPT_KEYS:
+                self._send_reply(
+                    chat_id,
+                    f"用法：`/key <按键>`（支持：`{', '.join(TMUX_INTERRUPT_KEYS)}`，如 `/key Enter`、`/key Escape`、`/key C-c`、`/key BTab`）",
+                )
+                return True
+            try:
+                res = self.brain.hub.run_approved_task(
+                    bound["worker_id"],
+                    "tmux_interrupt",
+                    {"target": bound["target"], "key": norm_k},
+                    wait_s=10.0,
+                )
+            except Exception as exc:
+                self._send_reply(chat_id, f"按键发送失败：{exc}")
+                return True
+            if res.get("status") != "completed":
+                self._send_reply(chat_id, f"按键未完成：{res.get('error') or res.get('status')}")
+                return True
+            r_obj = res.get("result") or {}
+            prev = (r_obj.get("preview") or "(空窗格)").strip()
+            tstate = r_obj.get("tui_state") or "active"
+            self._send_reply(
+                chat_id,
+                f"⌨️ 已发送 `{norm_k}` 到 `{bound['worker_id']}:{bound['target']}` (`{tstate}`)\n```text\n{prev[-2200:]}\n```",
+            )
+            return True
+
+        if text in ("/unbind", "/bind clear", "/bind off"):
+            self._set_bound_tmux(chat_id, sid, None)
+            self._send_reply(chat_id, "已解除当前对话的 tmux 窗格绑定。")
+            return True
+
+        if text == "/bind" or text.startswith("/bind "):
+            spec = text[len("/bind"):].strip()
+            if not spec:
+                cur = self._get_bound_tmux(chat_id, sid)
+                if cur:
+                    self._send_reply(
+                        chat_id,
+                        f"当前已绑定：`{cur['worker_id']}:{cur['target']}`\n"
+                        "发 `/tmux` 可直接看实时输出，发 `/unbind` 解除绑定。",
+                    )
+                else:
+                    self._send_reply(
+                        chat_id,
+                        "当前未绑定 tmux 窗格。\n用法：`/bind <worker_id>:<target>`（例如 `/bind nju-beast:scx:0.0` 或 `/bind laptop-arch:%0`）",
+                    )
+                return True
+            if ":" in spec and not spec.startswith("%"):
+                wid, target = spec.split(":", 1)
+            else:
+                parts = spec.split(maxsplit=1)
+                wid, target = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+            wid, target = wid.strip(), target.strip()
+            if not wid or not TMUX_TARGET_RE.fullmatch(target):
+                self._send_reply(
+                    chat_id,
+                    "格式错误。用法：`/bind <worker_id>:<target>`（例如 `/bind nju-beast:scx:0.0` 或 `/bind laptop-arch:%0`）",
+                )
+                return True
+            try:
+                workers = {w.get("worker_id"): w for w in self.brain.hub.list_workers()}
+            except Exception as exc:
+                self._send_reply(chat_id, f"节点列表暂不可用，未修改当前绑定：{exc}")
+                return True
+            if wid not in workers:
+                self._send_reply(chat_id, f"未找到节点 `{wid}`，未修改当前绑定。")
+                return True
+            w_info = workers[wid]
+            if w_info.get("tier") == "tier0" or (
+                w_info.get("capabilities") and "tmux_capture" not in (w_info.get("capabilities") or [])
+            ) or (not w_info.get("capabilities") and w_info.get("policy_mode") != "sandbox_exec"):
+                self._send_reply(chat_id, f"节点 `{wid}` 未启用 tmux 能力（仅限 `nju-beast` / `laptop-arch` 等主力节点），未修改当前绑定。")
+                return True
+            if not w_info.get("online"):
+                self._send_reply(chat_id, f"节点 `{wid}` 当前离线，无法核验窗格 `{target}`，未修改当前绑定。")
+                return True
+            try:
+                cap = self.brain.hub.run_readonly_task(wid, "tmux_capture", {"target": target, "lines": 20, "max_bytes": 3072}, wait_s=8.0)
+            except Exception as exc:
+                self._send_reply(chat_id, f"校验窗格 `{wid}:{target}` 失败，未修改当前绑定：{exc}")
+                return True
+            if cap.get("status") != "completed":
+                self._send_reply(chat_id, f"未找到或无法读取窗格 `{wid}:{target}`（{cap.get('error') or cap.get('status')}），未修改当前绑定。")
+                return True
+
+            bound_obj = {"worker_id": wid, "target": target}
+            self._set_bound_tmux(chat_id, sid, bound_obj)
+            cap_res = cap.get("result") or {}
+            preview = (cap_res.get("content") or "(空窗格)").strip()
+            tstate = cap_res.get("tui_state") or "active"
+            msg_lines = [
+                f"📌 已将当前对话绑定到 `{wid}` → `{target}` (`{tstate}`)。",
+                f"```text\n{preview[-1500:]}\n```",
+            ]
+            self._send_reply(chat_id, "\n".join(msg_lines))
+            return True
+
         if text in ("/start", "/help"):
             self._send_reply(
                 chat_id,
@@ -511,6 +859,10 @@ class WagtailTelegramBot:
                 "可用命令：\n"
                 "- 直接发消息：日常常驻模型\n"
                 "- /think <问题>：单轮升级到聪明档模型\n"
+                "- /tmux [节点] [窗格]：查看主力机 tmux 会话与实时输出\n"
+                "- /bind <节点>:<窗格>：绑定当前对话到指定 tmux 窗格（/unbind 解绑）\n"
+                "- /send <内容>：向当前绑定窗格零延迟直发单行指令或 prompt\n"
+                "- /key <按键>：向当前绑定窗格零延迟直发按键（Enter / Escape / C-c / BTab 等）\n"
                 "- /watch：查看后台 0-LLM 雷达规则\n"
                 "- /brief [midday|evening]：预览早报/午报/晚报\n"
                 "- /drill [说明]：五机只读体检与运维会诊\n"
@@ -528,10 +880,12 @@ class WagtailTelegramBot:
         if text == "/status":
             res_prof = self.brain.llm_profile or resolve_llm_profile("resident")
             smart_prof = self.brain.smart_llm_profile or resolve_llm_profile("smart")
+            bound = self._get_bound_tmux(chat_id, sid)
             lines = [
                 f"短会话: {sid}",
                 f"常驻模型: {res_prof.model if res_prof else 'default'}",
                 f"聪明档模型: {smart_prof.model if smart_prof else 'same as resident'}",
+                f"绑定 tmux: {bound['worker_id'] + ':' + bound['target'] if bound else '未绑定'}",
             ]
             self._send_reply(chat_id, "\n".join(lines))
             return True
@@ -550,9 +904,13 @@ class WagtailTelegramBot:
             return True
 
         pending = self.brain.sessions.load(sid).get("pending_approval")
-        if pending and text.lower() in ("ok", "yes", "approve", "cancel", "no", "reject"):
-            approve = text.lower() in ("ok", "yes", "approve")
+        norm_confirm = text.strip().rstrip("。！!.,，~～").strip().lower()
+        approve_words = ("ok", "yes", "approve", "y", "批准", "确认", "同意", "执行", "批准执行", "确认执行", "可以", "好的", "好", "行")
+        reject_words = ("cancel", "no", "reject", "n", "取消", "拒绝", "不批准", "不执行", "算了", "不要")
+        if pending and norm_confirm in (*approve_words, *reject_words):
+            approve = norm_confirm in approve_words
             reply = self.brain.resolve_approval(sid, approve=approve)
+            self._sync_bound_tmux_meta(chat_id, sid)
             self._send_reply(chat_id, reply.text, pending_approval=reply.pending_approval)
             return True
 
@@ -582,6 +940,7 @@ class WagtailTelegramBot:
                 except Exception:
                     pass
 
+        self._get_bound_tmux(chat_id, sid)
         try:
             reply = self.brain.turn(sid, text, allow_calendar=chat.get("type") == "private")
         except Exception as exc:

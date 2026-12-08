@@ -729,16 +729,18 @@ class MCPGatewayState:
                             "project sessions via session_manage/plan_manage. Treat memory_manage results silently "
                             "(never nag with unrelated past facts). Call list_workers to inspect each machine's "
                             "role, policy_mode, capabilities, and named_tasks. On sandbox_exec compute/dev machines "
-                            "(e.g. nju-beast, laptop-arch), use remote_shell, remote_list_files, remote_grep, and "
-                            "remote_read_file directly. On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
+                            "(e.g. nju-beast, laptop-arch), use remote_shell, remote_list_files, remote_grep, "
+                            "remote_read_file, tmux_list, and tmux_capture directly; use propose_tmux_action (HITL) "
+                            "to create/control tmux sessions. On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
                             "use host_metrics and run_remote_task with the node's role-tailored named_tasks."
                         )
                         if self.allow_direct_named_tasks
                         else (
                             "Wagtail Multi-Machine & Logical Session MCP Server. Call context_index first for "
                             "session/memory continuity and treat retrieved memories silently. Read-only cluster "
-                            "inspection tools execute directly; propose_remote_action creates an out-of-band human "
-                            "approval link and never mutates directly."
+                            "inspection tools (including tmux_list/tmux_capture on dev hosts) execute directly; "
+                            "propose_remote_action and propose_tmux_action create out-of-band human approval links "
+                            "and never mutate directly."
                         )
                     ),
                 },
@@ -1470,7 +1472,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
             decision = form.get("decision")
             try:
                 if decision == "approve":
-                    res = st.hub.approve(aid, wait_s=12.0)
+                    res = st.hub.approve(aid, wait_s=20.0)
                     title = "已批准并下发执行"
                     box_cls = "ok"
                 else:

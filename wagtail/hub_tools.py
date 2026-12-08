@@ -10,9 +10,19 @@ import urllib.error
 import urllib.request
 
 from tool_registry import Parameter, Tool
+from .protocol import TMUX_AGENT_PRESETS, TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE, normalize_tmux_agent
 
 DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluster"
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
+
+
+class HubHTTPError(RuntimeError):
+    """HTTP status error returned by the control-plane Hub."""
+
+    def __init__(self, http_status: int, message: str, payload: dict | None = None):
+        super().__init__(message)
+        self.http_status = int(http_status)
+        self.payload = payload if isinstance(payload, dict) else {}
 
 
 class HubClient:
@@ -24,7 +34,7 @@ class HubClient:
         admin_token: str,
         *,
         ca_cert: str | pathlib.Path | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = 25.0,
     ):
         self.hub_urls = [u.strip().rstrip("/") for u in hub_urls if u and u.strip()]
         if not self.hub_urls:
@@ -65,18 +75,26 @@ class HubClient:
             ca_cert=ca if ca.is_file() else None,
         )
 
-    def _request(self, method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> tuple[int, dict]:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         headers = {"Authorization": f"Bearer {self.admin_token}"}
         if data is not None:
             headers["Content-Type"] = "application/json"
+        eff_timeout = max(self.timeout_s, float(timeout_s)) if timeout_s is not None else self.timeout_s
 
         last_err: Exception | None = None
         for base in self.hub_urls:
             req = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers)
             ctx = self._ssl_ctx if base.startswith("https://") else None
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_s, context=ctx) as resp:
+                with urllib.request.urlopen(req, timeout=eff_timeout, context=ctx) as resp:
                     raw = resp.read().decode("utf-8")
                     return resp.status, (json.loads(raw) if raw else {})
             except urllib.error.HTTPError as exc:
@@ -114,9 +132,10 @@ class HubClient:
                 "require_approval": False,
                 "wait_s": wait_s,
             },
+            timeout_s=float(wait_s) + 5.0,
         )
         if code not in (200, 201):
-            raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def run_approved_task(
@@ -137,9 +156,10 @@ class HubClient:
                 "approved": True,
                 "wait_s": wait_s,
             },
+            timeout_s=float(wait_s) + 5.0,
         )
         if code not in (200, 201):
-            raise RuntimeError(f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"{task_type} @ {worker_id} HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def request_approval(self, worker_id: str, task_type: str, params: dict | None = None) -> dict:
@@ -154,19 +174,35 @@ class HubClient:
             },
         )
         if code != 202:
-            raise RuntimeError(f"request_approval HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"request_approval HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def approve(self, approval_id: str, *, wait_s: float = 12.0) -> dict:
-        code, data = self._request("POST", f"/api/v1/approvals/{approval_id}/approve", {"wait_s": wait_s})
+        code, data = self._request(
+            "POST",
+            f"/api/v1/approvals/{approval_id}/approve",
+            {"wait_s": wait_s},
+            timeout_s=float(wait_s) + 5.0,
+        )
         if code not in (200, 201):
-            raise RuntimeError(f"approve HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"approve HTTP {code}: {data.get('error', data)}", data)
         return data
 
     def reject(self, approval_id: str) -> dict:
         code, data = self._request("POST", f"/api/v1/approvals/{approval_id}/reject", {})
         if code != 200:
-            raise RuntimeError(f"reject HTTP {code}: {data.get('error', data)}")
+            raise HubHTTPError(code, f"reject HTTP {code}: {data.get('error', data)}", data)
+        return data
+
+    def get_task(self, task_id: str, *, wait_s: float = 0.0) -> dict:
+        qs = f"?wait_s={float(wait_s):.2f}" if wait_s and float(wait_s) > 0 else ""
+        code, data = self._request(
+            "GET",
+            f"/api/v1/tasks/{task_id}{qs}",
+            timeout_s=float(wait_s) + 5.0 if wait_s else None,
+        )
+        if code != 200:
+            raise HubHTTPError(code, f"get_task HTTP {code}: {data.get('error', data)}", data)
         return data
 
 
@@ -317,6 +353,131 @@ class MultiMachineTools:
 
     def _remote_job_inspect(self, worker_id: str, job_id: str) -> str:
         return self._call_readonly(worker_id, "job_inspect", {"job_id": job_id})
+
+    def _tmux_list(self, worker_id: str, session: str | None = None) -> str:
+        params: dict = {}
+        if session is not None and session.strip():
+            clean_s = session.strip()
+            if not TMUX_SESSION_RE.fullmatch(clean_s):
+                return "错误：session 名称格式非法（仅限字母、数字、_、.、-，且不能以符号开头）。"
+            params["session"] = clean_s
+        return self._call_readonly(worker_id, "tmux_list", params)
+
+    def _tmux_capture(
+        self,
+        worker_id: str,
+        target: str,
+        lines: int = 80,
+        max_bytes: int = 12288,
+    ) -> str:
+        clean_t = (target or "").strip()
+        if not TMUX_TARGET_RE.fullmatch(clean_t):
+            return "错误：target 格式非法（示例：'dev'、'dev:0.0' 或 '%1'）。"
+        clamped_lines = max(1, min(400, int(lines)))
+        clamped_bytes = max(256, min(32768, int(max_bytes)))
+        return self._call_readonly(
+            worker_id,
+            "tmux_capture",
+            {"target": clean_t, "lines": clamped_lines, "max_bytes": clamped_bytes},
+        )
+
+    def _propose_tmux_action(
+        self,
+        worker_id: str,
+        action: str,
+        reason: str,
+        target: str | None = None,
+        session: str | None = None,
+        agent: str | None = None,
+        prompt: str | None = None,
+        command: str | None = None,
+        text: str | None = None,
+        cwd: str | None = None,
+        window_name: str | None = None,
+        press_enter: bool = True,
+        key: str = "C-c",
+        scope: str | None = None,
+    ) -> str:
+        act = (action or "").strip()
+        if act not in ("tmux_new", "tmux_send", "tmux_interrupt", "tmux_kill"):
+            return "错误：action 只能是 tmux_new、tmux_send、tmux_interrupt 或 tmux_kill。"
+        clean_reason = (reason or "").strip()
+        if not clean_reason:
+            return "错误：必须提供清晰的操作理由 reason。"
+
+        params: dict = {}
+        if act == "tmux_new":
+            clean_s = (session or "").strip()
+            if not TMUX_SESSION_RE.fullmatch(clean_s):
+                return "错误：tmux_new 必须提供合法的 session 名称（如 'scx-bench'）。"
+            params["session"] = clean_s
+            if agent is not None and agent.strip():
+                try:
+                    params["agent"] = normalize_tmux_agent(agent)
+                except ValueError:
+                    return f"错误：agent 预设只能是 {TMUX_AGENT_PRESETS} 之一（固定仅使用 Plus 账号预设 'agyp' 或 'codexp'）。"
+            if command is not None and command.strip():
+                if params.get("agent"):
+                    return "错误：指定 agent 预设时请勿同时传 raw command（如需首条任务请填在 prompt 参数中）。"
+                if "\r" in command or "\n" in command or "\x00" in command:
+                    return "错误：command 必须是单行命令（禁止包含换行符）。"
+                params["command"] = command.strip()
+            if prompt is not None and prompt.strip():
+                if not params.get("agent"):
+                    return "错误：prompt 参数仅在指定 agent（'agyp' 或 'codexp'）时可用。"
+                if "\r" in prompt or "\n" in prompt or "\x00" in prompt:
+                    return "错误：prompt 必须是单行文本（禁止包含换行符）。"
+                params["prompt"] = prompt.strip()
+            if cwd is not None and cwd.strip():
+                params["cwd"] = cwd.strip()
+            if window_name is not None and window_name.strip():
+                if not TMUX_SESSION_RE.fullmatch(window_name.strip()):
+                    return "错误：window_name 格式非法。"
+                params["window_name"] = window_name.strip()
+        else:
+            clean_t = (target or "").strip()
+            if not TMUX_TARGET_RE.fullmatch(clean_t):
+                return f"错误：{act} 必须提供合法的 target（如 'dev'、'dev:0.0' 或 '%1'）。"
+            params["target"] = clean_t
+            if act == "tmux_send":
+                if text is None or not text or "\r" in text or "\n" in text or "\x00" in text:
+                    return "错误：tmux_send 的 text 必须是非空单行文本（禁止包含换行符）。"
+                params["text"] = text
+                params["press_enter"] = bool(press_enter)
+            elif act == "tmux_interrupt":
+                clean_k = (key or "C-c").strip()
+                if clean_k not in TMUX_INTERRUPT_KEYS:
+                    return f"错误：key 只能是 {TMUX_INTERRUPT_KEYS} 之一。"
+                params["key"] = clean_k
+            elif act == "tmux_kill":
+                eff_scope = (scope or ("pane" if (clean_t.startswith("%") or ":" in clean_t) else "session")).strip()
+                if eff_scope not in ("session", "pane"):
+                    return "错误：scope 只能是 'session' 或 'pane'。"
+                if eff_scope == "session" and not TMUX_SESSION_RE.fullmatch(clean_t):
+                    return "错误：scope='session' 时 target 必须是纯会话名。"
+                params["scope"] = eff_scope
+
+        try:
+            apr = self.hub.request_approval(worker_id, act, params)
+        except Exception as exc:
+            return f"错误：{exc}"
+
+        record = {
+            "approval_id": apr["approval_id"],
+            "worker_id": worker_id,
+            "action": act,
+            "params": params,
+            "reason": clean_reason,
+            "expires_at": apr.get("expires_at"),
+        }
+        self.pending_approvals.append(record)
+        return (
+            f"已创建待确认 tmux 终端操作申请（approval_id={record['approval_id']}，尚未执行）：\n"
+            f"- 目标机器: {worker_id}\n"
+            f"- 动作: {act} {json.dumps(params, ensure_ascii=False)}\n"
+            f"- 理由: {clean_reason}\n"
+            "请立即停止调用任何工具，用不超过 5 行的极简要点向用户展示待确认动作（不要输出长篇前置核查报告），等待用户点批准或回复“批准/ok”。"
+        )
 
     def _run_remote_task(self, worker_id: str, task_name: str, wait_seconds: int = 4) -> str:
         clean_name = (task_name or "").strip()
@@ -535,6 +696,28 @@ class MultiMachineTools:
                 self._remote_job_inspect,
                 concurrency="shared",
             ),
+            Tool(
+                "tmux_list",
+                "只读列出主力开发机（nju-beast、laptop-arch）上所有活跃 tmux 会话与窗格（含 target、当前命令、cwd、git 分支、是否附着）。",
+                {
+                    "worker_id": Parameter("目标 worker_id（仅支持开启 tmux 的 sandbox_exec 节点，如 nju-beast、laptop-arch）。"),
+                    "session": Parameter("可选：仅筛选指定 tmux 会话名。", required=False),
+                },
+                self._tmux_list,
+                concurrency="shared",
+            ),
+            Tool(
+                "tmux_capture",
+                "只读抓取主力开发机（nju-beast、laptop-arch）指定 tmux 窗格最近 N 行终端输出（自动清洗 ANSI 控制码并脱敏常见密钥）。",
+                {
+                    "worker_id": Parameter("目标 worker_id（如 nju-beast、laptop-arch）。"),
+                    "target": Parameter("目标窗格标识，如 'dev'、'dev:0.0' 或 '%1'。"),
+                    "lines": Parameter("向回抓取的行数（1..400，默认 80）。", "integer", required=False),
+                    "max_bytes": Parameter("最大返回字节数（256..32768，默认 12288）。", "integer", required=False),
+                },
+                self._tmux_capture,
+                concurrency="shared",
+            ),
         ]
         if self.allow_direct_named_tasks:
             items.extend([
@@ -591,6 +774,30 @@ class MultiMachineTools:
                     "job_id": Parameter("当 action=job_cancel 时必填的任务编号。", required=False),
                 },
                 self._propose_remote_action,
+                concurrency="exclusive",
+            )
+        )
+        items.append(
+            Tool(
+                "propose_tmux_action",
+                "在主力开发机（nju-beast、laptop-arch）上提议变更类 tmux 终端与本地 CLI Agent（固定仅用 Plus 预设 agyp 或 codexp）托管操作：tmux_new 新建会话（启动后自动跳过升级提示并自动确认审批目录的信任弹窗 modal_trust，支持通过 prompt 一步附带首条任务）、tmux_send 发送单行指令、tmux_interrupt 发送控制/导航键（C-c / Escape / Enter / Up / Down / BTab）、tmux_kill 关闭会话/窗格。提案前勿跑 remote_shell 做冗余核查。",
+                {
+                    "worker_id": Parameter("目标 worker_id（仅限 nju-beast、laptop-arch）。"),
+                    "action": Parameter("tmux_new、tmux_send、tmux_interrupt 或 tmux_kill。"),
+                    "reason": Parameter("向用户解释此操作目的的一句话简短理由。"),
+                    "target": Parameter("当 action 为 tmux_send / tmux_interrupt / tmux_kill 时必填的目标窗格或会话（如 'dev:0.0'、'%1'、'dev'）。", required=False),
+                    "session": Parameter("当 action=tmux_new 时必填的新会话名称（如 'agyp-cfg'）。", required=False),
+                    "agent": Parameter("当 action=tmux_new 时可选：固定仅支持 'agyp' 或 'codexp'（用户口头说 agy/codex 时一律填 'agyp'/'codexp'，严禁使用裸 agy/codex）。", required=False),
+                    "prompt": Parameter("当 action=tmux_new 且指定了 agent 时可选：会话就绪后立即自动提交的单行首条任务指令（一次批准即可完成建会话+过信任弹窗+发任务）。", required=False),
+                    "command": Parameter("当 action=tmux_new 且未传 agent 时可选：创建普通终端会话后立即执行的单行 shell 命令。", required=False),
+                    "text": Parameter("当 action=tmux_send 时必填：要字面量发送到窗格的单行命令或 Agent prompt。", required=False),
+                    "cwd": Parameter("当 action=tmux_new 时可选的工作目录（如 '/home/xzq/.config'）。", required=False),
+                    "window_name": Parameter("当 action=tmux_new 时可选的初始窗口名。", required=False),
+                    "press_enter": Parameter("当 action=tmux_send 时是否在末尾发送回车（默认 true）。", "boolean", required=False),
+                    "key": Parameter("当 action=tmux_interrupt 时发送的按键：C-c / C-d / C-z / Escape / Enter / Up / Down / Tab / BTab（Shift+Tab）/ Space。", required=False),
+                    "scope": Parameter("当 action=tmux_kill 时关闭范围：'session' 或 'pane'。", required=False),
+                },
+                self._propose_tmux_action,
                 concurrency="exclusive",
             )
         )

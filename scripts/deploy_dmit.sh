@@ -50,8 +50,8 @@ git -C "$REPO_ROOT" archive --format=tar "$FULL_COMMIT" "${CORE_FILES[@]}" \
         cp -f \"\$tmp/scripts/github_app_token.py\" \"$REMOTE_DIR/wagtail/github_app_token.py\"
       fi
       printf '%s %s %s\n' '$FULL_COMMIT' '$REF' \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > \"$REMOTE_DIR/.deployed_commit\"
-      systemctl restart wagtail-tg-bot.service nano-jarvis-mcp.service
+      systemctl restart nano-jarvis-hub.service wagtail-tg-bot.service nano-jarvis-mcp.service
       sleep 2
-      systemctl is-active wagtail-tg-bot.service nano-jarvis-mcp.service
+      systemctl is-active nano-jarvis-hub.service wagtail-tg-bot.service nano-jarvis-mcp.service
       cat \"$REMOTE_DIR/.deployed_commit\"
     "
