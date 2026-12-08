@@ -59,8 +59,13 @@ _DANGEROUS_SHELL_RES = (
 )
 _TMUX_MUTATION_SHELL_RE = re.compile(
     r"(?:^|[;&|()\s])(?:/[^\s]*/)?tmux\b[^\n;|&]*\b"
-    r"(?:new-session|new|send-keys|send|kill-session|kill-pane|kill-window|kill-server|"
-    r"respawn-pane|respawn-window|pipe-pane|load-buffer|paste-buffer)\b"
+    r"(?:new-session|new-window|new|neww|split-window|splitw|send-keys|send|"
+    r"kill-session|kill-pane|kill-window|kill-server|killp|killw|"
+    r"source-file|source|run-shell|run|rename-session|rename-window|rename|renamew|"
+    r"set-option|set-window-option|set|setw|set-hook|bind-key|bind|unbind-key|unbind|"
+    r"swap-pane|swap-window|swapp|swapw|move-pane|move-window|movep|movew|"
+    r"join-pane|joinp|break-pane|breakp|respawn-pane|respawn-window|respawnp|respawnw|"
+    r"pipe-pane|pipep|load-buffer|paste-buffer|command-prompt)\b"
 )
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _SECRET_REDACT_RES = (
@@ -1016,8 +1021,22 @@ class PythonWorker:
             if chk.returncode == 0:
                 raise ValueError(f"tmux session already exists: {clean_sess}")
 
-            # Use 120x36 detached viewport so rich TUI agents (agyp/codexp) render status bars cleanly
-            new_args = ["new-session", "-d", "-x", "120", "-y", "36", "-s", clean_sess, "-c", str(run_cwd)]
+            # Use 120x36 detached viewport and -P -F so new-session atomically reports the created pane target
+            new_args = [
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{session_name}:#{window_index}.#{pane_index}",
+                "-x",
+                "120",
+                "-y",
+                "36",
+                "-s",
+                clean_sess,
+                "-c",
+                str(run_cwd),
+            ]
             if window_name and window_name.strip():
                 clean_win = window_name.strip()
                 if not TMUX_SESSION_RE.fullmatch(clean_win):
@@ -1030,41 +1049,52 @@ class PythonWorker:
                     raise ValueError(f"tmux session already exists: {clean_sess}")
                 raise RuntimeError(f"tmux new-session failed: {err[:240]}")
 
-            pane_info = self._tmux_list(session=clean_sess)
-            first_target = (
-                pane_info["panes"][0]["target"]
-                if pane_info.get("panes")
-                else f"{clean_sess}:0.0"
-            )
+            printed_target = (proc.stdout or "").strip().splitlines()[0].strip() if (proc.stdout or "").strip() else ""
+            if printed_target and TMUX_TARGET_RE.fullmatch(printed_target):
+                first_target = printed_target
+            else:
+                try:
+                    pane_info = self._tmux_list(session=clean_sess)
+                    first_target = (
+                        pane_info["panes"][0]["target"]
+                        if pane_info.get("panes")
+                        else f"{clean_sess}:0.0"
+                    )
+                except Exception:
+                    first_target = f"{clean_sess}:0.0"
+            startup_error: str | None = None
             if eff_cmd and eff_cmd.strip():
-                if norm_agent:
-                    time.sleep(0.3)
-                self._tmux_send_unlocked(first_target, eff_cmd.strip(), press_enter=True)
-                if norm_agent:
-                    # Wait for TUI startup and automatically clear update/trust modals on the owner-approved cwd
-                    cleared_update = False
-                    cleared_trust = False
-                    for _ in range(12):
-                        time.sleep(0.35)
-                        probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
-                        p_state = probe["tui_state"]
-                        if p_state == "modal_update" and not cleared_update:
-                            self._run_tmux_cmd(["send-keys", "-t", first_target, "Escape"])
-                            cleared_update = True
-                            continue
-                        if p_state == "modal_trust" and not cleared_trust:
-                            self._run_tmux_cmd(["send-keys", "-t", first_target, "Enter"])
-                            cleared_trust = True
-                            continue
-                        if p_state in ("idle_prompt", "modal_login", "modal_approval", "closed"):
-                            break
-                    if clean_prompt:
-                        probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
-                        if probe["tui_state"] not in ("modal_login", "modal_trust", "modal_update", "modal_approval", "closed"):
-                            time.sleep(0.15)
-                            self._tmux_send_unlocked(first_target, clean_prompt, press_enter=True)
-                            prompt_sent = True
-                            time.sleep(0.45)
+                try:
+                    if norm_agent:
+                        time.sleep(0.3)
+                    self._tmux_send_unlocked(first_target, eff_cmd.strip(), press_enter=True)
+                    if norm_agent:
+                        # Wait for TUI startup and automatically clear update/trust modals on the owner-approved cwd
+                        cleared_update = False
+                        cleared_trust = False
+                        for _ in range(12):
+                            time.sleep(0.35)
+                            probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
+                            p_state = probe["tui_state"]
+                            if p_state == "modal_update" and not cleared_update:
+                                self._run_tmux_cmd(["send-keys", "-t", first_target, "Escape"])
+                                cleared_update = True
+                                continue
+                            if p_state == "modal_trust" and not cleared_trust:
+                                self._run_tmux_cmd(["send-keys", "-t", first_target, "Enter"])
+                                cleared_trust = True
+                                continue
+                            if p_state in ("idle_prompt", "modal_login", "modal_approval", "closed"):
+                                break
+                        if clean_prompt:
+                            probe = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
+                            if probe["tui_state"] not in ("modal_login", "modal_trust", "modal_update", "modal_approval", "closed"):
+                                time.sleep(0.15)
+                                self._tmux_send_unlocked(first_target, clean_prompt, press_enter=True)
+                                prompt_sent = True
+                                time.sleep(0.45)
+                except Exception as exc:
+                    startup_error = str(exc)[:240]
             else:
                 time.sleep(0.1)
             snap = self._safe_capture_preview(first_target, lines=36, max_bytes=6144)
@@ -1079,6 +1109,8 @@ class PythonWorker:
             "tui_state": snap["tui_state"],
             "preview": snap["content"] if "content" in snap else snap["preview"],
         }
+        if startup_error:
+            out["startup_error"] = startup_error
         if snap["preview_error"]:
             out["preview_error"] = snap["preview_error"]
         return out

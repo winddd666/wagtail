@@ -194,6 +194,17 @@ class HubClient:
             raise HubHTTPError(code, f"reject HTTP {code}: {data.get('error', data)}", data)
         return data
 
+    def get_task(self, task_id: str, *, wait_s: float = 0.0) -> dict:
+        qs = f"?wait_s={float(wait_s):.2f}" if wait_s and float(wait_s) > 0 else ""
+        code, data = self._request(
+            "GET",
+            f"/api/v1/tasks/{task_id}{qs}",
+            timeout_s=float(wait_s) + 5.0 if wait_s else None,
+        )
+        if code != 200:
+            raise HubHTTPError(code, f"get_task HTTP {code}: {data.get('error', data)}", data)
+        return data
+
 
 class MultiMachineTools:
     """Exposes read-only multi-machine tools, optional direct named-task tools, and HITL proposals."""

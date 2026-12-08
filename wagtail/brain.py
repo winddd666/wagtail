@@ -611,12 +611,17 @@ class WagtailBrain:
             return self.turn(sid, followup)
 
         executed_steps: list[dict] = []
+        skipped_notes: list[str] = []
         for idx, step_item in enumerate(batch_steps):
             s_aid = str(step_item["approval_id"])
+            existing_tid = str(step_item.get("task_id") or "").strip()
             try:
-                exec_res = self.hub.approve(s_aid, wait_s=20.0)
+                if existing_tid:
+                    exec_res = self.hub.get_task(existing_tid, wait_s=20.0)
+                else:
+                    exec_res = self.hub.approve(s_aid, wait_s=20.0)
             except Exception as exc:
-                rem_steps = batch_steps[idx:]
+                rem_steps = [dict(s) for s in batch_steps[idx:]]
                 rem_pending = dict(rem_steps[0])
                 if len(rem_steps) > 1:
                     rem_pending["steps"] = rem_steps
@@ -626,7 +631,7 @@ class WagtailBrain:
                 if not isinstance(code, int):
                     m = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
                     code = int(m.group(1)) if m else None
-                if code in (404, 410):
+                if code in (404, 410) and not existing_tid:
                     renewed_steps: list[dict] = []
                     try:
                         for rs in rem_steps:
@@ -640,6 +645,7 @@ class WagtailBrain:
                             if "expires_at" in fresh:
                                 new_rs["expires_at"] = fresh["expires_at"]
                             new_rs.pop("steps", None)
+                            new_rs.pop("task_id", None)
                             renewed_steps.append(new_rs)
                     except Exception as renew_exc:
                         r_code = getattr(renew_exc, "http_status", None)
@@ -647,11 +653,16 @@ class WagtailBrain:
                             rm = re.search(r"\bHTTP\s+(\d{3})\b", str(renew_exc))
                             r_code = int(rm.group(1)) if rm else None
                         if r_code in (400, 403, 404):
+                            done_prefix = (
+                                self._format_tmux_approval_result(state, executed_steps) + "\n\n"
+                                if (executed_steps and all(str(s.get("action", "")).startswith("tmux_") for s in executed_steps))
+                                else ""
+                            )
                             state["pending_approval"] = None
                             self.sessions.save(state)
                             return BrainReply(
                                 session_id=sid,
-                                text=f"原审批单（{s_aid}）已失效且无法自动续期，已清理待确认状态：{renew_exc}",
+                                text=f"{done_prefix}原审批单（{s_aid}）已失效且无法自动续期，已清理待确认状态：{renew_exc}",
                                 pending_approval=None,
                                 tool_trace=[],
                                 model_calls=0,
@@ -669,6 +680,11 @@ class WagtailBrain:
                     if len(renewed_steps) > 1:
                         new_pending["steps"] = renewed_steps
                     new_aid = str(new_pending["approval_id"])
+                    done_prefix = (
+                        self._format_tmux_approval_result(state, executed_steps) + "\n\n"
+                        if (executed_steps and all(str(s.get("action", "")).startswith("tmux_") for s in executed_steps))
+                        else ""
+                    )
                     state["pending_approval"] = new_pending
                     self.sessions.save(state)
                     self.sessions.append_raw_event(
@@ -684,7 +700,7 @@ class WagtailBrain:
                     return BrainReply(
                         session_id=sid,
                         text=(
-                            f"原审批单（{s_aid}）已超时或因控制面重启失效{done_note}，已自动为你续期生成新确认卡（{new_aid}）：\n"
+                            f"{done_prefix}原审批单（{s_aid}）已超时或因控制面重启失效{done_note}，已自动为你续期生成新确认卡（{new_aid}）：\n"
                             + "\n".join(desc_lines)
                             + "\n请再点一次下方【✅ 批准执行】（或回复 ok）即可立即执行。"
                         ),
@@ -692,21 +708,63 @@ class WagtailBrain:
                         tool_trace=[],
                         model_calls=0,
                     )
-                if code in (400, 403, 409):
+                if code in (400, 403, 409) or (existing_tid and code == 404):
+                    done_prefix = ""
+                    if executed_steps:
+                        if all(str(s.get("action", "")).startswith("tmux_") for s in executed_steps):
+                            done_prefix = self._format_tmux_approval_result(state, executed_steps) + "\n\n"
+                        else:
+                            done_labels = ", ".join(f"{s['action']}@{s['worker_id']}" for s in executed_steps)
+                            done_prefix = f"已完成前序步骤：{done_labels}\n\n"
+                    dup_hint = "（若为重复点击请勿再次提交）" if code == 409 else ""
                     state["pending_approval"] = None
                     self.sessions.save(state)
                     return BrainReply(
                         session_id=sid,
-                        text=f"远程操作审批已终结，已清理本地待确认状态：{exc}",
+                        text=f"{done_prefix}远程操作审批已终结{dup_hint}，已清理本地待确认状态：{exc}",
                         pending_approval=None,
                         tool_trace=[],
                         model_calls=0,
                     )
+                done_prefix = (
+                    self._format_tmux_approval_result(state, executed_steps) + "\n\n"
+                    if (executed_steps and all(str(s.get("action", "")).startswith("tmux_") for s in executed_steps))
+                    else ""
+                )
                 state["pending_approval"] = rem_pending
                 self.sessions.save(state)
                 return BrainReply(
                     session_id=sid,
-                    text=f"远程操作审批执行异常（剩余步骤仍保留，可重试或取消）：{exc}",
+                    text=f"{done_prefix}远程操作审批执行异常（剩余步骤仍保留，可重试或取消）：{exc}",
+                    pending_approval=rem_pending,
+                    tool_trace=[],
+                    model_calls=0,
+                )
+
+            task_status = str(exec_res.get("status") or "")
+            if task_status in ("queued", "dispatched") and idx + 1 < len(batch_steps):
+                # Do NOT advance to dependent subsequent steps while this step is still running/queued on Worker.
+                inflight_step = dict(step_item)
+                if exec_res.get("task_id"):
+                    inflight_step["task_id"] = str(exec_res["task_id"])
+                rem_steps = [inflight_step, *[dict(s) for s in batch_steps[idx + 1:]]]
+                rem_pending = dict(rem_steps[0])
+                rem_pending["steps"] = rem_steps
+                done_prefix = (
+                    self._format_tmux_approval_result(state, executed_steps) + "\n\n"
+                    if (executed_steps and all(str(s.get("action", "")).startswith("tmux_") for s in executed_steps))
+                    else ""
+                )
+                state["pending_approval"] = rem_pending
+                self.sessions.save(state)
+                tid_note = f"（task_id={inflight_step.get('task_id')}）" if inflight_step.get("task_id") else ""
+                return BrainReply(
+                    session_id=sid,
+                    text=(
+                        f"{done_prefix}⏳ 步骤 `{step_item['action']}` @ `{step_item['worker_id']}` 仍在执行中"
+                        f"（状态 `{task_status}`{tid_note}），已暂停执行后续 {len(batch_steps) - idx - 1} 个依赖步骤。\n"
+                        "请稍候再点一次【✅ 批准执行】（或回复 `ok`）继续查询进度并推进后续步骤，不会重复批准该步。"
+                    ),
                     pending_approval=rem_pending,
                     tool_trace=[],
                     model_calls=0,
@@ -719,17 +777,22 @@ class WagtailBrain:
                 "params": step_item.get("params") or {},
                 "result": exec_res,
             })
-            if exec_res.get("status") == "failed":
+            if task_status != "completed":
                 for unrun in batch_steps[idx + 1:]:
+                    u_aid = str(unrun["approval_id"])
+                    u_label = f"`{unrun['action']}` @ `{unrun['worker_id']}` ({u_aid})"
                     try:
-                        self.hub.reject(str(unrun["approval_id"]))
-                    except Exception:
-                        pass
+                        self.hub.reject(u_aid)
+                        skipped_notes.append(f"⏭ 已跳过并取消后续步骤 {u_label}（前置步骤未完成）")
+                    except Exception as rej_exc:
+                        skipped_notes.append(
+                            f"⚠️ 已跳过后续步骤 {u_label}，但远端自动取消失败（请勿在控制面手动批准）：{rej_exc}"
+                        )
                 break
 
         state["pending_approval"] = None
         if executed_steps and all(str(s.get("action", "")).startswith("tmux_") for s in executed_steps):
-            summary_text = self._format_tmux_approval_result(state, executed_steps)
+            summary_text = self._format_tmux_approval_result(state, executed_steps, skipped_notes=skipped_notes)
             state["recent_turns"].append({"role": "user", "content": "批准"})
             state["recent_turns"].append({"role": "assistant", "content": summary_text})
             self.sessions.compact_if_needed(state)
@@ -745,7 +808,8 @@ class WagtailBrain:
 
         self.sessions.save(state)
         self.sessions.append_raw_event(sid, "approval.approved", {"approval_id": aid, "steps": executed_steps})
-        if len(executed_steps) == 1:
+        skip_suffix = ("\n后续步骤处理：" + "；".join(skipped_notes)) if skipped_notes else ""
+        if len(executed_steps) == 1 and not skipped_notes:
             only = executed_steps[0]
             followup = (
                 "[系统已执行你刚才提议并经用户确认的远程操作]\n"
@@ -758,17 +822,22 @@ class WagtailBrain:
         else:
             followup = (
                 "[系统已按顺序执行你刚才提议并经用户确认的多步远程操作]\n"
-                f"执行明细：{json.dumps(executed_steps, ensure_ascii=False)}\n"
+                f"执行明细：{json.dumps(executed_steps, ensure_ascii=False)}{skip_suffix}\n"
                 "请直接基于上述返回（含各步 status、tui_state 与终端 preview）向用户简明汇报实际执行结果；禁止在汇报前连续发起多轮 remote_shell 深度排查让用户干等。"
             )
         return self.turn(sid, followup, max_calls_override=2)
 
     @staticmethod
-    def _format_tmux_approval_result(state: dict, executed_steps: list[dict]) -> str:
+    def _format_tmux_approval_result(
+        state: dict,
+        executed_steps: list[dict],
+        *,
+        skipped_notes: list[str] | None = None,
+    ) -> str:
         """Render tmux HITL execution results immediately with 0 LLM round-trip latency and auto-maintain pane binding."""
         lines: list[str] = []
         last_preview = ""
-        auto_bound_target: str | None = None
+        had_tmux_new = False
         cur_bound = state.get("bound_tmux") if isinstance(state.get("bound_tmux"), dict) else None
 
         for step in executed_steps:
@@ -791,12 +860,13 @@ class WagtailBrain:
                 ag = r_data.get("agent")
                 ag_tag = f" `[{ag}]`" if ag else ""
                 p_tag = " · 已提交首条指令" if r_data.get("prompt_sent") else ""
+                s_err = f" · 启动命令异常：{r_data['startup_error']}" if r_data.get("startup_error") else ""
                 lines.append(
-                    f"✅ 已创建 `{wid}` → `{tgt}`{ag_tag}（目录 `{r_data.get('cwd', '')}`，状态 `{tstate}`{p_tag}）"
+                    f"✅ 已创建 `{wid}` → `{tgt}`{ag_tag}（目录 `{r_data.get('cwd', '')}`，状态 `{tstate}`{p_tag}{s_err}）"
                 )
                 cur_bound = {"worker_id": wid, "target": tgt}
                 state["bound_tmux"] = cur_bound
-                auto_bound_target = f"{wid}:{tgt}"
+                had_tmux_new = True
             elif act == "tmux_send":
                 tgt = str(r_data.get("target") or params.get("target") or "?")
                 lines.append(f"✅ 已发送到 `{wid}` → `{tgt}`（状态 `{tstate}`）")
@@ -814,11 +884,14 @@ class WagtailBrain:
                         cur_bound = None
                         state["bound_tmux"] = None
 
+        for note in (skipped_notes or []):
+            lines.append(note)
         if last_preview:
             lines.append(f"```text\n{last_preview[-1800:]}\n```")
-        if auto_bound_target:
+        final_bound = state.get("bound_tmux") if isinstance(state.get("bound_tmux"), dict) else None
+        if had_tmux_new and final_bound and final_bound.get("worker_id") and final_bound.get("target"):
             lines.append(
-                f"📌 已自动绑定 `{auto_bound_target}`：发 `/send <内容>` 零延迟直发消息，`/key <Enter|Escape|C-c|BTab>` 发按键，`/tmux` 看实时画面。"
+                f"📌 已自动绑定 `{final_bound['worker_id']}:{final_bound['target']}`：发 `/send <内容>` 零延迟直发消息，`/key <Enter|Escape|C-c|BTab>` 发按键，`/tmux` 看实时画面。"
             )
         return "\n".join(lines)
 

@@ -187,6 +187,12 @@ class TmuxProtocolAndPolicyTests(unittest.TestCase):
                     "tmux send-keys -t dev ls Enter",
                     "echo hi; /usr/bin/tmux new-session -d -s sneaky",
                     "tmux kill-session -t dev",
+                    "tmux split-window -t dev",
+                    "tmux source-file /tmp/x.conf",
+                    "tmux run-shell 'pkill -f tmux'",
+                    "tmux rename-session -t dev evil",
+                    "tmux set-option -t dev status off",
+                    "tmux swap-pane -s 0 -t 1",
                 ):
                     ok, _, err = w_sbx.execute_task({"type": "shell_exec", "params": {"command": bypass_cmd}})
                     self.assertFalse(ok, msg=bypass_cmd)
@@ -538,6 +544,103 @@ class TmuxEndToEndIntegrationTests(unittest.TestCase):
             finally:
                 client.close()
                 srv.close()
+
+    def test_batch_approval_edge_cases_p1_dispatched_409_failed_and_binding_hint(self) -> None:
+        from wagtail.hub_tools import HubHTTPError
+
+        class _FakeHub:
+            def __init__(self) -> None:
+                self.approved: list[str] = []
+                self.polled: list[str] = []
+                self.rejected: list[str] = []
+                self.approve_map: dict[str, object] = {}
+                self.task_map: dict[str, dict] = {}
+                self.reject_fail: set[str] = set()
+
+            def approve(self, aid: str, *, wait_s: float = 12.0) -> dict:
+                self.approved.append(aid)
+                val = self.approve_map[aid]
+                if isinstance(val, Exception):
+                    raise val
+                assert isinstance(val, dict)
+                return val
+
+            def get_task(self, tid: str, *, wait_s: float = 0.0) -> dict:
+                self.polled.append(tid)
+                return self.task_map[tid]
+
+            def reject(self, aid: str) -> dict:
+                self.rejected.append(aid)
+                if aid in self.reject_fail:
+                    raise RuntimeError("hub 500 reject error")
+                return {"approval_id": aid, "status": "rejected"}
+
+        with tempfile.TemporaryDirectory() as td:
+            hub = _FakeHub()
+            brain = WagtailBrain(hub, td, chat_fn=lambda m, tools=None: {"role": "assistant", "content": "ok"})  # type: ignore[arg-type]
+            try:
+                # 1. P1: step 1 returns dispatched -> MUST NOT approve step 2; retry polls get_task(task_id) and then runs step 2
+                s1 = {"approval_id": "a1", "worker_id": "laptop-arch", "action": "tmux_kill", "params": {"target": "agy", "scope": "session"}}
+                s2 = {"approval_id": "a2", "worker_id": "laptop-arch", "action": "tmux_new", "params": {"session": "agy", "agent": "agyp"}}
+                st = brain.sessions.load("s-p1")
+                st["pending_approval"] = {**s1, "steps": [s1, s2]}
+                brain.sessions.save(st)
+                hub.approve_map["a1"] = {"task_id": "t-1", "status": "dispatched"}
+                hub.approve_map["a2"] = {"task_id": "t-2", "status": "completed", "result": {"created": True, "target": "agy:0.0", "agent": "agyp", "cwd": "/tmp", "tui_state": "idle_prompt", "preview": "ok"}}
+                hub.task_map["t-1"] = {"task_id": "t-1", "status": "completed", "result": {"killed": True, "target": "agy", "scope": "session"}}
+
+                r1 = brain.resolve_approval("s-p1", approve=True, approval_id="a1")
+                self.assertEqual(hub.approved, ["a1"])
+                self.assertIsNotNone(r1.pending_approval)
+                self.assertEqual(r1.pending_approval["steps"][0].get("task_id"), "t-1")
+                self.assertIn("仍在执行中", r1.text)
+
+                r2 = brain.resolve_approval("s-p1", approve=True, approval_id="a1")
+                self.assertEqual(hub.approved, ["a1", "a2"])
+                self.assertEqual(hub.polled, ["t-1"])
+                self.assertIsNone(r2.pending_approval)
+                self.assertIn("已创建", r2.text)
+
+                # 2. P2: step 1 completed then step 2 hits 409 -> preserves step 1 result & bound_tmux
+                st2 = brain.sessions.load("s-409")
+                s3 = {"approval_id": "b1", "worker_id": "laptop-arch", "action": "tmux_new", "params": {"session": "dev"}}
+                s4 = {"approval_id": "b2", "worker_id": "laptop-arch", "action": "tmux_send", "params": {"target": "dev:0.0", "text": "ls"}}
+                st2["pending_approval"] = {**s3, "steps": [s3, s4]}
+                brain.sessions.save(st2)
+                hub.approve_map["b1"] = {"task_id": "t-3", "status": "completed", "result": {"created": True, "target": "dev:0.0", "cwd": "/tmp", "tui_state": "active", "preview": ""}}
+                hub.approve_map["b2"] = HubHTTPError(409, "approve HTTP 409: approval already consumed")
+                r409 = brain.resolve_approval("s-409", approve=True, approval_id="b1")
+                self.assertIsNone(r409.pending_approval)
+                self.assertIn("已创建", r409.text)
+                self.assertIn("勿再次提交", r409.text)
+                self.assertEqual(brain.sessions.load("s-409").get("bound_tmux"), {"worker_id": "laptop-arch", "target": "dev:0.0"})
+
+                # 3. P2: step 1 failed -> reports skipped step 2 & surfaces reject failure
+                st3 = brain.sessions.load("s-fail")
+                s5 = {"approval_id": "c1", "worker_id": "laptop-arch", "action": "tmux_kill", "params": {"target": "dev", "scope": "session"}}
+                s6 = {"approval_id": "c2", "worker_id": "laptop-arch", "action": "tmux_new", "params": {"session": "dev"}}
+                st3["pending_approval"] = {**s5, "steps": [s5, s6]}
+                brain.sessions.save(st3)
+                hub.approve_map["c1"] = {"task_id": "t-5", "status": "failed", "error": "boom"}
+                hub.reject_fail.add("c2")
+                rfail = brain.resolve_approval("s-fail", approve=True, approval_id="c1")
+                self.assertIsNone(rfail.pending_approval)
+                self.assertIn("c2", rfail.text)
+                self.assertIn("自动取消失败", rfail.text)
+
+                # 4. P2: same-batch tmux_new then tmux_kill clears bound_tmux and omits auto-bound hint
+                st4: dict = {}
+                rendered = WagtailBrain._format_tmux_approval_result(
+                    st4,
+                    [
+                        {"worker_id": "laptop-arch", "action": "tmux_new", "params": {"session": "tmp"}, "result": {"status": "completed", "result": {"target": "tmp:0.0", "cwd": "/tmp", "tui_state": "active", "preview": ""}}},
+                        {"worker_id": "laptop-arch", "action": "tmux_kill", "params": {"target": "tmp", "scope": "session"}, "result": {"status": "completed", "result": {"target": "tmp", "scope": "session"}}},
+                    ],
+                )
+                self.assertIsNone(st4.get("bound_tmux"))
+                self.assertNotIn("已自动绑定", rendered)
+            finally:
+                brain.close()
 
 
 if __name__ == "__main__":
