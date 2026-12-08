@@ -65,7 +65,7 @@ _TMUX_MUTATION_SHELL_RE = re.compile(
     r"set-option|set-window-option|set|setw|set-hook|bind-key|bind|unbind-key|unbind|"
     r"swap-pane|swap-window|swapp|swapw|move-pane|move-window|movep|movew|"
     r"join-pane|joinp|break-pane|breakp|respawn-pane|respawn-window|respawnp|respawnw|"
-    r"pipe-pane|pipep|load-buffer|paste-buffer|command-prompt)\b"
+    r"pipe-pane|pipep|load-buffer|paste-buffer|command-prompt|display-popup|popup)\b"
 )
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _SECRET_REDACT_RES = (

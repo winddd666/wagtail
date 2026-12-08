@@ -516,18 +516,34 @@ class WagtailBrain:
                 w_label = ", ".join(p["workers"]) if isinstance(p.get("workers"), list) and p.get("workers") else str(p.get("worker") or "?")
                 msg = f"已取消外部派单申请：{w_label} → {p.get('dispatch_repo')}。"
             else:
+                inflight_steps = [s for s in batch_steps if str(s.get("task_id") or "").strip()]
+                unrun_steps = [s for s in batch_steps if not str(s.get("task_id") or "").strip()]
                 rej_errs: list[str] = []
-                for s_item in batch_steps:
+                for s_item in unrun_steps:
                     try:
                         self.hub.reject(str(s_item["approval_id"]))
                     except Exception as exc:
                         rej_errs.append(str(exc))
-                label = " → ".join(f"{s['action']}@{s['worker_id']}" for s in batch_steps)
-                msg = (
-                    f"已取消本地待确认操作（{label}；远端 reject 提示：{'; '.join(rej_errs)}）。"
-                    if rej_errs
-                    else f"已取消待确认操作：{label}。"
-                )
+                if inflight_steps:
+                    inf_label = "、".join(
+                        f"{s['action']}@{s['worker_id']}(task_id={s['task_id']})" for s in inflight_steps
+                    )
+                    unrun_label = " → ".join(f"{s['action']}@{s['worker_id']}" for s in unrun_steps)
+                    parts = [f"以下已派发步骤仍在后台执行中，无法撤回：{inf_label}。"]
+                    if unrun_label:
+                        parts.append(
+                            f"已取消其余未执行步骤（{unrun_label}；远端 reject 提示：{'; '.join(rej_errs)}）。"
+                            if rej_errs
+                            else f"已取消其余未执行步骤：{unrun_label}。"
+                        )
+                    msg = "".join(parts)
+                else:
+                    label = " → ".join(f"{s['action']}@{s['worker_id']}" for s in batch_steps)
+                    msg = (
+                        f"已取消本地待确认操作（{label}；远端 reject 提示：{'; '.join(rej_errs)}）。"
+                        if rej_errs
+                        else f"已取消待确认操作：{label}。"
+                    )
             self.sessions.append_raw_event(sid, "approval.rejected", {"approval_id": aid})
             state["recent_turns"].append({"role": "user", "content": "cancel"})
             state["recent_turns"].append({"role": "assistant", "content": msg})
@@ -619,7 +635,25 @@ class WagtailBrain:
                 if existing_tid:
                     exec_res = self.hub.get_task(existing_tid, wait_s=20.0)
                 else:
-                    exec_res = self.hub.approve(s_aid, wait_s=20.0)
+                    try:
+                        exec_res = self.hub.approve(s_aid, wait_s=20.0)
+                    except Exception as appr_exc:
+                        a_code = getattr(appr_exc, "http_status", None)
+                        a_payload = getattr(appr_exc, "payload", None)
+                        recovered_tid = (
+                            str(a_payload.get("task_id") or "").strip()
+                            if (a_code == 409 and isinstance(a_payload, dict))
+                            else ""
+                        )
+                        if recovered_tid:
+                            # Approval was already consumed on Hub (e.g. lost HTTP response); recover via original task_id
+                            step_item = dict(step_item)
+                            step_item["task_id"] = recovered_tid
+                            batch_steps[idx] = step_item
+                            existing_tid = recovered_tid
+                            exec_res = self.hub.get_task(recovered_tid, wait_s=20.0)
+                        else:
+                            raise
             except Exception as exc:
                 rem_steps = [dict(s) for s in batch_steps[idx:]]
                 rem_pending = dict(rem_steps[0])
@@ -847,8 +881,12 @@ class WagtailBrain:
             res = step.get("result") or {}
             st = res.get("status")
             if st != "completed":
-                err = res.get("error") or st or "unknown error"
-                lines.append(f"❌ `{wid}` · `{act}` 执行未完成：{err}")
+                if st in ("queued", "dispatched"):
+                    tid_s = f"，task_id={res['task_id']}" if res.get("task_id") else ""
+                    lines.append(f"⏳ `{wid}` · `{act}` 仍在后台执行中（状态 `{st}`{tid_s}），稍后发 `/tmux` 查看结果。")
+                else:
+                    err = res.get("error") or st or "unknown error"
+                    lines.append(f"❌ `{wid}` · `{act}` 执行未完成：{err}")
                 continue
             r_data = res.get("result") or {}
             tstate = r_data.get("tui_state") or "active"

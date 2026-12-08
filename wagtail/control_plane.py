@@ -482,13 +482,17 @@ class ControlPlaneState:
             if apr is None:
                 return HTTPStatus.NOT_FOUND, {"error": "unknown approval_id"}
             if apr["consumed"]:
-                return HTTPStatus.CONFLICT, {"error": "approval already consumed"}
+                resp_body: dict = {"error": "approval already consumed"}
+                if not apr.get("rejected") and apr.get("task_id"):
+                    resp_body["task_id"] = apr["task_id"]
+                return HTTPStatus.CONFLICT, resp_body
             if time.time() > apr["expires_at"]:
                 return HTTPStatus.GONE, {"error": "approval expired"}
             if self.workers[apr["worker_id"]]["revoked"]:
                 return HTTPStatus.FORBIDDEN, {"error": "worker revoked"}
             apr["consumed"] = True
             task = self._enqueue_task_locked(apr["worker_id"], apr["type"], apr["params"])
+            apr["task_id"] = task["task_id"]
             view = self._task_view_locked(task)
         self.audit_log("approval.approved", approval_id=approval_id, task_id=view["task_id"], worker_id=view["worker_id"])
         return HTTPStatus.CREATED, view
