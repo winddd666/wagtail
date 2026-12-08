@@ -91,7 +91,7 @@ def _sanitize_terminal_text(text: str, *, strip_braille_art: bool = True) -> str
 
 
 def _detect_tui_state(text: str) -> str:
-    """Classify interactive CLI agent TUI screen state (agy / agyp / codex / claude / shell)."""
+    """Classify interactive CLI agent TUI screen state (agyp / codexp / plain shell)."""
     if not text or not text.strip():
         return "empty"
     tail = "\n".join(text.splitlines()[-25:])
@@ -1089,7 +1089,7 @@ class PythonWorker:
             err = (p1.stderr or p1.stdout or "").strip()
             raise RuntimeError(f"tmux send-keys ({clean_target}) failed: {err[:240]}")
         if press_enter:
-            # 120ms pause prevents Ink/Crossterm/Ratatui TUIs (agy/codex/claude) from treating text+CR as multiline paste
+            # 120ms pause prevents Ink/Crossterm/Ratatui TUIs (agyp/codexp) from treating text+CR as multiline paste
             time.sleep(0.12)
             p2 = self._run_tmux_cmd(["send-keys", "-t", clean_target, "Enter"])
             if p2.returncode != 0:

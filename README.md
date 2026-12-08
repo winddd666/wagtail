@@ -109,6 +109,33 @@ environment when enabling CalDAV. The Brain and OAuth-protected MCP gateway then
 offer `calendar_today`, `calendar_upcoming`, and `calendar_free_slots`.
 The owner-approved Telegram bot offers these tools in private chats.
 
+### 6. Host tmux sessions from Telegram
+
+Python Workers running with `policy_mode: sandbox_exec` expose `tmux` tools
+(Tier-0 nodes are rejected by the Hub capability gate). Typical owner flow:
+
+| Command | Effect |
+| --- | --- |
+| `/tmux` | List panes on all tmux-capable workers (agent label, cwd, git branch) plus the bound pane's latest screen |
+| `/bind <worker_id>:<target>` | Bind this chat to a pane, e.g. `/bind <worker_id>:work:0.0` |
+| `/send <text>` | Type one line into the bound pane and press Enter |
+| `/key <key>` | Send `Enter`, `Escape`, `Up`, `Down`, `Tab`, `BTab`, `Space`, `C-c`, `C-d` or `C-z` |
+| `/unbind` | Clear the binding |
+
+CLI agent presets are limited to `agyp` and `codexp` (`agy` / `codex` are
+aliases). The Brain may only *propose* `tmux_new` / `tmux_send` /
+`tmux_interrupt` / `tmux_kill`; each proposal runs after the owner approves it
+(inline button, `ok`, or `批准`). Proposals expire after 30 minutes, and an
+expired approval is renewed automatically when tapped.
+
+Known trade-offs (hardening tracked in issue #7):
+- `tmux_new` accepts any existing directory except `.ssh` / `.gnupg`; it is
+  not limited to `allowed_roots`.
+- When starting an agent preset, the worker answers the update prompt with
+  `Escape` and the trust prompt for the approved directory with `Enter`.
+- `/send` and `/key` act immediately for allowlisted owners, without a
+  per-action approval card.
+
 ## Roadmap
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the Phase 2 (`M2.0`–`M2.3`) Personal Agent roadmap covering:
