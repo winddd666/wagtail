@@ -18,6 +18,7 @@ import datetime as dt
 from email.message import EmailMessage
 import json
 import os
+import re
 import smtplib
 import ssl
 import subprocess
@@ -338,60 +339,149 @@ def dispatch_dot_smtp(cfg: dict[str, str], payload: dict[str, Any], timeout: int
         return {"ok": False, "status": 0, "body": str(exc)}
 
 
+_TASK_ID_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:[-_]|$)")
+
+
+def _infer_since_from_task_id(task_id: str | None) -> str | None:
+    if not task_id:
+        return None
+    m = _TASK_ID_TS_RE.match(task_id.strip())
+    if not m:
+        return None
+    y, mo, d, hh, mm, ss = m.groups()
+    return f"{y}-{mo}-{d}T{hh}:{mm}:{ss}Z"
+
+
 def check_worker_ack(
     *,
     dispatch_repo: str,
     worker: str,
     issue_number: int | None = None,
     pr_number: int | None = None,
+    task_id: str | None = None,
+    since_iso: str | None = None,
 ) -> dict[str, Any]:
-    """Check whether a worker has ACKed an Issue or PR (eyes reaction, status:running/review, or bot comment/review)."""
+    """Check whether a worker has ACKed an Issue or PR (round-scoped eyes reaction, status label, or review/comment)."""
     num = pr_number if pr_number is not None else issue_number
     if num is None:
         raise ValueError("Either issue_number or pr_number is required for --check-ack.")
+    w = worker.strip().lower()
     bot_logins = {
         "qbot": {"qbot-worker", "qbot-worker[bot]"},
         "dot": {"dot-workerr", "dot-workerr[bot]"},
-    }.get(worker, {worker})
+    }.get(w, {w})
 
+    tid = (task_id or "").strip() or None
+    eff_since = (since_iso or "").strip() or _infer_since_from_task_id(tid)
     signals: list[str] = []
-    # 1. Check eyes reaction on Issue/PR (PRs share the issues reactions endpoint).
-    raw_react = _run_gh(["api", f"repos/{dispatch_repo}/issues/{num}/reactions"])
-    for item in json.loads(raw_react):
-        login = (item.get("user") or {}).get("login", "")
-        if login in bot_logins and item.get("content") == "eyes":
-            signals.append(f"reaction:eyes({login})")
+    hints: list[str] = []
 
-    # 2. Check labels & comments.
+    raw_react = _run_gh(["api", f"repos/{dispatch_repo}/issues/{num}/reactions?per_page=100"])
+    bot_eyes = [
+        item for item in json.loads(raw_react)
+        if (item.get("user") or {}).get("login", "") in bot_logins and item.get("content") == "eyes"
+    ]
+
+    has_prior_bot_review = False
+    latest_bot_review_ts = ""
+    candidate_cmd_ids: list[int] = []
     if pr_number is not None:
-        raw_pr = _run_gh(["pr", "view", str(pr_number), "-R", dispatch_repo, "--json", "reviews,comments,labels"])
-        pr_data = json.loads(raw_pr)
-        for rev in pr_data.get("reviews", []):
-            login = (rev.get("author") or {}).get("login", "")
+        revs = json.loads(_run_gh(["api", f"repos/{dispatch_repo}/pulls/{num}/reviews?per_page=100"]))
+        for rev in revs if isinstance(revs, list) else []:
+            login = (rev.get("user") or {}).get("login", "")
             if login in bot_logins:
+                has_prior_bot_review = True
+                submitted = str(rev.get("submitted_at") or "")
+                if submitted > latest_bot_review_ts:
+                    latest_bot_review_ts = submitted
+                body = str(rev.get("body") or "")
+                if tid and tid not in body:
+                    continue
+                if eff_since and submitted and submitted < eff_since:
+                    continue
                 signals.append(f"pr_review:{rev.get('state', 'COMMENTED')}({login})")
-        for c in pr_data.get("comments", []):
-            login = (c.get("author") or {}).get("login", "")
+        coms = json.loads(_run_gh(["api", f"repos/{dispatch_repo}/issues/{num}/comments?per_page=100"]))
+        for c in coms if isinstance(coms, list) else []:
+            login = (c.get("user") or {}).get("login", "")
+            created = str(c.get("created_at") or "")
+            body = str(c.get("body") or "")
+            first_line = body.strip().splitlines()[0].strip().lower() if body.strip() else ""
+            if first_line == "/review" or first_line.startswith("/review "):
+                req_tokens = [tok.strip().lower() for tok in first_line.split()[1:] if tok.strip()]
+                if (not req_tokens) or (w in req_tokens):
+                    if (not eff_since or not created or created >= eff_since) and (
+                        not latest_bot_review_ts or not created or created > latest_bot_review_ts
+                    ):
+                        cid_val = c.get("id")
+                        if isinstance(cid_val, int):
+                            candidate_cmd_ids.append(cid_val)
             if login in bot_logins:
+                if tid and tid not in body:
+                    continue
+                if eff_since and created and created < eff_since:
+                    continue
                 signals.append(f"pr_comment({login})")
     else:
         raw_issue = _run_gh(["issue", "view", str(issue_number), "-R", dispatch_repo, "--json", "labels,comments"])
         issue_data = json.loads(raw_issue)
         label_names = {lb.get("name", "") for lb in issue_data.get("labels", [])}
-        for st in ("status:running", "status:review", "status:done", "status:blocked"):
-            if st in label_names:
-                signals.append(f"label:{st}")
-        for c in issue_data.get("comments", []):
-            login = (c.get("author") or {}).get("login", "")
+        if not tid and not eff_since:
+            for st in ("status:running", "status:review", "status:done", "status:blocked"):
+                if st in label_names:
+                    signals.append(f"label:{st}")
+        coms = json.loads(_run_gh(["api", f"repos/{dispatch_repo}/issues/{num}/comments?per_page=100"]))
+        for c in coms if isinstance(coms, list) else []:
+            login = (c.get("user") or {}).get("login", "")
             if login in bot_logins:
+                created = str(c.get("created_at") or "")
+                body = str(c.get("body") or "")
+                if tid and tid not in body:
+                    continue
+                if eff_since and created and created < eff_since:
+                    continue
                 signals.append(f"issue_comment({login})")
+
+    for item in bot_eyes:
+        login = (item.get("user") or {}).get("login", "")
+        created = str(item.get("created_at") or "")
+        if eff_since:
+            if created >= eff_since:
+                signals.append(f"reaction:eyes({login}@{created})")
+            else:
+                hints.append(f"prior_reaction:eyes({login}@{created})")
+        elif tid is not None:
+            if not has_prior_bot_review:
+                signals.append(f"reaction:eyes({login}@{created})")
+            else:
+                hints.append(f"prior_reaction:eyes({login}@{created})")
+        else:
+            signals.append(f"reaction:eyes({login})")
+
+    if pr_number is not None and not signals and candidate_cmd_ids:
+        for cmd_id in reversed(candidate_cmd_ids[-3:]):
+            cmd_reacts = json.loads(
+                _run_gh(["api", f"repos/{dispatch_repo}/issues/comments/{cmd_id}/reactions?per_page=50"])
+            )
+            for item in cmd_reacts if isinstance(cmd_reacts, list) else []:
+                login = (item.get("user") or {}).get("login", "")
+                if login in bot_logins and item.get("content") == "eyes":
+                    created = str(item.get("created_at") or "")
+                    if eff_since and created and created < eff_since:
+                        hints.append(f"prior_comment_reaction:eyes({login}#c{cmd_id}@{created})")
+                        continue
+                    signals.append(f"comment_reaction:eyes({login}#c{cmd_id})")
+            if signals:
+                break
 
     return {
         "acked": bool(signals),
         "worker": worker,
         "repo": dispatch_repo,
         "target": f"PR #{pr_number}" if pr_number is not None else f"Issue #{issue_number}",
+        "task_id": tid,
+        "since_iso": eff_since,
         "signals": signals,
+        "hints": hints,
     }
 
 
@@ -487,6 +577,7 @@ def main() -> int:
     parser.add_argument("--pr", type=int, help="Existing PR number in --dispatch-repo for native in-place PR review.")
     parser.add_argument("--no-issue-update", action="store_true", help="Skip gh issue label/comment update when re-ringing an existing --issue.")
     parser.add_argument("--check-ack", action="store_true", help="Only check whether the worker has ACKed --issue or --pr and exit.")
+    parser.add_argument("--since", dest="since_iso", help="Optional UTC ISO-8601 floor for --check-ack (auto-inferred from timestamped --task-id).")
     parser.add_argument("--comment", help="Optional comment to post on --issue or --pr before waking the worker.")
     parser.add_argument("--callback-url", help="Optional HTTPS callback URL for completion notification.")
     parser.add_argument("--data-json", help="Optional extra JSON object merged into payload.data.")
@@ -500,6 +591,8 @@ def main() -> int:
             worker=args.worker,
             issue_number=args.issue,
             pr_number=args.pr,
+            task_id=args.task_id,
+            since_iso=args.since_iso,
         )
         print(json.dumps(ack, ensure_ascii=False, indent=2))
         return 0 if ack["acked"] else 2

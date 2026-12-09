@@ -18,6 +18,7 @@ from email.message import EmailMessage
 import json
 import os
 from pathlib import Path
+import re
 import smtplib
 import ssl
 from typing import Any
@@ -46,6 +47,19 @@ BOT_LOGINS = {
     "qbot": {"qbot-worker", "qbot-worker[bot]"},
     "dot": {"dot-workerr", "dot-workerr[bot]"},
 }
+
+_TASK_ID_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:[-_]|$)")
+
+
+def _infer_since_from_task_id(task_id: str | None) -> str | None:
+    """Derive a UTC ISO-8601 floor from standard 'YYYYMMDD-HHMMSS-<hex>' task IDs."""
+    if not task_id:
+        return None
+    m = _TASK_ID_TS_RE.match(task_id.strip())
+    if not m:
+        return None
+    y, mo, d, hh, mm, ss = m.groups()
+    return f"{y}-{mo}-{d}T{hh}:{mm}:{ss}Z"
 
 
 class ExternalWorkerTools:
@@ -195,6 +209,7 @@ class ExternalWorkerTools:
         task_id: str | None = None,
         since_iso: str | None = None,
         target_repo: str | None = None,
+        trigger_comment_id: int | None = None,
     ) -> str:
         w = (worker or "").strip().lower()
         if w not in VALID_WORKERS:
@@ -212,7 +227,8 @@ class ExternalWorkerTools:
             return "错误：必须提供 pr_number 或 issue_number。"
         num = int(num)
         tid = (task_id or "").strip() or None
-        since = (since_iso or "").strip() or None
+        explicit_since = (since_iso or "").strip() or None
+        eff_since = explicit_since or _infer_since_from_task_id(tid)
         logins = BOT_LOGINS.get(w, {w})
         signals: list[str] = []
         hints: list[str] = []
@@ -225,7 +241,9 @@ class ExternalWorkerTools:
 
             has_prior_bot_review = False
             latest_bot_review_ts = ""
-            latest_review_cmd_id: int | None = None
+            candidate_cmd_ids: list[int] = []
+            if trigger_comment_id is not None and int(trigger_comment_id) > 0:
+                candidate_cmd_ids.append(int(trigger_comment_id))
             if pr_number is not None:
                 reviews = self._github_get_json(f"/repos/{query_repo}/pulls/{num}/reviews?per_page=100")
                 for rev in reviews if isinstance(reviews, list) else []:
@@ -238,7 +256,7 @@ class ExternalWorkerTools:
                         body = str(rev.get("body") or "")
                         if tid and tid not in body:
                             continue
-                        if since and submitted and submitted < since:
+                        if eff_since and submitted and submitted < eff_since:
                             continue
                         signals.append(f"pr_review:{rev.get('state', 'COMMENTED')}({login})")
                 comments = self._github_get_json(f"/repos/{query_repo}/issues/{num}/comments?per_page=100")
@@ -248,20 +266,25 @@ class ExternalWorkerTools:
                     body = str(c.get("body") or "")
                     first_line = body.strip().splitlines()[0].strip().lower() if body.strip() else ""
                     if first_line == "/review" or first_line.startswith("/review "):
-                        if (not since or not created or created >= since) and (not latest_bot_review_ts or not created or created > latest_bot_review_ts):
-                            cid_val = c.get("id")
-                            if isinstance(cid_val, int):
-                                latest_review_cmd_id = cid_val
+                        req_tokens = [tok.strip().lower() for tok in first_line.split()[1:] if tok.strip()]
+                        targets_worker = (not req_tokens) or (w in req_tokens)
+                        if targets_worker:
+                            if (not eff_since or not created or created >= eff_since) and (
+                                not latest_bot_review_ts or not created or created > latest_bot_review_ts
+                            ):
+                                cid_val = c.get("id")
+                                if isinstance(cid_val, int) and cid_val not in candidate_cmd_ids:
+                                    candidate_cmd_ids.append(cid_val)
                     if login in logins:
                         if tid and tid not in body:
                             continue
-                        if since and created and created < since:
+                        if eff_since and created and created < eff_since:
                             continue
                         signals.append(f"pr_comment({login})")
             else:
                 issue = self._github_get_json(f"/repos/{query_repo}/issues/{num}")
                 labels = {lb.get("name", "") for lb in (issue.get("labels") or []) if isinstance(lb, dict)}
-                if not tid and not since:
+                if not tid and not eff_since:
                     for st in ("status:running", "status:review", "status:done", "status:blocked"):
                         if st in labels:
                             signals.append(f"label:{st}")
@@ -273,39 +296,43 @@ class ExternalWorkerTools:
                         body = str(c.get("body") or "")
                         if tid and tid not in body:
                             continue
-                        if since and created and created < since:
+                        if eff_since and created and created < eff_since:
                             continue
                         signals.append(f"issue_comment({login})")
 
             for item in bot_eyes:
                 login = ((item.get("user") or {}).get("login") or "")
                 created = str(item.get("created_at") or "")
-                if since:
-                    if created >= since:
+                if eff_since:
+                    if created >= eff_since:
                         signals.append(f"reaction:eyes({login}@{created})")
                     else:
                         hints.append(f"prior_reaction:eyes({login}@{created})")
                 elif tid is not None:
-                    # First-round dispatch OR refreshed eyes created AFTER the bot's latest prior review counts as ACK
-                    if (not has_prior_bot_review) or (created and latest_bot_review_ts and created > latest_bot_review_ts):
+                    # Without a verifiable round timestamp floor, only first-round (no prior review) can accept untimestamped PR eyes
+                    if not has_prior_bot_review:
                         signals.append(f"reaction:eyes({login}@{created})")
                     else:
                         hints.append(f"prior_reaction:eyes({login}@{created})")
                 else:
                     signals.append(f"reaction:eyes({login})")
 
-            # v4 silent re-review ACK: check eyes reaction on the latest triggering /review comment
-            if pr_number is not None and not signals and latest_review_cmd_id is not None:
-                cmd_reactions = self._github_get_json(
-                    f"/repos/{query_repo}/issues/comments/{latest_review_cmd_id}/reactions?per_page=50"
-                )
-                for item in cmd_reactions if isinstance(cmd_reactions, list) else []:
-                    login = ((item.get("user") or {}).get("login") or "")
-                    if login in logins and item.get("content") == "eyes":
-                        created = str(item.get("created_at") or "")
-                        if since and created and created < since:
-                            continue
-                        signals.append(f"comment_reaction:eyes({login}#c{latest_review_cmd_id})")
+            # v4 silent re-review ACK: check eyes reaction on matching /review trigger comment(s), newest first
+            if pr_number is not None and not signals and candidate_cmd_ids:
+                for cmd_id in reversed(candidate_cmd_ids[-3:]):
+                    cmd_reactions = self._github_get_json(
+                        f"/repos/{query_repo}/issues/comments/{cmd_id}/reactions?per_page=50"
+                    )
+                    for item in cmd_reactions if isinstance(cmd_reactions, list) else []:
+                        login = ((item.get("user") or {}).get("login") or "")
+                        if login in logins and item.get("content") == "eyes":
+                            created = str(item.get("created_at") or "")
+                            if eff_since and created and created < eff_since:
+                                hints.append(f"prior_comment_reaction:eyes({login}#c{cmd_id}@{created})")
+                                continue
+                            signals.append(f"comment_reaction:eyes({login}#c{cmd_id})")
+                    if signals:
+                        break
         except Exception as exc:
             return f"错误：检查 ACK 失败：{exc}"
 
@@ -316,7 +343,7 @@ class ExternalWorkerTools:
             "repo": repo,
             "target": f"PR #{num}" if pr_number is not None else f"Issue #{num}",
             "task_id": tid,
-            "since_iso": since,
+            "since_iso": eff_since,
             "signals": signals,
             "hints": hints,
         }, ensure_ascii=False)
@@ -499,6 +526,7 @@ class ExternalWorkerTools:
                     "task_id": Parameter("Optional task_id to verify round-specific ACK/review instead of stale prior signals.", required=False),
                     "since_iso": Parameter("Optional UTC ISO timestamp floor (e.g. '2026-12-07T04:00:00Z') to ignore older reactions/reviews.", required=False),
                     "target_repo": Parameter("Optional target code repo ('owner/repo') for cross-repo PR ACK checks.", required=False),
+                    "trigger_comment_id": Parameter("Optional GitHub comment ID of the triggering /review comment to check silent eyes ACK directly.", kind="integer", required=False),
                 },
                 self.check_ack,
                 concurrency="shared",
