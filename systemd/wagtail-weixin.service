@@ -1,0 +1,22 @@
+[Unit]
+Description=Wagtail WeChat ClawBot (iLink) Edge Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/wagtail
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m wagtail.weixin_daemon \
+  --token-file %h/.config/wagtail/weixin/.ilink_token.json \
+  --state-dir %h/.config/wagtail/weixin/state \
+  --allow-from <OWNER_WEIXIN_ID> \
+  --brain-url https://hub.example.com \
+  --brain-token-file %h/.config/wagtail/weixin/channel.token
+# Exit code 14 = iLink bot_token expired (errcode=-14); do not spin-retry until QR re-login
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=14
+
+[Install]
+WantedBy=default.target

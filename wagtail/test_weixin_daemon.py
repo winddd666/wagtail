@@ -1,0 +1,302 @@
+"""End-to-end offline tests for ``wagtail.weixin_daemon`` & ``wagtail.weixin_channel_api``."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import pathlib
+import stat
+import tempfile
+import threading
+import time
+import unittest
+
+from wagtail.test_weixin_transport import _MockWeixinServer
+from wagtail.weixin_channel_api import (
+    ChannelBridgeServer,
+    ChannelTurnRequest,
+    WeixinChannelBridgeHandler,
+)
+from wagtail.weixin_daemon import (
+    EXIT_OK,
+    EXIT_TOKEN_EXPIRED,
+    EchoDebugBackend,
+    WeixinDaemon,
+    build_daemon_from_args,
+)
+from wagtail.weixin_transport import (
+    ILinkClient,
+    ITEM_FILE,
+    ITEM_TEXT,
+    MSG_TYPE_INBOUND,
+    RemoteBrainHTTPBackend,
+    WeixinMediaTransfer,
+    WeixinStateStore,
+    WeixinTransport,
+    aes128_ecb_pkcs7,
+)
+
+
+class TestWeixinChannelBridgeAPI(unittest.TestCase):
+    def test_auth_validation_oversize_and_secret_redaction(self) -> None:
+        secret = "SUPER-SECRET-CHANNEL-BRIDGE-TOKEN"
+
+        def _turn(req: ChannelTurnRequest) -> str:
+            if req.text == "boom":
+                raise RuntimeError(f"internal trace with {secret}")
+            return f"ack:{req.session_id}:{req.text}:{len(req.attachments)}"
+
+        handler = WeixinChannelBridgeHandler(secret, _turn, max_body_bytes=2048)
+
+        # 401 on missing or wrong bearer token
+        code, resp = handler.handle_http_turn(None, b"{}")
+        self.assertEqual(code, 401)
+        self.assertFalse(resp["ok"])
+        code, _ = handler.handle_http_turn("Bearer wrong-token", b"{}")
+        self.assertEqual(code, 401)
+
+        # 413 on oversize body
+        code, _ = handler.handle_http_turn(f"Bearer {secret}", b"x" * 3000)
+        self.assertEqual(code, 413)
+
+        # 400 on unsupported channel or empty text+attachments
+        code, _ = handler.handle_http_turn(
+            f"Bearer {secret}",
+            json.dumps({"channel": "irc", "session_id": "s1", "sender_id": "u1", "text": "hi"}).encode(),
+        )
+        self.assertEqual(code, 400)
+        code, _ = handler.handle_http_turn(
+            f"Bearer {secret}",
+            json.dumps({"channel": "weixin", "session_id": "s1", "sender_id": "u1", "text": ""}).encode(),
+        )
+        self.assertEqual(code, 400)
+
+        # 500 redacts auth token from exception message
+        code, resp = handler.handle_http_turn(
+            f"Bearer {secret}",
+            json.dumps({"channel": "weixin", "session_id": "s1", "sender_id": "u1", "text": "boom"}).encode(),
+        )
+        self.assertEqual(code, 500)
+        self.assertNotIn(secret, resp["error"])
+        self.assertIn("<REDACTED>", resp["error"])
+
+        # 200 valid request with attachments
+        code, resp = handler.handle_http_turn(
+            f"Bearer {secret}",
+            json.dumps(
+                {
+                    "channel": "weixin",
+                    "session_id": "wx-abc123",
+                    "sender_id": "owner@im.wechat",
+                    "text": "请总结附件",
+                    "attachments": [{"name": "note.txt", "path": "/tmp/note.txt", "size": 42, "sha256": "deadbeef"}],
+                }
+            ).encode(),
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["reply"], "ack:wx-abc123:请总结附件:1")
+
+
+class TestWeixinDaemonEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ilink = _MockWeixinServer()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = pathlib.Path(self.tmp.name) / "state"
+        self.brain_calls: list[ChannelTurnRequest] = []
+        self.bridge_token = "bridge-test-token-42"
+
+        def _fake_brain(req: ChannelTurnRequest) -> str:
+            self.brain_calls.append(req)
+            if req.text == "slow-1":
+                time.sleep(0.08)
+            att_suffix = f" [att={req.attachments[0]['name']}]" if req.attachments else ""
+            return f"**Brain回复**: {req.text}{att_suffix}"
+
+        self.bridge_handler = WeixinChannelBridgeHandler(self.bridge_token, _fake_brain)
+        self.bridge_server = ChannelBridgeServer(self.bridge_handler, host="127.0.0.1", port=0)
+        self.bridge_server.start()
+
+    def tearDown(self) -> None:
+        self.bridge_server.close()
+        self.ilink.close()
+        self.tmp.cleanup()
+
+    def _make_daemon(self, *, push_budget: int = 3) -> WeixinDaemon:
+        state = WeixinStateStore(self.state_dir)
+        client = ILinkClient("tok-e2e-1", base_url=self.ilink.base_url)
+        media = WeixinMediaTransfer(
+            client,
+            self.state_dir / "inbox",
+            max_bytes=4096,
+            cdn_base=f"{self.ilink.base_url}/c2c",
+            allow_test_http_host="127.0.0.1",
+        )
+        transport = WeixinTransport(
+            client,
+            state,
+            allow_from={"owner_e2e@im.wechat"},
+            push_budget=push_budget,
+            retry_backoff_s=0.01,
+            media_transfer=media,
+        )
+        backend = RemoteBrainHTTPBackend(self.bridge_server.base_url, self.bridge_token)
+        return WeixinDaemon(
+            transport,
+            backend,
+            backend_mode="remote_brain",
+            poll_timeout_s=2.0,
+            error_backoff_s=0.05,
+            outbox_interval_s=0.05,
+            log_fn=lambda _msg: None,
+        )
+
+    def test_full_pipeline_local_cmd_fifo_ordering_encrypted_attachment_and_outbox(self) -> None:
+        daemon = self._make_daemon(push_budget=2)
+
+        # Pre-queue 1 proactive outbox message (cannot send yet until inbound refreshes context_token)
+        outbox_file = daemon.transport.state.enqueue_outbox("后台 Watcher 通知：任务已完成")
+
+        # Encrypt an inbound file on the mock CDN
+        doc_bytes = b"Wagtail Weixin E2E Attachment Content\n"
+        aes_key = os.urandom(16)
+        self.ilink.cdn_blobs["e2e-file-1"] = aes128_ecb_pkcs7(doc_bytes, aes_key, encrypt=True, force_stdlib=True)
+
+        # Enqueue one poll batch containing: /ping + slow-1 + fast-2 (with encrypted file)
+        self.ilink.updates_queue.append(
+            (
+                200,
+                {
+                    "ret": 0,
+                    "get_updates_buf": "cur-e2e-1",
+                    "msgs": [
+                        {
+                            "message_type": MSG_TYPE_INBOUND,
+                            "from_user_id": "owner_e2e@im.wechat",
+                            "context_token": "ctx-e2e-1",
+                            "item_list": [{"type": ITEM_TEXT, "text_item": {"text": "/ping"}}],
+                        },
+                        {
+                            "message_type": MSG_TYPE_INBOUND,
+                            "from_user_id": "owner_e2e@im.wechat",
+                            "context_token": "ctx-e2e-1",
+                            "item_list": [{"type": ITEM_TEXT, "text_item": {"text": "slow-1"}}],
+                        },
+                        {
+                            "message_type": MSG_TYPE_INBOUND,
+                            "from_user_id": "owner_e2e@im.wechat",
+                            "context_token": "ctx-e2e-1",
+                            "item_list": [
+                                {"type": ITEM_TEXT, "text_item": {"text": "fast-2"}},
+                                {
+                                    "type": ITEM_FILE,
+                                    "file_item": {
+                                        "file_name": "design.md",
+                                        "len": str(len(doc_bytes)),
+                                        "media": {
+                                            "encrypt_query_param": "e2e-file-1",
+                                            "aes_key": base64.b64encode(aes_key).decode("ascii"),
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            )
+        )
+
+        # Run daemon in a background thread and stop cleanly once all turns & outbox settle
+        rc_holder: list[int] = []
+        t = threading.Thread(target=lambda: rc_holder.append(daemon.run()), daemon=True)
+        t.start()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if len(self.brain_calls) >= 2 and not outbox_file.is_file():
+                break
+            time.sleep(0.05)
+
+        daemon.stop_event.set()
+        t.join(timeout=5.0)
+        self.assertEqual(rc_holder, [EXIT_OK])
+
+        # Verify /ping never hit Brain, and slow-1 arrived strictly before fast-2 (FIFO per sender)
+        self.assertEqual([c.text for c in self.brain_calls], ["slow-1", "fast-2"])
+        self.assertEqual(len(self.brain_calls[1].attachments), 1)
+        att_info = self.brain_calls[1].attachments[0]
+        self.assertEqual(att_info["name"], "design.md")
+        saved_path = pathlib.Path(att_info["path"])
+        self.assertEqual(saved_path.read_bytes(), doc_bytes)
+        self.assertEqual(stat.S_IMODE(saved_path.stat().st_mode), 0o600)
+
+        # Verify all 4 outbound messages reached iLink (/ping + outbox + slow-1 reply + fast-2 reply)
+        sent_texts = [
+            r["json"]["msg"]["item_list"][0]["text_item"]["text"]
+            for r in self.ilink.requests
+            if r["path"] == "/ilink/bot/sendmessage"
+        ]
+        self.assertTrue(any("pong · Weixin Edge 在线" in s for s in sent_texts))
+        self.assertTrue(any("后台 Watcher 通知：任务已完成" in s for s in sent_texts))
+        self.assertTrue(any("Brain回复: slow-1" in s for s in sent_texts))
+        self.assertTrue(any("Brain回复: fast-2 [att=design.md]" in s for s in sent_texts))
+        # Markdown ** must have been stripped by format_for_weixin
+        self.assertFalse(any("**" in s for s in sent_texts))
+
+        # Verify health.json written with 0o600 permissions
+        health_path = self.state_dir / "health.json"
+        self.assertTrue(health_path.is_file())
+        self.assertEqual(stat.S_IMODE(health_path.stat().st_mode), 0o600)
+        health = json.loads(health_path.read_text(encoding="utf-8"))
+        self.assertEqual(health["status"], "stopped")
+        self.assertGreaterEqual(health["turns_handled"], 3)
+        self.assertEqual(health["outbox_delivered"], 1)
+
+    def test_token_expired_exits_with_code_14_and_writes_marker(self) -> None:
+        daemon = self._make_daemon()
+        self.ilink.updates_queue.append((200, {"errcode": -14, "errmsg": "token expired"}))
+
+        rc = daemon.run()
+        self.assertEqual(rc, EXIT_TOKEN_EXPIRED)
+
+        marker = self.state_dir / "token_expired.json"
+        self.assertTrue(marker.is_file())
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        health = json.loads((self.state_dir / "health.json").read_text(encoding="utf-8"))
+        self.assertEqual(health["status"], "token_expired")
+        # Must NOT spin-retry getupdates after errcode=-14
+        poll_reqs = [r for r in self.ilink.requests if r["path"] == "/ilink/bot/getupdates"]
+        self.assertEqual(len(poll_reqs), 1)
+
+    def test_echo_debug_backend_and_cli_arg_builder(self) -> None:
+        token_file = pathlib.Path(self.tmp.name) / ".ilink_token.json"
+        token_file.write_text(
+            json.dumps({"bot_token": "tok-echo", "baseurl": self.ilink.base_url}),
+            encoding="utf-8",
+        )
+        args = argparse.Namespace(
+            token_file=str(token_file),
+            state_dir=str(self.state_dir),
+            allow_from="owner_e2e@im.wechat",
+            brain_url="",
+            brain_token_file="",
+            brain_token_env="WAGTAIL_CHANNEL_TOKEN",
+            ca_cert="",
+            dry_run_echo=True,
+            push_budget=5,
+            context_ttl_s=3600.0,
+            max_msg_chars=3500,
+            max_file_bytes=4096,
+            poll_timeout_s=5.0,
+            outbox_interval_s=1.0,
+            brain_timeout_s=30.0,
+        )
+        daemon = build_daemon_from_args(args)
+        self.assertIsInstance(daemon.backend, EchoDebugBackend)
+        self.assertEqual(daemon.backend_mode, "dry_run_echo")
+
+
+if __name__ == "__main__":
+    unittest.main()

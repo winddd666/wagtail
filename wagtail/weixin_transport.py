@@ -1178,14 +1178,21 @@ class RemoteBrainHTTPBackend:
         self.session_prefix = session_prefix
         self._opener = _build_http_opener(prefer_ipv4=False, allow_redirects=False, ca_cert=ca_cert)
 
-    def handle_inbound(self, msg: WeixinInboundMsg) -> str:
+    def handle_inbound(
+        self,
+        msg: WeixinInboundMsg,
+        *,
+        attachments: list[dict] | None = None,
+    ) -> str:
         sid_hash = hashlib.sha256(msg.sender_id.encode("utf-8")).hexdigest()[:12]
-        payload = {
+        payload: dict = {
             "channel": "weixin",
             "session_id": f"{self.session_prefix}-{sid_hash}",
             "sender_id": msg.sender_id,
             "text": msg.text,
         }
+        if attachments:
+            payload["attachments"] = attachments
         req = urllib.request.Request(
             f"{self.endpoint_url}/api/v1/channel/turn",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
