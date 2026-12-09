@@ -11,13 +11,20 @@ inactive for >= 7 days, and synthesizes incremental updates into:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import pathlib
 import re
 import threading
 import time
 from typing import Callable
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from .consolidate import _extract_json_object
 from .core_state import (
@@ -29,19 +36,106 @@ from .core_state import (
     utc_now,
 )
 from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
+from .worker_py import _sanitize_git_remote_url
 
 
 _SYNC_LOCK_GUARD = threading.Lock()
+_PATH_SYNC_LOCKS: dict[str, threading.Lock] = {}
 _GIT_URL_CLEAN_RE = re.compile(r"^(?:ssh://|https?://|git@)")
+_DISPOSITION_ALIASES = {
+    "skip": "skip",
+    "noop": "skip",
+    "ignore": "skip",
+    "update_session": "update_session",
+    "update": "update_session",
+    "new_session": "new_session",
+    "new": "new_session",
+    "create": "new_session",
+    "create_session": "new_session",
+}
 
 
-def _get_store_sync_lock(store: WagtailCoreStore) -> threading.Lock:
+def _strict_bool(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    if isinstance(val, int):
+        return val != 0
+    return False
+
+
+def _normalize_disposition(raw_val) -> str:
+    clean = str(raw_val or "").strip().lower()
+    mapped = _DISPOSITION_ALIASES.get(clean)
+    if mapped is None:
+        raise ValueError(f"invalid digest disposition {raw_val!r}; expected skip, update_session, or new_session")
+    return mapped
+
+
+def _unwrap_hub_task_result(raw: dict | None, *, worker_id: str, task_type: str) -> dict:
+    """Unwrap ``HubClient.run_readonly_task`` task envelope (``{status, result, error}``)."""
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"{task_type} returned non-object response")
+    if "status" not in raw:
+        return raw
+    status = str(raw.get("status") or "").strip().lower()
+    if status == "completed":
+        inner = raw.get("result")
+        return inner if isinstance(inner, dict) else {}
+    err = str(raw.get("error") or "").strip()
+    if status == "failed":
+        raise RuntimeError(err or f"{task_type} failed on {worker_id}")
+    raise RuntimeError(f"{task_type} not completed (status={status!r}{': ' + err if err else ''})")
+
+
+def _get_path_thread_lock(store: WagtailCoreStore) -> threading.Lock:
+    key = (
+        f"db:{store.db_path.resolve()}"
+        if store.state_dir is not None and str(store.db_path) != ":memory:"
+        else f"mem:{id(store)}"
+    )
     with _SYNC_LOCK_GUARD:
-        lock = getattr(store, "_session_sync_lock", None)
+        lock = _PATH_SYNC_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
-            setattr(store, "_session_sync_lock", lock)
+            _PATH_SYNC_LOCKS[key] = lock
         return lock
+
+
+@contextmanager
+def _acquire_sync_lock(store: WagtailCoreStore, *, blocking: bool):
+    """Acquire both process-wide path lock and cross-process ``flock`` on ``state_dir``."""
+    tlock = _get_path_thread_lock(store)
+    if not tlock.acquire(blocking=blocking):
+        yield False
+        return
+    lock_fd: int | None = None
+    try:
+        if fcntl is not None and store.state_dir is not None:
+            lock_path = store.state_dir / ".session_sync.lock"
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            try:
+                fcntl.flock(lock_fd, flags)
+            except BlockingIOError:
+                os.close(lock_fd)
+                lock_fd = None
+                yield False
+                return
+        yield True
+    finally:
+        if lock_fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        tlock.release()
 
 
 def normalize_git_remote(url: str) -> str:
@@ -200,6 +294,16 @@ def _build_digest_prompt(
             }
         )
 
+    sanitized_repos = []
+    for rep in delta.get("detected_repos") or []:
+        if isinstance(rep, dict):
+            sanitized_repos.append(
+                {
+                    **rep,
+                    "remote_url": _sanitize_git_remote_url(str(rep.get("remote_url") or "")),
+                }
+            )
+
     payload = {
         "worker_id": worker_id,
         "agent_kind": delta.get("agent_kind"),
@@ -207,7 +311,7 @@ def _build_digest_prompt(
         "cwd": delta.get("cwd"),
         "git_root": delta.get("git_root"),
         "git_branch": delta.get("git_branch"),
-        "detected_repos": delta.get("detected_repos") or [],
+        "detected_repos": sanitized_repos,
         "prior_linked_session_id": prior_session_id,
         "candidate_project_slugs": candidate_slugs,
         "known_projects": relevant_projects[:30],
@@ -288,28 +392,29 @@ def sync_logical_sessions(
     min_idle_s: int = 1200,
     lookback_hours: int = 48,
     max_files_per_worker: int = 5,
+    max_batch_passes: int | None = None,
+    max_chars_per_file: int = 12000,
     stale_days: int = 7,
     export_dir: str | pathlib.Path | None = None,
     blocking: bool = True,
     now_ts: float | None = None,
 ) -> dict:
     """Poll online dev workers, auto-pause 7d stale sessions, and digest transcript deltas."""
-    lock = _get_store_sync_lock(store)
-    if not lock.acquire(blocking=blocking):
-        return {
-            "ok": True,
-            "skipped": True,
-            "reason": "sync_in_progress",
-            "auto_paused": [],
-            "workers_scanned": [],
-            "updated_sessions": [],
-            "created_sessions": [],
-            "closed_sessions": [],
-            "episodes_recorded": [],
-            "errors": [],
-        }
+    with _acquire_sync_lock(store, blocking=blocking) as acquired:
+        if not acquired:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "sync_in_progress",
+                "auto_paused": [],
+                "workers_scanned": [],
+                "updated_sessions": [],
+                "created_sessions": [],
+                "closed_sessions": [],
+                "episodes_recorded": [],
+                "errors": [],
+            }
 
-    try:
         now_epoch = float(now_ts) if now_ts is not None else time.time()
         now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -365,44 +470,12 @@ def sync_logical_sessions(
             }
 
         since_mtime = max(0.0, now_epoch - float(lookback_hours) * 3600.0)
-
-        def _poll_one_worker(w_info: dict) -> tuple[str, dict | None, dict | None, str | None]:
-            wid = str(w_info["worker_id"])
-            w_caps = w_info.get("capabilities") or []
-            existing_cursors = {
-                c["native_key"] if "native_key" in c else f"{c['agent_kind']}:{c['native_session_id']}": c["byte_offset"]
-                for c in store.list_transcript_cursors(worker_id=wid, limit=250)
-            }
-            scan_res = None
-            tmux_res = None
-            err_msg = None
-            try:
-                scan_res = hub.run_readonly_task(
-                    wid,
-                    "transcript_scan",
-                    {
-                        "cursors": existing_cursors,
-                        "since_mtime": since_mtime,
-                        "min_idle_s": int(min_idle_s),
-                        "max_files": int(max_files_per_worker),
-                        "max_chars_per_file": 12000,
-                    },
-                    wait_s=15.0,
-                )
-            except Exception as exc:
-                err_msg = f"{wid}: transcript_scan failed: {exc}"
-            if not w_caps or "tmux_list" in w_caps:
-                try:
-                    tmux_res = hub.run_readonly_task(wid, "tmux_list", {}, wait_s=6.0)
-                except Exception:
-                    tmux_res = None
-            return wid, scan_res, tmux_res, err_msg
-
-        if len(eligible_workers) > 1:
-            with ThreadPoolExecutor(max_workers=min(4, len(eligible_workers))) as pool:
-                polled = list(pool.map(_poll_one_worker, eligible_workers))
-        else:
-            polled = [_poll_one_worker(eligible_workers[0])]
+        eff_max_chars = max(500, min(32000, int(max_chars_per_file)))
+        eff_max_passes = (
+            max(1, min(10, int(max_batch_passes)))
+            if max_batch_passes is not None
+            else (3 if int(min_idle_s) == 0 else 2)
+        )
 
         projects = store.list_projects()
         known_project_map = {p["slug"]: p for p in projects}
@@ -414,162 +487,394 @@ def sync_logical_sessions(
         episodes_recorded: list[dict] = []
         memories_added: list[str] = []
         skipped_deltas = 0
-
-        # Map live tmux agent panes by (worker_id, cwd_prefix) for enriching active_bindings
         live_tmux_by_worker: dict[str, list[dict]] = {}
-        for wid, _, tmux_res, _ in polled:
-            if isinstance(tmux_res, dict):
-                panes = [
-                    p
-                    for p in (tmux_res.get("panes") or [])
-                    if isinstance(p, dict) and p.get("agent") in ("agyp", "codexp", "agy", "codex")
-                ]
-                if panes:
-                    live_tmux_by_worker[wid] = panes
 
         caller: Callable[[list[dict]], dict] | None = None
         llm_model: str | None = None
         caller_resolved = False
+        pending_workers = list(eligible_workers)
 
-        for wid, scan_res, _, err_msg in polled:
-            workers_scanned.append(wid)
-            if err_msg:
-                errors.append(err_msg)
-            if not isinstance(scan_res, dict):
-                continue
+        for pass_idx in range(eff_max_passes):
+            if not pending_workers:
+                break
 
-            for delta in scan_res.get("deltas") or []:
-                if not isinstance(delta, dict):
-                    continue
-                agent_kind = str(delta.get("agent_kind") or "").strip()
-                native_id = str(delta.get("native_session_id") or "").strip()
-                raw_ckey = str(delta.get("cursor_key") or f"{agent_kind}:{native_id}").strip()
-                store_ckey = f"{wid}:{raw_ckey}"
-                new_offset = int(delta.get("new_offset") or 0)
-                file_mtime = float(delta.get("file_mtime") or 0.0)
-                dialogue_md = str(delta.get("dialogue_md") or "").strip()
-                cwd = str(delta.get("cwd") or "").strip()
-                git_root = str(delta.get("git_root") or "").strip()
-                git_branch = str(delta.get("git_branch") or "").strip()
-                git_remote = str(delta.get("git_remote_url") or "").strip()
-                detected_repos = delta.get("detected_repos") or []
-
-                cand_slugs, learned_paths = match_project_candidates(
-                    list(known_project_map.values()),
-                    worker_id=wid,
-                    cwd=cwd,
-                    git_root=git_root,
-                    git_remote_url=git_remote,
-                    detected_repos=detected_repos,
-                )
-                for p_slug, w_path in learned_paths:
-                    p_obj = known_project_map.get(p_slug)
-                    if p_obj and w_path not in (p_obj.get("local_paths") or []):
-                        updated_p = store.upsert_project(
-                            p_slug,
-                            local_paths=[*(p_obj.get("local_paths") or []), w_path],
-                            actor="session_sync",
-                        )
-                        known_project_map[p_slug] = updated_p
-
-                # Fast-path 0-LLM cursor advance when new bytes contained zero dialogue text
-                if len(dialogue_md) < 20:
-                    store.upsert_transcript_cursor(
-                        cursor_key=store_ckey,
-                        worker_id=wid,
-                        agent_kind=agent_kind,
-                        native_session_id=native_id,
-                        byte_offset=new_offset,
-                        file_mtime=file_mtime,
-                        cwd=git_root or cwd,
-                    )
-                    skipped_deltas += 1
-                    continue
-
-                if not caller_resolved:
-                    caller, llm_model = _resolve_digest_caller(chat_fn, profile, prefer_smart=prefer_smart)
-                    caller_resolved = True
-                if caller is None:
-                    errors.append("no LLM profile available for session_sync digest")
-                    break
-
-                prior_cursor = store.get_transcript_cursor(store_ckey)
-                prior_sid = prior_cursor["session_id"] if prior_cursor else ""
-                if not cwd and prior_cursor and prior_cursor.get("cwd"):
-                    cwd = prior_cursor["cwd"]
-                    if not cand_slugs:
-                        cand_slugs, _ = match_project_candidates(
-                            list(known_project_map.values()),
-                            worker_id=wid,
-                            cwd=cwd,
-                        )
-
-                # Reload live active/paused sessions so sequential deltas in one run see fresh state
-                live_sessions = [
-                    *store.list_sessions(status="active", limit=30),
-                    *store.list_sessions(status="paused", limit=20),
-                ]
-                seen_sids = {s["session_id"] for s in live_sessions}
-                if prior_sid and prior_sid not in seen_sids:
-                    prior_sess = store.get_session(prior_sid)
-                    if prior_sess is not None:
-                        live_sessions.insert(0, prior_sess)
-
-                episodes_by_sid = {
-                    s["session_id"]: store.list_episodes(session_id=s["session_id"], include_dialogue=False, limit=5)
-                    for s in live_sessions[:15]
+            def _poll_one_worker(w_info: dict, *, fetch_tmux: bool = (pass_idx == 0)) -> tuple[str, dict | None, dict | None, str | None]:
+                wid = str(w_info["worker_id"])
+                w_caps = w_info.get("capabilities") or []
+                existing_cursors = {
+                    c["native_key"] if "native_key" in c else f"{c['agent_kind']}:{c['native_session_id']}": c["byte_offset"]
+                    for c in store.list_transcript_cursors(worker_id=wid, limit=250)
                 }
-
-                msgs = _build_digest_prompt(
-                    worker_id=wid,
-                    delta=delta,
-                    prior_session_id=prior_sid,
-                    candidate_slugs=cand_slugs,
-                    projects=list(known_project_map.values()),
-                    sessions=live_sessions,
-                    episodes_by_session=episodes_by_sid,
-                )
-
+                scan_res = None
+                tmux_res = None
+                err_msg = None
                 try:
-                    resp = caller(msgs)
-                    raw_content = str((resp or {}).get("content") or "") if isinstance(resp, dict) else str(resp or "")
-                    parsed = _extract_json_object(raw_content)
+                    raw_scan = hub.run_readonly_task(
+                        wid,
+                        "transcript_scan",
+                        {
+                            "cursors": existing_cursors,
+                            "since_mtime": since_mtime,
+                            "min_idle_s": int(min_idle_s),
+                            "max_files": int(max_files_per_worker),
+                            "max_chars_per_file": eff_max_chars,
+                        },
+                        wait_s=15.0,
+                    )
+                    scan_res = _unwrap_hub_task_result(raw_scan, worker_id=wid, task_type="transcript_scan")
                 except Exception as exc:
-                    # Do NOT advance transcript cursor on LLM failure so next run retries losslessly
-                    errors.append(f"{store_ckey}: digest failed: {exc}")
+                    err_msg = f"{wid}: transcript_scan failed: {exc}"
+                if fetch_tmux and (not w_caps or "tmux_list" in w_caps):
+                    try:
+                        raw_tmux = hub.run_readonly_task(wid, "tmux_list", {}, wait_s=6.0)
+                        tmux_res = _unwrap_hub_task_result(raw_tmux, worker_id=wid, task_type="tmux_list")
+                    except Exception:
+                        tmux_res = None
+                return wid, scan_res, tmux_res, err_msg
+
+            if len(pending_workers) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(pending_workers))) as pool:
+                    polled = list(pool.map(_poll_one_worker, pending_workers))
+            else:
+                polled = [_poll_one_worker(pending_workers[0])]
+
+            if pass_idx == 0:
+                for wid, _, tmux_res, _ in polled:
+                    if isinstance(tmux_res, dict):
+                        panes = [
+                            p
+                            for p in (tmux_res.get("panes") or [])
+                            if isinstance(p, dict) and p.get("agent") in ("agyp", "codexp", "agy", "codex")
+                        ]
+                        if panes:
+                            live_tmux_by_worker[wid] = panes
+
+            workers_with_more: set[str] = set()
+
+            for wid, scan_res, _, err_msg in polled:
+                if wid not in workers_scanned:
+                    workers_scanned.append(wid)
+                if err_msg:
+                    errors.append(err_msg)
+                if not isinstance(scan_res, dict):
                     continue
 
-                disp = str(parsed.get("disposition") or "skip").strip().lower()
-                raw_proj = str(parsed.get("project_slug") or "").strip().lower()
-                eff_proj = (
-                    raw_proj
-                    if raw_proj in known_project_map
-                    else (cand_slugs[0] if cand_slugs else "")
-                )
+                for delta in scan_res.get("deltas") or []:
+                    if not isinstance(delta, dict):
+                        continue
+                    agent_kind = str(delta.get("agent_kind") or "").strip()
+                    native_id = str(delta.get("native_session_id") or "").strip()
+                    raw_ckey = str(delta.get("cursor_key") or f"{agent_kind}:{native_id}").strip()
+                    store_ckey = f"{wid}:{raw_ckey}"
+                    prev_offset = int(delta.get("prev_offset") or 0)
+                    new_offset = int(delta.get("new_offset") or 0)
+                    has_more = bool(delta.get("has_more"))
+                    file_mtime = float(delta.get("file_mtime") or 0.0)
+                    dialogue_md = str(delta.get("dialogue_md") or "").strip()
+                    cwd = str(delta.get("cwd") or "").strip()
+                    git_root = str(delta.get("git_root") or "").strip()
+                    git_branch = str(delta.get("git_branch") or "").strip()
+                    git_remote = _sanitize_git_remote_url(str(delta.get("git_remote_url") or ""))
+                    detected_repos = delta.get("detected_repos") or []
 
-                # Optional pull_only memory extraction (allowed even when disposition == 'skip')
-                mem_obj = parsed.get("memory")
-                if isinstance(mem_obj, dict) and mem_obj.get("save"):
-                    m_kind = str(mem_obj.get("kind") or "fact").strip().lower()
-                    m_scope = str(mem_obj.get("scope") or ("project" if eff_proj else "global")).strip().lower()
-                    m_title = str(mem_obj.get("title") or "").strip()
-                    m_content = str(mem_obj.get("content") or "").strip()
-                    if m_kind in VALID_MEMORY_KINDS and m_kind != "rule" and m_title and m_content:
-                        if m_scope == "project" and not eff_proj:
-                            m_scope = "global"
-                        added_m = store.add_memory(
-                            kind=m_kind,
-                            scope="project" if m_scope == "project" else "global",
-                            scope_id=eff_proj if m_scope == "project" else "",
-                            load_policy="pull_only",
-                            title=m_title[:160],
-                            content=m_content[:1200],
-                            source=f"session_sync:{wid}:{agent_kind}",
+                    prior_cursor = store.get_transcript_cursor(store_ckey)
+                    if prior_cursor and prev_offset > 0 and int(prior_cursor["byte_offset"]) >= new_offset:
+                        skipped_deltas += 1
+                        continue
+
+                    cand_slugs, learned_paths = match_project_candidates(
+                        list(known_project_map.values()),
+                        worker_id=wid,
+                        cwd=cwd,
+                        git_root=git_root,
+                        git_remote_url=git_remote,
+                        detected_repos=detected_repos,
+                    )
+                    for p_slug, w_path in learned_paths:
+                        p_obj = known_project_map.get(p_slug)
+                        if p_obj and w_path not in (p_obj.get("local_paths") or []):
+                            updated_p = store.upsert_project(
+                                p_slug,
+                                local_paths=[*(p_obj.get("local_paths") or []), w_path],
+                                actor="session_sync",
+                            )
+                            known_project_map[p_slug] = updated_p
+
+                    # Fast-path 0-LLM cursor advance when new bytes contained zero dialogue text
+                    if len(dialogue_md) < 20:
+                        store.upsert_transcript_cursor(
+                            cursor_key=store_ckey,
+                            worker_id=wid,
+                            agent_kind=agent_kind,
+                            native_session_id=native_id,
+                            byte_offset=new_offset,
+                            file_mtime=file_mtime,
+                            cwd=git_root or cwd,
+                        )
+                        if has_more:
+                            workers_with_more.add(wid)
+                        skipped_deltas += 1
+                        continue
+
+                    if not caller_resolved:
+                        caller, llm_model = _resolve_digest_caller(chat_fn, profile, prefer_smart=prefer_smart)
+                        caller_resolved = True
+                    if caller is None:
+                        errors.append("no LLM profile available for session_sync digest")
+                        break
+
+                    prior_sid = prior_cursor["session_id"] if prior_cursor else ""
+                    if not cwd and prior_cursor and prior_cursor.get("cwd"):
+                        cwd = prior_cursor["cwd"]
+                        if not cand_slugs:
+                            cand_slugs, _ = match_project_candidates(
+                                list(known_project_map.values()),
+                                worker_id=wid,
+                                cwd=cwd,
+                            )
+
+                    # Reload live active/paused sessions so sequential deltas in one run see fresh state
+                    live_sessions = [
+                        *store.list_sessions(status="active", limit=30),
+                        *store.list_sessions(status="paused", limit=20),
+                    ]
+                    seen_sids = {s["session_id"] for s in live_sessions}
+                    if prior_sid and prior_sid not in seen_sids:
+                        prior_sess = store.get_session(prior_sid)
+                        if prior_sess is not None:
+                            live_sessions.insert(0, prior_sess)
+
+                    episodes_by_sid = {
+                        s["session_id"]: store.list_episodes(session_id=s["session_id"], include_dialogue=False, limit=5)
+                        for s in live_sessions[:15]
+                    }
+
+                    msgs = _build_digest_prompt(
+                        worker_id=wid,
+                        delta=delta,
+                        prior_session_id=prior_sid,
+                        candidate_slugs=cand_slugs,
+                        projects=list(known_project_map.values()),
+                        sessions=live_sessions,
+                        episodes_by_session=episodes_by_sid,
+                    )
+
+                    try:
+                        resp = caller(msgs)
+                        raw_content = str((resp or {}).get("content") or "") if isinstance(resp, dict) else str(resp or "")
+                        parsed = _extract_json_object(raw_content)
+                        disp = _normalize_disposition(parsed.get("disposition", "skip"))
+                    except Exception as exc:
+                        # Do NOT advance transcript cursor on LLM or schema failure so next run retries losslessly
+                        errors.append(f"{store_ckey}: digest failed: {exc}")
+                        continue
+
+                    raw_proj = str(parsed.get("project_slug") or "").strip().lower()
+                    eff_proj = (
+                        raw_proj
+                        if raw_proj in known_project_map
+                        else (cand_slugs[0] if cand_slugs else "")
+                    )
+
+                    # Optional pull_only memory extraction (allowed even when disposition == 'skip')
+                    mem_obj = parsed.get("memory")
+                    if isinstance(mem_obj, dict) and _strict_bool(mem_obj.get("save")):
+                        m_kind = str(mem_obj.get("kind") or "fact").strip().lower()
+                        m_scope = str(mem_obj.get("scope") or ("project" if eff_proj else "global")).strip().lower()
+                        m_title = str(mem_obj.get("title") or "").strip()
+                        m_content = str(mem_obj.get("content") or "").strip()
+                        if m_kind in VALID_MEMORY_KINDS and m_kind != "rule" and m_title and m_content:
+                            if m_scope == "project" and not eff_proj:
+                                m_scope = "global"
+                            added_m = store.add_memory(
+                                kind=m_kind,
+                                scope="project" if m_scope == "project" else "global",
+                                scope_id=eff_proj if m_scope == "project" else "",
+                                load_policy="pull_only",
+                                title=m_title[:160],
+                                content=m_content[:1200],
+                                source=f"session_sync:{wid}:{agent_kind}",
+                                actor="session_sync",
+                            )
+                            memories_added.append(added_m["id"])
+
+                    if disp == "skip":
+                        store.upsert_transcript_cursor(
+                            cursor_key=store_ckey,
+                            worker_id=wid,
+                            agent_kind=agent_kind,
+                            native_session_id=native_id,
+                            byte_offset=new_offset,
+                            file_mtime=file_mtime,
+                            project_slug=eff_proj,
+                            cwd=git_root or cwd,
+                        )
+                        if has_more:
+                            workers_with_more.add(wid)
+                        skipped_deltas += 1
+                        continue
+
+                    # Match optional live tmux target for this worker + repo/cwd
+                    matched_tmux_target = ""
+                    eff_dir = (git_root or cwd).rstrip("/")
+                    for pane in live_tmux_by_worker.get(wid, []):
+                        p_cwd = str(pane.get("cwd") or "").rstrip("/")
+                        p_agent = str(pane.get("agent") or "")
+                        if eff_dir and p_cwd and (p_cwd == eff_dir or p_cwd.startswith(eff_dir + "/") or eff_dir.startswith(p_cwd + "/")):
+                            if not agent_kind or agent_kind.startswith(p_agent[:3]):
+                                matched_tmux_target = str(pane.get("target") or "")
+                                break
+
+                    mtime_iso = (
+                        datetime.fromtimestamp(file_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if file_mtime > 0
+                        else now_iso
+                    )
+                    binding_entry = {
+                        "worker_id": wid,
+                        "agent": agent_kind,
+                        "native_id": native_id,
+                        "cwd": git_root or cwd,
+                        "branch": git_branch,
+                        "tmux_target": matched_tmux_target,
+                        "last_active_at": mtime_iso,
+                    }
+
+                    close_sid = str(parsed.get("close_session_id") or "").strip()
+                    if close_sid and store.get_session(close_sid) is not None:
+                        store.update_session(
+                            close_sid,
+                            status="closed",
+                            actor="session_sync",
+                            action_name="session.auto_closed",
+                        )
+                        closed_sessions.append(close_sid)
+
+                    target_sid = str(parsed.get("target_session_id") or "").strip()
+                    target_sess = store.get_session(target_sid) if target_sid else None
+                    if disp == "update_session" and target_sess is None:
+                        if prior_sid and store.get_session(prior_sid) is not None:
+                            target_sid = prior_sid
+                            target_sess = store.get_session(prior_sid)
+                        else:
+                            disp = "new_session"
+
+                    p_title = str(parsed.get("title") or "").strip()
+                    p_phase = str(parsed.get("current_phase") or "").strip()[:140]
+                    p_standing = str(parsed.get("standing_context_md") or "").strip()
+                    p_summary = str(parsed.get("summary_md") or "").strip()
+                    p_decisions = [str(x).strip() for x in (parsed.get("decisions") or []) if str(x).strip()][:8]
+                    p_next = [str(x).strip() for x in (parsed.get("next_actions") or []) if str(x).strip()][:5]
+                    p_open = [str(x).strip() for x in (parsed.get("open_questions") or []) if str(x).strip()][:5]
+
+                    if disp == "update_session" and target_sess is not None:
+                        merged_workers = list(dict.fromkeys([*(target_sess.get("linked_workers") or []), wid]))
+                        updated_sess = store.update_session(
+                            target_sid,
+                            project_slug=eff_proj if (eff_proj and not target_sess.get("project_slug")) else None,
+                            title=p_title if (p_title and not target_sess.get("title")) else None,
+                            status="active",
+                            standing_context_md=p_standing if p_standing else None,
+                            summary_md=p_summary if p_summary else None,
+                            current_phase=p_phase if p_phase else None,
+                            next_actions=p_next if p_next else None,
+                            open_questions=p_open if "open_questions" in parsed else None,
+                            decisions=p_decisions if p_decisions else None,
+                            linked_workers=merged_workers,
+                            upsert_bindings=[binding_entry],
+                            source_client=agent_kind or target_sess.get("source_client"),
+                            actor="session_sync",
+                            action_name="session.synced",
+                        )
+                        final_sid = updated_sess["session_id"]
+                        updated_sessions.append(
+                            {
+                                "session_id": final_sid,
+                                "project_slug": updated_sess["project_slug"],
+                                "title": updated_sess["title"],
+                                "current_phase": updated_sess["current_phase"],
+                            }
+                        )
+                    else:
+                        eff_new_title = p_title or (
+                            f"{eff_proj} 主线演进" if eff_proj else f"{agent_kind} 工作会话 ({native_id[:8]})"
+                        )
+                        created_sess = store.create_session(
+                            project_slug=eff_proj,
+                            title=eff_new_title[:160],
+                            status="active",
+                            standing_context_md=p_standing,
+                            summary_md=p_summary,
+                            current_phase=p_phase,
+                            next_actions=p_next,
+                            open_questions=p_open,
+                            decisions=p_decisions,
+                            linked_workers=[wid],
+                            active_bindings=[binding_entry],
+                            source_client=agent_kind,
                             actor="session_sync",
                         )
-                        memories_added.append(added_m["id"])
+                        final_sid = created_sess["session_id"]
+                        created_sessions.append(
+                            {
+                                "session_id": final_sid,
+                                "project_slug": created_sess["project_slug"],
+                                "title": created_sess["title"],
+                                "current_phase": created_sess["current_phase"],
+                            }
+                        )
 
-                if disp == "skip":
+                    # Layer 3 Episode Persistence: rolling append on ongoing sub-topic, new chapter on fold
+                    ep_raw = parsed.get("episode") if isinstance(parsed.get("episode"), dict) else {}
+                    ep_fold = _strict_bool(ep_raw.get("fold"))
+                    ep_title = str(ep_raw.get("title") or p_phase or f"{agent_kind} 增量推进").strip()[:180]
+                    ep_summary = str(ep_raw.get("summary_md") or "").strip()
+
+                    recent_eps = store.list_episodes(session_id=final_sid, include_dialogue=False, limit=1)
+                    latest_ep = recent_eps[0] if recent_eps else None
+                    same_native_ep = (
+                        latest_ep
+                        if (
+                            latest_ep is not None
+                            and latest_ep.get("worker_id") == wid
+                            and latest_ep.get("native_session_id") == native_id
+                            and int(latest_ep.get("dialogue_chars") or 0) + len(dialogue_md) <= MAX_EPISODE_DIALOGUE_CHARS - 200
+                        )
+                        else None
+                    )
+                    if not ep_fold and same_native_ep is not None:
+                        ep_saved = store.update_episode(
+                            same_native_ep["episode_id"],
+                            title=ep_title,
+                            summary_md=ep_summary,
+                            append_dialogue_md=dialogue_md,
+                            git_branch=git_branch,
+                            ended_at=mtime_iso,
+                        )
+                        episodes_recorded.append(
+                            {"episode_id": ep_saved["episode_id"], "session_id": final_sid, "title": ep_saved["title"], "mode": "appended"}
+                        )
+                    else:
+                        ep_saved = store.add_episode(
+                            session_id=final_sid,
+                            project_slug=eff_proj,
+                            title=ep_title,
+                            summary_md=ep_summary,
+                            dialogue_md=dialogue_md,
+                            worker_id=wid,
+                            agent_kind=agent_kind,
+                            native_session_id=native_id,
+                            cwd=git_root or cwd,
+                            git_branch=git_branch,
+                            started_at=mtime_iso,
+                            ended_at=mtime_iso,
+                            actor="session_sync",
+                        )
+                        episodes_recorded.append(
+                            {"episode_id": ep_saved["episode_id"], "session_id": final_sid, "title": ep_saved["title"], "mode": "created"}
+                        )
+
+                    # Commit cursor advance ONLY after session + episode writes succeeded
                     store.upsert_transcript_cursor(
                         cursor_key=store_ckey,
                         worker_id=wid,
@@ -577,184 +882,14 @@ def sync_logical_sessions(
                         native_session_id=native_id,
                         byte_offset=new_offset,
                         file_mtime=file_mtime,
-                        project_slug=eff_proj,
-                        cwd=git_root or cwd,
-                    )
-                    skipped_deltas += 1
-                    continue
-
-                # Match optional live tmux target for this worker + repo/cwd
-                matched_tmux_target = ""
-                eff_dir = (git_root or cwd).rstrip("/")
-                for pane in live_tmux_by_worker.get(wid, []):
-                    p_cwd = str(pane.get("cwd") or "").rstrip("/")
-                    p_agent = str(pane.get("agent") or "")
-                    if eff_dir and p_cwd and (p_cwd == eff_dir or p_cwd.startswith(eff_dir + "/") or eff_dir.startswith(p_cwd + "/")):
-                        if not agent_kind or agent_kind.startswith(p_agent[:3]):
-                            matched_tmux_target = str(pane.get("target") or "")
-                            break
-
-                mtime_iso = (
-                    datetime.fromtimestamp(file_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    if file_mtime > 0
-                    else now_iso
-                )
-                binding_entry = {
-                    "worker_id": wid,
-                    "agent": agent_kind,
-                    "native_id": native_id,
-                    "cwd": git_root or cwd,
-                    "branch": git_branch,
-                    "tmux_target": matched_tmux_target,
-                    "last_active_at": mtime_iso,
-                }
-
-                close_sid = str(parsed.get("close_session_id") or "").strip()
-                if close_sid and store.get_session(close_sid) is not None:
-                    store.update_session(
-                        close_sid,
-                        status="closed",
-                        actor="session_sync",
-                        action_name="session.auto_closed",
-                    )
-                    closed_sessions.append(close_sid)
-
-                target_sid = str(parsed.get("target_session_id") or "").strip()
-                target_sess = store.get_session(target_sid) if target_sid else None
-                if disp == "update_session" and target_sess is None:
-                    if prior_sid and store.get_session(prior_sid) is not None:
-                        target_sid = prior_sid
-                        target_sess = store.get_session(prior_sid)
-                    else:
-                        disp = "new_session"
-
-                p_title = str(parsed.get("title") or "").strip()
-                p_phase = str(parsed.get("current_phase") or "").strip()[:140]
-                p_standing = str(parsed.get("standing_context_md") or "").strip()
-                p_summary = str(parsed.get("summary_md") or "").strip()
-                p_decisions = [str(x).strip() for x in (parsed.get("decisions") or []) if str(x).strip()][:8]
-                p_next = [str(x).strip() for x in (parsed.get("next_actions") or []) if str(x).strip()][:5]
-                p_open = [str(x).strip() for x in (parsed.get("open_questions") or []) if str(x).strip()][:5]
-
-                if disp == "update_session" and target_sess is not None:
-                    merged_workers = list(dict.fromkeys([*(target_sess.get("linked_workers") or []), wid]))
-                    updated_sess = store.update_session(
-                        target_sid,
-                        project_slug=eff_proj if (eff_proj and not target_sess.get("project_slug")) else None,
-                        title=p_title if (p_title and not target_sess.get("title")) else None,
-                        status="active",
-                        standing_context_md=p_standing if p_standing else None,
-                        summary_md=p_summary if p_summary else None,
-                        current_phase=p_phase if p_phase else None,
-                        next_actions=p_next if p_next else None,
-                        open_questions=p_open if "open_questions" in parsed else None,
-                        decisions=p_decisions if p_decisions else None,
-                        linked_workers=merged_workers,
-                        upsert_bindings=[binding_entry],
-                        source_client=agent_kind or target_sess.get("source_client"),
-                        actor="session_sync",
-                        action_name="session.synced",
-                    )
-                    final_sid = updated_sess["session_id"]
-                    updated_sessions.append(
-                        {
-                            "session_id": final_sid,
-                            "project_slug": updated_sess["project_slug"],
-                            "title": updated_sess["title"],
-                            "current_phase": updated_sess["current_phase"],
-                        }
-                    )
-                else:
-                    eff_new_title = p_title or (
-                        f"{eff_proj} 主线演进" if eff_proj else f"{agent_kind} 工作会话 ({native_id[:8]})"
-                    )
-                    created_sess = store.create_session(
-                        project_slug=eff_proj,
-                        title=eff_new_title[:160],
-                        status="active",
-                        standing_context_md=p_standing,
-                        summary_md=p_summary,
-                        current_phase=p_phase,
-                        next_actions=p_next,
-                        open_questions=p_open,
-                        decisions=p_decisions,
-                        linked_workers=[wid],
-                        active_bindings=[binding_entry],
-                        source_client=agent_kind,
-                        actor="session_sync",
-                    )
-                    final_sid = created_sess["session_id"]
-                    created_sessions.append(
-                        {
-                            "session_id": final_sid,
-                            "project_slug": created_sess["project_slug"],
-                            "title": created_sess["title"],
-                            "current_phase": created_sess["current_phase"],
-                        }
-                    )
-
-                # Layer 3 Episode Persistence: rolling append on ongoing sub-topic, new chapter on fold
-                ep_raw = parsed.get("episode") if isinstance(parsed.get("episode"), dict) else {}
-                ep_fold = bool(ep_raw.get("fold"))
-                ep_title = str(ep_raw.get("title") or p_phase or f"{agent_kind} 增量推进").strip()[:180]
-                ep_summary = str(ep_raw.get("summary_md") or "").strip()
-
-                recent_eps = store.list_episodes(session_id=final_sid, include_dialogue=False, limit=1)
-                latest_ep = recent_eps[0] if recent_eps else None
-                same_native_ep = (
-                    latest_ep
-                    if (
-                        latest_ep is not None
-                        and latest_ep.get("worker_id") == wid
-                        and latest_ep.get("native_session_id") == native_id
-                        and int(latest_ep.get("dialogue_chars") or 0) + len(dialogue_md) <= MAX_EPISODE_DIALOGUE_CHARS - 200
-                    )
-                    else None
-                )
-                if not ep_fold and same_native_ep is not None:
-                    ep_saved = store.update_episode(
-                        same_native_ep["episode_id"],
-                        title=ep_title,
-                        summary_md=ep_summary,
-                        append_dialogue_md=dialogue_md,
-                        git_branch=git_branch,
-                        ended_at=mtime_iso,
-                    )
-                    episodes_recorded.append(
-                        {"episode_id": ep_saved["episode_id"], "session_id": final_sid, "title": ep_saved["title"], "mode": "appended"}
-                    )
-                else:
-                    ep_saved = store.add_episode(
                         session_id=final_sid,
                         project_slug=eff_proj,
-                        title=ep_title,
-                        summary_md=ep_summary,
-                        dialogue_md=dialogue_md,
-                        worker_id=wid,
-                        agent_kind=agent_kind,
-                        native_session_id=native_id,
                         cwd=git_root or cwd,
-                        git_branch=git_branch,
-                        started_at=mtime_iso,
-                        ended_at=mtime_iso,
-                        actor="session_sync",
                     )
-                    episodes_recorded.append(
-                        {"episode_id": ep_saved["episode_id"], "session_id": final_sid, "title": ep_saved["title"], "mode": "created"}
-                    )
+                    if has_more:
+                        workers_with_more.add(wid)
 
-                # Commit cursor advance ONLY after session + episode writes succeeded
-                store.upsert_transcript_cursor(
-                    cursor_key=store_ckey,
-                    worker_id=wid,
-                    agent_kind=agent_kind,
-                    native_session_id=native_id,
-                    byte_offset=new_offset,
-                    file_mtime=file_mtime,
-                    session_id=final_sid,
-                    project_slug=eff_proj,
-                    cwd=git_root or cwd,
-                )
+            pending_workers = [w for w in eligible_workers if str(w["worker_id"]) in workers_with_more]
 
         if export_dir and (auto_paused or updated_sessions or created_sessions or closed_sessions or episodes_recorded or memories_added):
             try:
@@ -776,8 +911,6 @@ def sync_logical_sessions(
             "memories_added": memories_added,
             "errors": errors,
         }
-    finally:
-        lock.release()
 
 
 def format_sync_report(res: dict) -> str:

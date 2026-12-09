@@ -109,6 +109,31 @@ def _redact_transcript_text(text: str) -> str:
     return cleaned
 
 
+def _sanitize_git_remote_url(raw_url: str) -> str:
+    """Strip embedded userinfo/query credentials from git remote URLs before leaving the worker."""
+    val = (raw_url or "").strip()
+    if not val:
+        return ""
+    if "://" in val:
+        try:
+            sp = urllib.parse.urlsplit(val)
+            host = sp.hostname or ""
+            if host:
+                netloc = f"[{host}]" if ":" in host else host
+                if sp.port:
+                    netloc = f"{netloc}:{sp.port}"
+                val = urllib.parse.urlunsplit((sp.scheme, netloc, sp.path, "", ""))
+            else:
+                val = re.sub(r"://[^/@]+@", "://", val)
+        except ValueError:
+            val = re.sub(r"://[^/@]+@", "://", val)
+    elif "@" in val:
+        userinfo, rest = val.split("@", 1)
+        if ":" in userinfo or userinfo.lower() != "git":
+            val = rest
+    return _redact_transcript_text(val)
+
+
 def _inspect_git_repo(raw_path: str) -> dict | None:
     """Resolve enclosing git repository root, branch, and origin remote URL without spawning git."""
     if not raw_path:
@@ -202,73 +227,99 @@ def _inspect_git_repo(raw_path: str) -> dict | None:
     return {
         "root": str(git_root),
         "branch": branch,
-        "remote_url": remote_url,
+        "remote_url": _sanitize_git_remote_url(remote_url),
     }
 
 
-def _fold_dialogue_turns(raw_turns: list[tuple[str, str]], max_chars: int) -> tuple[str, int]:
-    """Keep all user prompts + final substantive assistant response per turn, bounded to ``max_chars``."""
-    compacted: list[tuple[str, str]] = []
+def _fold_and_batch_dialogue_turns(
+    raw_turns: list[tuple[str, str, int]],
+    *,
+    eof_offset: int,
+    max_chars: int,
+    is_cold_start: bool,
+) -> tuple[str, int, int, bool]:
+    """Group turns into complete units and advance byte cursor ONLY across units included in this batch."""
+    blocks: list[tuple[int, str, bool]] = []
+    cur_start: int | None = None
+    cur_user: str | None = None
     pending_assistant: list[str] = []
 
-    def _flush_assistant() -> None:
-        if not pending_assistant:
+    def _flush_block() -> None:
+        nonlocal cur_start, cur_user
+        if cur_start is None:
             return
-        # Keep the final substantive reply (or longest if final is tiny)
-        last = pending_assistant[-1]
-        best = max(pending_assistant, key=len)
-        chosen = last if len(last) >= 60 or best == last else f"{best}\n{last}"
-        compacted.append(("assistant", _redact_transcript_text(chosen)[:2400]))
-        pending_assistant.clear()
+        parts: list[str] = []
+        has_u = False
+        if cur_user:
+            parts.append(f"[User]\n{cur_user}")
+            has_u = True
+        if pending_assistant:
+            last = pending_assistant[-1]
+            best = max(pending_assistant, key=len)
+            chosen = last if len(last) >= 60 or best == last else f"{best}\n{last}"
+            parts.append(f"[Assistant]\n{_redact_transcript_text(chosen)[:2400]}")
+            pending_assistant.clear()
+        if parts:
+            blocks.append((cur_start, "\n\n".join(parts), has_u))
+        cur_start = None
+        cur_user = None
 
-    user_count = 0
-    for role, text in raw_turns:
+    for role, text, line_start in raw_turns:
         clean = (text or "").strip()
         if not clean:
             continue
         if role == "user":
-            _flush_assistant()
-            user_count += 1
-            compacted.append(("user", _redact_transcript_text(clean)[:2400]))
+            _flush_block()
+            cur_start = line_start
+            cur_user = _redact_transcript_text(clean)[:2400]
         else:
+            if cur_start is None:
+                cur_start = line_start
             pending_assistant.append(clean)
-    _flush_assistant()
+    _flush_block()
 
-    if not compacted:
-        return "", 0
+    if not blocks:
+        return "", 0, eof_offset, False
 
-    formatted = [
-        f"[{'User' if role == 'user' else 'Assistant'}]\n{body}"
-        for role, body in compacted
-    ]
-    joined = "\n\n".join(formatted)
-    if len(joined) <= max_chars:
-        return joined, user_count
+    # On brand-new cold start over a massive historical transcript (> 3x batch cap),
+    # fast-forward to the newest 2x window aligned on a clean block boundary.
+    if is_cold_start:
+        total_chars = sum(len(b[1]) + 2 for b in blocks)
+        if total_chars > max_chars * 3:
+            keep_budget = max_chars * 2
+            kept_idx = len(blocks) - 1
+            acc = 0
+            while kept_idx > 0 and acc + len(blocks[kept_idx][1]) + 2 <= keep_budget:
+                acc += len(blocks[kept_idx][1]) + 2
+                kept_idx -= 1
+            blocks = blocks[kept_idx:]
 
-    # Preserve newest turns + very first user prompt as topic anchor when truncating
-    anchor = ""
-    for role, body in compacted:
-        if role == "user":
-            anchor = f"[User (earlier in delta)]\n{body[:600]}"
+    selected_texts: list[str] = []
+    user_count = 0
+    used_chars = 0
+    consumed_count = 0
+
+    for idx, (_, b_text, has_u) in enumerate(blocks):
+        sep_cost = 2 if selected_texts else 0
+        if selected_texts and used_chars + sep_cost + len(b_text) > max_chars:
             break
-    budget = max(400, max_chars - (len(anchor) + 40 if anchor else 0))
-    kept_tail: list[str] = []
-    used = 0
-    for block in reversed(formatted):
-        cost = len(block) + 2
-        if kept_tail and used + cost > budget:
+        if not selected_texts and len(b_text) > max_chars:
+            selected_texts.append(b_text[:max_chars])
+            if has_u:
+                user_count += 1
+            consumed_count = 1
             break
-        if not kept_tail and cost > budget:
-            kept_tail.append(block[:budget])
-            used += budget
-            break
-        kept_tail.append(block)
-        used += cost
-    kept_tail.reverse()
-    tail_str = "\n\n".join(kept_tail)
-    if anchor and (not kept_tail or not kept_tail[0].startswith("[User]\n" + anchor.split("\n", 1)[-1][:40])):
-        return f"{anchor}\n\n...[earlier turns omitted]...\n\n{tail_str}"[:max_chars], user_count
-    return tail_str[:max_chars], user_count
+        selected_texts.append(b_text)
+        used_chars += sep_cost + len(b_text)
+        if has_u:
+            user_count += 1
+        consumed_count = idx + 1
+
+    if consumed_count < len(blocks):
+        next_offset = blocks[consumed_count][0]
+        return "\n\n".join(selected_texts), user_count, next_offset, True
+
+    return "\n\n".join(selected_texts), user_count, eof_offset, False
 
 
 def _sanitize_terminal_text(text: str, *, strip_braille_art: bool = True) -> str:
@@ -1458,8 +1509,9 @@ class PythonWorker:
     ) -> dict:
         cwd = ""
         eff_prev = prev_offset if 0 <= prev_offset <= file_size else 0
+        is_cold_start = eff_prev == 0
         start_offset = eff_prev
-        raw_turns: list[tuple[str, str]] = []
+        raw_turns: list[tuple[str, str, int]] = []
         path_hits: dict[str, int] = {}
 
         def _record_paths(sample: str) -> None:
@@ -1489,7 +1541,7 @@ class PythonWorker:
                 fh.seek(start_offset)
 
             committed_offset = start_offset
-            fallback_codex_events: list[tuple[str, str]] = []
+            fallback_codex_events: list[tuple[str, str, int]] = []
 
             while True:
                 line_start = fh.tell()
@@ -1523,13 +1575,13 @@ class PythonWorker:
                     if ltype == "USER_INPUT":
                         m_req = _USER_REQ_TAG_RE.search(content)
                         if m_req:
-                            raw_turns.append(("user", m_req.group(1)))
+                            raw_turns.append(("user", m_req.group(1), line_start))
                         elif "<SYSTEM_MESSAGE>" not in content and "<CONTEXT_SUMMARY>" not in content:
                             cleaned_u = content.split("<ADDITIONAL_METADATA>", 1)[0].strip()
                             if cleaned_u:
-                                raw_turns.append(("user", cleaned_u))
+                                raw_turns.append(("user", cleaned_u, line_start))
                     elif ltype == "PLANNER_RESPONSE" and content.strip():
-                        raw_turns.append(("assistant", content))
+                        raw_turns.append(("assistant", content, line_start))
 
                 elif agent_kind == "codexp":
                     if (
@@ -1572,18 +1624,23 @@ class PythonWorker:
                             or text.startswith("<user_instructions>")
                         ):
                             continue
-                        raw_turns.append((role, text))
+                        raw_turns.append((role, text, line_start))
                     elif otype == "event_msg":
                         ev_type = payload.get("type")
                         if ev_type == "user_message" and payload.get("message"):
-                            fallback_codex_events.append(("user", str(payload["message"])))
+                            fallback_codex_events.append(("user", str(payload["message"]), line_start))
                         elif ev_type == "agent_message" and payload.get("message"):
-                            fallback_codex_events.append(("assistant", str(payload["message"])))
+                            fallback_codex_events.append(("assistant", str(payload["message"]), line_start))
 
             if agent_kind == "codexp" and not raw_turns and fallback_codex_events:
                 raw_turns = fallback_codex_events
 
-        dialogue_md, user_turns = _fold_dialogue_turns(raw_turns, max_chars=max_chars)
+        dialogue_md, user_turns, batch_end_offset, has_more = _fold_and_batch_dialogue_turns(
+            raw_turns,
+            eof_offset=committed_offset,
+            max_chars=max_chars,
+            is_cold_start=is_cold_start,
+        )
 
         repo_cache: dict[str, dict | None] = {}
         repo_scores: dict[str, dict] = {}
@@ -1631,7 +1688,8 @@ class PythonWorker:
             "git_remote_url": primary["remote_url"],
             "detected_repos": detected_repos,
             "prev_offset": eff_prev,
-            "new_offset": committed_offset,
+            "new_offset": batch_end_offset,
+            "has_more": has_more,
             "file_mtime": round(file_mtime, 3),
             "user_turn_count": user_turns,
             "dialogue_md": dialogue_md,

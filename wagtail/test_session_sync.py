@@ -9,6 +9,7 @@ import pathlib
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -17,9 +18,10 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from wagtail.brain import WagtailBrain
-from wagtail.control_plane import ControlPlaneState
+from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
 from wagtail.core_state import SILENT_FRAMING, WagtailCoreStore
 from wagtail.core_tools import CoreStateTools
+from wagtail.hub_tools import HubClient
 from wagtail.protocol import MUTATING_TASK_TYPES, validate_task_payload
 from wagtail.session_sync import sync_logical_sessions
 from wagtail.telegram_bot import WagtailTelegramBot
@@ -81,12 +83,33 @@ class _InProcessHubBridge:
                         "git_branch": "feat/lcm",
                     }
                 )
-            return {"running": True, "pane_count": len(panes), "panes": panes}
+            return {
+                "task_id": "task-tmux",
+                "worker_id": worker_id,
+                "type": task_type,
+                "status": "completed",
+                "result": {"running": True, "pane_count": len(panes), "panes": panes},
+                "error": "",
+            }
         clean = validate_task_payload(task_type, params or {})
         ok, res, err = self.worker.execute_task({"type": task_type, "params": clean})
         if not ok:
-            raise RuntimeError(err)
-        return res or {}
+            return {
+                "task_id": "task-scan",
+                "worker_id": worker_id,
+                "type": task_type,
+                "status": "failed",
+                "result": None,
+                "error": err,
+            }
+        return {
+            "task_id": "task-scan",
+            "worker_id": worker_id,
+            "type": task_type,
+            "status": "completed",
+            "result": res or {},
+            "error": "",
+        }
 
 
 class LogicalSessionLCMTests(unittest.TestCase):
@@ -604,6 +627,207 @@ class LogicalSessionLCMTests(unittest.TestCase):
                     brain.core.close()
                     brain.watch_store.close()
                     worker.close()
+            finally:
+                if repo_dir.exists():
+                    for p in sorted(repo_dir.rglob("*"), reverse=True):
+                        if p.is_file() or p.is_symlink():
+                            p.unlink(missing_ok=True)
+                        elif p.is_dir():
+                            p.rmdir()
+                    repo_dir.rmdir()
+
+    def test_review_p1_regressions_real_hub_batching_cross_store_lock_and_url_redaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            cp_dir = base / "cp"
+            store_dir = base / "state"
+            agy_brain = base / "agy-brain"
+            repo_dir = pathlib.Path("/tmp") / f"wagtail-p1-repo-{os.getpid()}"
+            secret_token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123456789"
+            try:
+                (repo_dir / ".git").mkdir(parents=True, exist_ok=True)
+                (repo_dir / ".git" / "HEAD").write_text("ref: refs/heads/feat/p1\n", encoding="utf-8")
+                (repo_dir / ".git" / "config").write_text(
+                    f'[remote "origin"]\n\turl = https://x-access-token:{secret_token}@github.com/winddd666/wagtail.git\n',
+                    encoding="utf-8",
+                )
+                sample_py = repo_dir / "wagtail" / "core_state.py"
+                sample_py.parent.mkdir(parents=True, exist_ok=True)
+                sample_py.write_text("# sample\n", encoding="utf-8")
+
+                conv_log = agy_brain / "conv-p1" / ".system_generated" / "logs" / "transcript.jsonl"
+                conv_log.parent.mkdir(parents=True, exist_ok=True)
+                conv_log.write_text(
+                    "\n".join(
+                        [
+                            json.dumps(
+                                {"type": "USER_INPUT", "content": "<USER_REQUEST>第一轮初始化会话</USER_REQUEST>"},
+                                ensure_ascii=False,
+                            ),
+                            json.dumps(
+                                {"type": "PLANNER_RESPONSE", "content": f"已修改 {sample_py} 完成首轮基线。"},
+                                ensure_ascii=False,
+                            ),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                # Start real HTTP ControlPlaneServer + HubClient + live PythonWorker thread
+                cp = ControlPlaneState(state_dir=cp_dir)
+                wtok = cp.enroll_worker("dev-real")
+                srv = ControlPlaneServer("127.0.0.1", 0, state=cp).start()
+                stop_ev = threading.Event()
+                worker = PythonWorker(
+                    server_url=srv.base_url,
+                    worker_id="dev-real",
+                    token=wtok,
+                    policy_mode="sandbox_exec",
+                    poll_timeout_s=1,
+                    allow_insecure_http=True,
+                    enable_tmux=False,
+                    transcript_roots=[{"agent": "agyp", "path": str(agy_brain)}],
+                )
+                w_thread = threading.Thread(target=worker.run_forever, args=(stop_ev,), daemon=True)
+                w_thread.start()
+
+                hub = HubClient(hub_urls=[srv.base_url], admin_token=cp.admin_token)
+                # Wait briefly for worker registration
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    wlist = hub.list_workers()
+                    if wlist and wlist[0].get("online"):
+                        break
+                    time.sleep(0.05)
+
+                store1 = WagtailCoreStore(store_dir)
+                store2 = WagtailCoreStore(store_dir)
+                try:
+                    store1.upsert_project("wagtail", name="Wagtail", repo_url="https://github.com/winddd666/wagtail")
+
+                    seen_prompts: list[str] = []
+                    barrier = threading.Barrier(2, timeout=2.0)
+
+                    def _concurrent_chat(messages: list[dict]) -> dict:
+                        prompt_dump = json.dumps(messages, ensure_ascii=False)
+                        seen_prompts.append(prompt_dump)
+                        # If two stores ever entered LLM digest concurrently, barrier would pass both;
+                        # with cross-store lock, only 1 enters at a time (BrokenBarrierError ignored).
+                        try:
+                            barrier.wait(timeout=0.08)
+                        except threading.BrokenBarrierError:
+                            pass
+                        return {
+                            "content": json.dumps(
+                                {
+                                    "disposition": "new_session",
+                                    "project_slug": "wagtail",
+                                    "title": "Wagtail 主线",
+                                    "current_phase": "init",
+                                    "standing_context_md": "常驻默契基线",
+                                    "summary_md": "初始化完成",
+                                    "episode": {
+                                        "fold": "false",
+                                        "title": "首轮基线",
+                                        "summary_md": "首轮提交",
+                                    },
+                                    "memory": {"save": "false"},
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+
+                    # 1 & 3 & 4: Two separate store instances over same DB running concurrently over REAL HTTP HubClient
+                    results: list[dict] = []
+
+                    def _run_sync(st: WagtailCoreStore) -> None:
+                        results.append(sync_logical_sessions(st, hub, chat_fn=_concurrent_chat, min_idle_s=0))
+
+                    t_a = threading.Thread(target=_run_sync, args=(store1,))
+                    t_b = threading.Thread(target=_run_sync, args=(store2,))
+                    t_a.start()
+                    t_b.start()
+                    t_a.join(timeout=10.0)
+                    t_b.join(timeout=10.0)
+
+                    self.assertEqual(len(results), 2)
+                    all_active = store1.list_sessions(status="active")
+                    self.assertEqual(len(all_active), 1, f"expected 1 deduplicated session, got {all_active}")
+                    main_sid = all_active[0]["session_id"]
+                    self.assertEqual(len(store1.list_episodes(session_id=main_sid)), 1)
+                    self.assertTrue(seen_prompts)
+                    for pd in seen_prompts:
+                        self.assertNotIn(secret_token, pd)
+                        self.assertNotIn("x-access-token", pd)
+
+                    # Invalid disposition enum must NOT create bogus session or advance cursor
+                    with conv_log.open("a", encoding="utf-8") as fh:
+                        for idx in range(12):
+                            marker = "MIDDLE_DECISION_MARKER_42" if idx == 5 else f"turn-{idx}"
+                            fh.write(
+                                json.dumps(
+                                    {"type": "USER_INPUT", "content": f"<USER_REQUEST>增量讨论 {marker} {'内容填充' * 25}</USER_REQUEST>"},
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                                + json.dumps(
+                                    {"type": "PLANNER_RESPONSE", "content": f"助手结论 {marker} {'详细分析结果' * 25}"},
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+
+                    bad_res = sync_logical_sessions(
+                        store1,
+                        hub,
+                        chat_fn=lambda _: {"content": '{"disposition": "bogus_invalid_mode"}'},
+                        min_idle_s=0,
+                        max_chars_per_file=1400,
+                    )
+                    self.assertTrue(bad_res["errors"])
+                    self.assertEqual(len(store1.list_sessions(status="active")), 1)
+
+                    # 2: Multi-batch tracked incremental sync (> max_chars_per_file=1400) must preserve MIDDLE_DECISION_MARKER_42!
+                    def _batch_update_chat(messages: list[dict]) -> dict:
+                        return {
+                            "content": json.dumps(
+                                {
+                                    "disposition": "update",
+                                    "target_session_id": main_sid,
+                                    "project_slug": "wagtail",
+                                    "current_phase": "batched-catchup",
+                                    "summary_md": "分批消化完成",
+                                    "episode": {
+                                        "fold": "false",
+                                        "title": "长增量分批消化",
+                                        "summary_md": "完整保留中部决策",
+                                    },
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+
+                    r_batch = sync_logical_sessions(
+                        store1,
+                        hub,
+                        chat_fn=_batch_update_chat,
+                        min_idle_s=0,
+                        max_chars_per_file=1400,
+                        max_batch_passes=6,
+                    )
+                    self.assertFalse(r_batch["errors"], r_batch["errors"])
+                    full_ep = store1.list_episodes(session_id=main_sid, include_dialogue=True)[0]
+                    self.assertIn("MIDDLE_DECISION_MARKER_42", full_ep["dialogue_md"])
+                    self.assertIn("turn-0", full_ep["dialogue_md"])
+                    self.assertIn("turn-11", full_ep["dialogue_md"])
+                finally:
+                    store1.close()
+                    store2.close()
+                    stop_ev.set()
+                    srv.close()
+                    worker.close()
+                    w_thread.join(timeout=2.0)
             finally:
                 if repo_dir.exists():
                     for p in sorted(repo_dir.rglob("*"), reverse=True):
