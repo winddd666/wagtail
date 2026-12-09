@@ -197,6 +197,35 @@ class TestExternalWorkerTools(unittest.TestCase):
             r_stale_rerev = json.loads(wt_ack.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-round-2"))
             self.assertFalse(r_stale_rerev["acked"])
 
+            # v4 silent re-review ACK: (a) refreshed PR eyes created AFTER latest prior review, and (b) eyes on /review comment
+            def fake_gh_refreshed_eyes(m, u, h, b, t):
+                if "/issues/4/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T02:10:00Z", "user": {"login": "dot-workerr[bot]"}}])
+                if "/reviews" in u:
+                    return 200, json.dumps([{"state": "COMMENTED", "submitted_at": "2026-12-07T01:05:00Z", "body": "<!-- wagtail-task:t-round-1 -->", "user": {"login": "dot-workerr[bot]"}}])
+                return 200, "[]"
+
+            wt_refreshed = ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_gh_refreshed_eyes)
+            r_refreshed = json.loads(wt_refreshed.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-round-2"))
+            self.assertTrue(r_refreshed["acked"])
+            self.assertTrue(any("reaction:eyes" in s for s in r_refreshed["signals"]))
+
+            def fake_gh_cmd_eyes(m, u, h, b, t):
+                if "/issues/4/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T01:00:00Z", "user": {"login": "qbot-worker[bot]"}}])
+                if "/reviews" in u:
+                    return 200, json.dumps([{"state": "COMMENTED", "submitted_at": "2026-12-07T01:05:00Z", "body": "<!-- wagtail-task:t-round-1 -->", "user": {"login": "qbot-worker[bot]"}}])
+                if "/issues/4/comments" in u:
+                    return 200, json.dumps([{"id": 9988, "created_at": "2026-12-07T02:00:00Z", "body": "/review\nfixed P1", "user": {"login": "winddd666"}}])
+                if "/issues/comments/9988/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T02:00:08Z", "user": {"login": "qbot-worker[bot]"}}])
+                return 200, "[]"
+
+            wt_cmd_eyes = ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_gh_cmd_eyes)
+            r_cmd_eyes = json.loads(wt_cmd_eyes.check_ack("qbot", "winddd666/wagtail", pr_number=4, task_id="t-round-2"))
+            self.assertTrue(r_cmd_eyes["acked"])
+            self.assertIn("comment_reaction:eyes(qbot-worker[bot]#c9988)", r_cmd_eyes["signals"])
+
     def test_resolve_approval_preserves_pending_on_http_failure_and_partial_multi_worker_retry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
