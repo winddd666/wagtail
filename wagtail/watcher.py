@@ -2143,7 +2143,25 @@ class UnifiedWatcher:
                 continue
             day_counts[day_key] += 1
 
-            trigger_desc = "显式 /review 复审指令" if ev_type == "pr_review_cmd" else ("PR 转为 Ready" if ev_type == "pr_ready" else "新 PR 开启")
+            is_incremental = ev_type == "pr_review_cmd"
+            review_round = "incremental" if is_incremental else "initial"
+            trigger_comment_id = payload.get("comment_id") if is_incremental else None
+            trigger_desc = "显式 /review 复审指令" if is_incremental else ("PR 转为 Ready" if ev_type == "pr_ready" else "新 PR 开启")
+            if is_incremental:
+                disp_msg = (
+                    f"由 Wagtail Watcher 自动触发（{trigger_desc}）：请按 Worker Bus v4 增量复审 {repo} PR #{int(pr_num)}"
+                    f"（HEAD {head_sha or 'latest'}）。请给 /review 评论点 👀 或删旧重建 PR 👀 静默 ACK（勿发文字 ACK 评论）；"
+                    "仅用测试/探针核验上轮 P0/P1 是否已修复，并只检查新增 commit diff 是否引入新回归；"
+                    "统一以 COMMENT 提交 Review（禁用 REQUEST_CHANGES），行级仅挂已复现的 P0/P1（<=4 条），"
+                    "严禁将 PR 描述中的 Known trade-offs 或已关联 Issue 项翻旧账升级。"
+                )
+            else:
+                disp_msg = (
+                    f"由 Wagtail Watcher 自动触发（{trigger_desc}）：请按 Worker Bus v4 首轮盲审 {repo} PR #{int(pr_num)}"
+                    f"（HEAD {head_sha or 'latest'}）。请点 PR 👀 静默 ACK（勿发文字 ACK 评论）；"
+                    "本地运行测试与复现探针完成 5 维核查，统一以 COMMENT 提交 Review（禁用 REQUEST_CHANGES），"
+                    "仅将本地实测复现的 P0/P1 挂行级评论（<=4 条，P2 折叠在摘要 <=3 条或省略），严格尊重 Known trade-offs。"
+                )
             plans.append({
                 "rule_id": rid,
                 "mode": mode,
@@ -2151,16 +2169,14 @@ class UnifiedWatcher:
                 "pr_number": int(pr_num),
                 "head_sha": head_sha,
                 "event_type": ev_type,
+                "review_round": review_round,
+                "trigger_comment_id": trigger_comment_id,
                 "trigger_desc": trigger_desc,
                 "workers": eligible_workers,
                 "dedup_scope": dedup_scope,
                 "day_meta_key": day_key,
                 "day_count_next": day_counts[day_key],
-                "message": (
-                    f"由 Wagtail Watcher 自动触发（{trigger_desc}）：请盲审 {repo} PR #{int(pr_num)}"
-                    f"（HEAD {head_sha or 'latest'}）。请按 v3 约束回本轮 ACK、完成 5 维深度审计清单并运行测试，"
-                    "具体代码行缺陷挂 GitHub 原生行级 Inline PR Review Comments。"
-                ),
+                "message": disp_msg,
             })
         return plans
 

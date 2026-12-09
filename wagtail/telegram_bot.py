@@ -1072,6 +1072,9 @@ class WagtailTelegramBot:
                                 "target_repo": repo,
                                 "pr_number": pr_num,
                                 "task_type": "review",
+                                "review_round": plan.get("review_round"),
+                                "head_sha": plan.get("head_sha"),
+                                "trigger_comment_id": plan.get("trigger_comment_id"),
                                 "message": plan["message"],
                             }
                         )
@@ -1142,6 +1145,9 @@ class WagtailTelegramBot:
                         "target_repo": repo,
                         "pr_number": pr_num,
                         "task_type": "review",
+                        "review_round": plan.get("review_round"),
+                        "head_sha": plan.get("head_sha"),
+                        "trigger_comment_id": plan.get("trigger_comment_id"),
                         "message": plan["message"],
                     },
                     "reason": f"Watcher 捕获 {plan['trigger_desc']}（{repo} PR #{pr_num}）",

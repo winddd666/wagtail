@@ -18,6 +18,7 @@ from email.message import EmailMessage
 import json
 import os
 from pathlib import Path
+import re
 import smtplib
 import ssl
 from typing import Any
@@ -33,9 +34,10 @@ DEFAULT_CONSTRAINTS = [
     "Only operate on the repositories explicitly specified in data.dispatch_repo and data.target_repo.",
     "Never push directly to main/master; create a qbot/<task_id> (or worker/<task_id>) branch and open a PR for code changes.",
     "Never print or commit private keys (.pem) or full GitHub/Webhook tokens.",
-    "ACK protocol: within 5-15 seconds of waking up (before heavy reading), send an immediate ACK — add an 'eyes' reaction on the target Issue/PR (and for re-reviews/Issues with an existing eyes reaction, post a 1-line comment 'ACK <!-- wagtail-task:<task_id> -->' or switch Issue label to status:running).",
-    "For native PR review tasks (data.pr_number is set): clone/fetch the PR head locally, run all runnable tests (use unittest.mock / in-memory handlers if local sockets are restricted), and audit all 5 dimensions before concluding (state machine/retry/races, security/auth/env boundaries, cross-file call-chain callers, config/backwards-compat gaps, tests/docs) — do not stop early after 1-2 findings.",
-    "Severity calibration & native inline review: distinguish P0/P1 (merge blockers: data loss, security bypass, broken core flow — state realistic single-owner deployment trigger preconditions) vs P2 (should fix) vs Nit. Attach code-specific findings as native GitHub inline PR review comments (comments[] on exact file/line in Files changed) and keep the top-level review body concise (<=10 lines summary + verified/skipped tests + <!-- wagtail-task:<task_id> -->).",
+    "Silent ACK protocol (v4 — ZERO ACK comments on PRs): within 5-15s of waking up, never post top-level 'ACK' comments on PRs. Instead, add an 'eyes' reaction on the PR (for re-reviews: add 'eyes' on the triggering /review comment data.trigger_comment_id, OR DELETE your old 'eyes' on the PR and POST a fresh 'eyes' so created_at refreshes; for Issues: set status:running + 'eyes' reaction).",
+    "Internal verification rigor ('Wide In'): clone/fetch PR HEAD locally, run all runnable tests (use unittest.mock / in-memory handlers when local sockets/binaries are restricted), and audit all 5 dimensions internally (state/retry/races, security/auth/env boundaries, cross-file callers, config/backwards-compat, tests). Every P0/P1 claim MUST be backed by a local reproducer probe or concrete single-owner execution trace.",
+    "High-signal output & non-blocking review ('Narrow Out', v4): ALWAYS submit GitHub PR reviews with event='COMMENT' (NEVER use REQUEST_CHANGES or APPROVE). Line 1 of the review body must state '🟢 Verdict: Ready (0 P0/P1)' or '🔴 Verdict: Action Needed (<N> P0/P1)' plus <!-- wagtail-task:<task_id> --> (keep top-level body <=12 lines). Attach ONLY verified P0/P1 defects as inline comments (max 4 inline comments per review); NEVER post inline comments for P2/Nit items (at most 3 single-line P2 bullets inside a collapsed <details> block, or omit; never inflate P2s into P1s).",
+    "Incremental re-review lock & Known trade-offs (v4): when data.review_round=='incremental' or you already reviewed this PR earlier, ONLY verify whether your prior P0/P1s are fixed and check the new commits since your last review for regressions (do not re-audit untouched code). Respect 'Known trade-offs' in the PR description and items tracked in linked Issues — never re-flag or escalate them as P0/P1.",
     "For Issue tasks (data.issue_number is set): read all existing comments first, set status:running, post structured results back to the Issue, then set status:review (or status:blocked).",
     "Minimize token usage: prefer shell/python filtering over reading large files raw, and avoid opening a browser unless strictly required.",
     "If blocked or uncertain, report the blocker on the Issue/PR and stop instead of retrying blindly.",
@@ -45,6 +47,19 @@ BOT_LOGINS = {
     "qbot": {"qbot-worker", "qbot-worker[bot]"},
     "dot": {"dot-workerr", "dot-workerr[bot]"},
 }
+
+_TASK_ID_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:[-_]|$)")
+
+
+def _infer_since_from_task_id(task_id: str | None) -> str | None:
+    """Derive a UTC ISO-8601 floor from standard 'YYYYMMDD-HHMMSS-<hex>' task IDs."""
+    if not task_id:
+        return None
+    m = _TASK_ID_TS_RE.match(task_id.strip())
+    if not m:
+        return None
+    y, mo, d, hh, mm, ss = m.groups()
+    return f"{y}-{mo}-{d}T{hh}:{mm}:{ss}Z"
 
 
 class ExternalWorkerTools:
@@ -194,6 +209,7 @@ class ExternalWorkerTools:
         task_id: str | None = None,
         since_iso: str | None = None,
         target_repo: str | None = None,
+        trigger_comment_id: int | None = None,
     ) -> str:
         w = (worker or "").strip().lower()
         if w not in VALID_WORKERS:
@@ -211,7 +227,8 @@ class ExternalWorkerTools:
             return "错误：必须提供 pr_number 或 issue_number。"
         num = int(num)
         tid = (task_id or "").strip() or None
-        since = (since_iso or "").strip() or None
+        explicit_since = (since_iso or "").strip() or None
+        eff_since = explicit_since or _infer_since_from_task_id(tid)
         logins = BOT_LOGINS.get(w, {w})
         signals: list[str] = []
         hints: list[str] = []
@@ -223,6 +240,10 @@ class ExternalWorkerTools:
             ]
 
             has_prior_bot_review = False
+            latest_bot_review_ts = ""
+            candidate_cmd_ids: list[int] = []
+            if trigger_comment_id is not None and int(trigger_comment_id) > 0:
+                candidate_cmd_ids.append(int(trigger_comment_id))
             if pr_number is not None:
                 reviews = self._github_get_json(f"/repos/{query_repo}/pulls/{num}/reviews?per_page=100")
                 for rev in reviews if isinstance(reviews, list) else []:
@@ -230,27 +251,40 @@ class ExternalWorkerTools:
                     if login in logins:
                         has_prior_bot_review = True
                         submitted = str(rev.get("submitted_at") or "")
+                        if submitted > latest_bot_review_ts:
+                            latest_bot_review_ts = submitted
                         body = str(rev.get("body") or "")
                         if tid and tid not in body:
                             continue
-                        if since and submitted and submitted < since:
+                        if eff_since and submitted and submitted < eff_since:
                             continue
                         signals.append(f"pr_review:{rev.get('state', 'COMMENTED')}({login})")
                 comments = self._github_get_json(f"/repos/{query_repo}/issues/{num}/comments?per_page=100")
                 for c in comments if isinstance(comments, list) else []:
                     login = ((c.get("user") or {}).get("login") or "")
+                    created = str(c.get("created_at") or "")
+                    body = str(c.get("body") or "")
+                    first_line = body.strip().splitlines()[0].strip().lower() if body.strip() else ""
+                    if first_line == "/review" or first_line.startswith("/review "):
+                        req_tokens = [tok.strip().lower() for tok in first_line.split()[1:] if tok.strip()]
+                        targets_worker = (not req_tokens) or (w in req_tokens)
+                        if targets_worker:
+                            if (not eff_since or not created or created >= eff_since) and (
+                                not latest_bot_review_ts or not created or created > latest_bot_review_ts
+                            ):
+                                cid_val = c.get("id")
+                                if isinstance(cid_val, int) and cid_val not in candidate_cmd_ids:
+                                    candidate_cmd_ids.append(cid_val)
                     if login in logins:
-                        created = str(c.get("created_at") or "")
-                        body = str(c.get("body") or "")
                         if tid and tid not in body:
                             continue
-                        if since and created and created < since:
+                        if eff_since and created and created < eff_since:
                             continue
                         signals.append(f"pr_comment({login})")
             else:
                 issue = self._github_get_json(f"/repos/{query_repo}/issues/{num}")
                 labels = {lb.get("name", "") for lb in (issue.get("labels") or []) if isinstance(lb, dict)}
-                if not tid and not since:
+                if not tid and not eff_since:
                     for st in ("status:running", "status:review", "status:done", "status:blocked"):
                         if st in labels:
                             signals.append(f"label:{st}")
@@ -262,26 +296,43 @@ class ExternalWorkerTools:
                         body = str(c.get("body") or "")
                         if tid and tid not in body:
                             continue
-                        if since and created and created < since:
+                        if eff_since and created and created < eff_since:
                             continue
                         signals.append(f"issue_comment({login})")
 
             for item in bot_eyes:
                 login = ((item.get("user") or {}).get("login") or "")
                 created = str(item.get("created_at") or "")
-                if since:
-                    if created >= since:
+                if eff_since:
+                    if created >= eff_since:
                         signals.append(f"reaction:eyes({login}@{created})")
                     else:
                         hints.append(f"prior_reaction:eyes({login}@{created})")
                 elif tid is not None:
-                    # First-round dispatch (no prior bot review yet) counts fresh eyes as ACK; re-reviews require task_id match
+                    # Without a verifiable round timestamp floor, only first-round (no prior review) can accept untimestamped PR eyes
                     if not has_prior_bot_review:
                         signals.append(f"reaction:eyes({login}@{created})")
                     else:
                         hints.append(f"prior_reaction:eyes({login}@{created})")
                 else:
                     signals.append(f"reaction:eyes({login})")
+
+            # v4 silent re-review ACK: check eyes reaction on matching /review trigger comment(s), newest first
+            if pr_number is not None and not signals and candidate_cmd_ids:
+                for cmd_id in reversed(candidate_cmd_ids[-3:]):
+                    cmd_reactions = self._github_get_json(
+                        f"/repos/{query_repo}/issues/comments/{cmd_id}/reactions?per_page=50"
+                    )
+                    for item in cmd_reactions if isinstance(cmd_reactions, list) else []:
+                        login = ((item.get("user") or {}).get("login") or "")
+                        if login in logins and item.get("content") == "eyes":
+                            created = str(item.get("created_at") or "")
+                            if eff_since and created and created < eff_since:
+                                hints.append(f"prior_comment_reaction:eyes({login}#c{cmd_id}@{created})")
+                                continue
+                            signals.append(f"comment_reaction:eyes({login}#c{cmd_id})")
+                    if signals:
+                        break
         except Exception as exc:
             return f"错误：检查 ACK 失败：{exc}"
 
@@ -292,7 +343,7 @@ class ExternalWorkerTools:
             "repo": repo,
             "target": f"PR #{num}" if pr_number is not None else f"Issue #{num}",
             "task_id": tid,
-            "since_iso": since,
+            "since_iso": eff_since,
             "signals": signals,
             "hints": hints,
         }, ensure_ascii=False)
@@ -390,6 +441,12 @@ class ExternalWorkerTools:
             data["pr_number"] = int(pr_num)
             data["pr_url"] = f"https://github.com/{trepo}/pull/{int(pr_num)}"
             data["review_mode"] = "native_pr"
+            if params.get("review_round"):
+                data["review_round"] = str(params["review_round"])
+            if params.get("head_sha"):
+                data["head_sha"] = str(params["head_sha"])
+            if params.get("trigger_comment_id") is not None:
+                data["trigger_comment_id"] = params["trigger_comment_id"]
         if issue_num is not None:
             data["issue_number"] = int(issue_num)
             data["issue_url"] = f"https://github.com/{repo}/issues/{int(issue_num)}"
@@ -469,6 +526,7 @@ class ExternalWorkerTools:
                     "task_id": Parameter("Optional task_id to verify round-specific ACK/review instead of stale prior signals.", required=False),
                     "since_iso": Parameter("Optional UTC ISO timestamp floor (e.g. '2026-12-07T04:00:00Z') to ignore older reactions/reviews.", required=False),
                     "target_repo": Parameter("Optional target code repo ('owner/repo') for cross-repo PR ACK checks.", required=False),
+                    "trigger_comment_id": Parameter("Optional GitHub comment ID of the triggering /review comment to check silent eyes ACK directly.", kind="integer", required=False),
                 },
                 self.check_ack,
                 concurrency="shared",

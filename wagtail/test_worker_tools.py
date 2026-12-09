@@ -197,6 +197,64 @@ class TestExternalWorkerTools(unittest.TestCase):
             r_stale_rerev = json.loads(wt_ack.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-round-2"))
             self.assertFalse(r_stale_rerev["acked"])
 
+            # v4 silent re-review ACK:
+            # (a) Timestamped task_id auto-infers round floor: eyes @02:10 ACKs round A (02:00),
+            #     but MUST NOT ACK round B (02:30) or untimestamped opaque task_id without since_iso!
+            def fake_gh_refreshed_eyes(m, u, h, b, t):
+                if "/issues/4/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T02:10:00Z", "user": {"login": "dot-workerr[bot]"}}])
+                if "/reviews" in u:
+                    return 200, json.dumps([{"state": "COMMENTED", "submitted_at": "2026-12-07T01:05:00Z", "body": "<!-- wagtail-task:20261207-010000-r1 -->", "user": {"login": "dot-workerr[bot]"}}])
+                return 200, "[]"
+
+            wt_refreshed = ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_gh_refreshed_eyes)
+            r_round_a = json.loads(wt_refreshed.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="20261207-020000-r2aaaa"))
+            self.assertTrue(r_round_a["acked"])
+            self.assertEqual(r_round_a["since_iso"], "2026-12-07T02:00:00Z")
+            r_round_b = json.loads(wt_refreshed.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="20261207-023000-r3bbbb"))
+            self.assertFalse(r_round_b["acked"])
+            self.assertTrue(any("prior_reaction:eyes" in h for h in r_round_b["hints"]))
+            r_opaque = json.loads(wt_refreshed.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="t-opaque-no-ts"))
+            self.assertFalse(r_opaque["acked"])
+
+            # (b) /review dot followed by /review qbot still matches dot's eyes on the /review dot comment
+            def fake_gh_cmd_eyes(m, u, h, b, t):
+                if "/issues/4/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T01:00:00Z", "user": {"login": "dot-workerr[bot]"}}])
+                if "/reviews" in u:
+                    return 200, json.dumps([{"state": "COMMENTED", "submitted_at": "2026-12-07T01:05:00Z", "body": "<!-- wagtail-task:20261207-010000-r1 -->", "user": {"login": "dot-workerr[bot]"}}])
+                if "/issues/4/comments" in u:
+                    return 200, json.dumps([
+                        {"id": 9987, "created_at": "2026-12-07T02:00:00Z", "body": "/review dot\ncheck fix", "user": {"login": "winddd666"}},
+                        {"id": 9989, "created_at": "2026-12-07T02:01:00Z", "body": "/review qbot\ncheck tests", "user": {"login": "winddd666"}},
+                    ])
+                if "/issues/comments/9987/reactions" in u:
+                    return 200, json.dumps([{"content": "eyes", "created_at": "2026-12-07T02:00:08Z", "user": {"login": "dot-workerr[bot]"}}])
+                return 200, "[]"
+
+            wt_cmd_eyes = ExternalWorkerTools(base, config_dirs=[wdir], http_request=fake_gh_cmd_eyes)
+            r_cmd_dot = json.loads(wt_cmd_eyes.check_ack("dot", "winddd666/wagtail", pr_number=4, task_id="20261207-020000-dot2"))
+            self.assertTrue(r_cmd_dot["acked"])
+            self.assertIn("comment_reaction:eyes(dot-workerr[bot]#c9987)", r_cmd_dot["signals"])
+
+            # (c) execute_dispatch forwards review_round and trigger_comment_id into webhook payload
+            sent_qbot.clear()
+            wt.execute_dispatch({
+                "worker": "qbot",
+                "dispatch_repo": "winddd666/wagtail",
+                "target_repo": "winddd666/wagtail",
+                "pr_number": 9,
+                "task_id": "20261209-034327-fbaf61",
+                "review_round": "incremental",
+                "head_sha": "e4e0f5f",
+                "trigger_comment_id": 9989,
+                "message": "incremental review",
+            })
+            d_inc = sent_qbot[0][1]["data"]
+            self.assertEqual(d_inc["review_round"], "incremental")
+            self.assertEqual(d_inc["trigger_comment_id"], 9989)
+            self.assertEqual(d_inc["head_sha"], "e4e0f5f")
+
     def test_resolve_approval_preserves_pending_on_http_failure_and_partial_multi_worker_retry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
