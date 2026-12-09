@@ -42,6 +42,18 @@ from .protocol import sanitize_git_remote_url as _sanitize_git_remote_url
 _SYNC_LOCK_GUARD = threading.Lock()
 _PATH_SYNC_LOCKS: dict[str, threading.Lock] = {}
 _GIT_URL_CLEAN_RE = re.compile(r"^(?:ssh://|https?://|git@)")
+_PINNED_SESSION_RE = re.compile(r"\[logical_session:([A-Za-z0-9_-]{3,64})\]")
+_GENERIC_CWD_RE = re.compile(r"^(?:/|/tmp|/root|/home/[^/]+(?:/\.config)?)$")
+
+
+def _is_generic_cwd(path: str) -> bool:
+    clean = (path or "").strip().rstrip("/") or "/"
+    return bool(_GENERIC_CWD_RE.match(clean))
+
+
+def _extract_pinned_session_id(dialogue_md: str) -> str:
+    m = _PINNED_SESSION_RE.search(dialogue_md or "")
+    return m.group(1) if m else ""
 _DISPOSITION_ALIASES = {
     "skip": "skip",
     "noop": "skip",
@@ -220,7 +232,7 @@ def match_project_candidates(
                     scores[slug] = scores.get(slug, 0) + 50 + weight
 
     clean_cwd = (cwd or "").strip().rstrip("/")
-    if clean_cwd:
+    if clean_cwd and not _is_generic_cwd(clean_cwd):
         cwd_base = pathlib.PurePosixPath(clean_cwd).name.lower()
         for p in projects:
             slug = p["slug"]
@@ -243,6 +255,7 @@ def _build_digest_prompt(
     worker_id: str,
     delta: dict,
     prior_session_id: str,
+    pinned_session_id: str = "",
     candidate_slugs: list[str],
     projects: list[dict],
     sessions: list[dict],
@@ -313,6 +326,7 @@ def _build_digest_prompt(
         "git_branch": delta.get("git_branch"),
         "detected_repos": sanitized_repos,
         "prior_linked_session_id": prior_session_id,
+        "pinned_session_id": pinned_session_id,
         "candidate_project_slugs": candidate_slugs,
         "known_projects": relevant_projects[:30],
         "existing_sessions": session_views,
@@ -355,7 +369,9 @@ def _build_digest_prompt(
         "2. Set `episode.fold = true` ONLY when a distinct sub-milestone/PR just finished or the conversation clearly shifted to a new chapter within the session; set `episode.fold = false` (still providing `episode.title` & `episode.summary_md`) when continuing the same sub-topic.\n"
         "3. Use `new_session` ONLY when starting work on a project that has no matching session yet, OR a genuinely independent parallel workstream.\n"
         "4. Use `skip` for trivial one-off Q&A, quick config checks, or casual chat without ongoing tasks.\n"
-        "5. Match the user's primary language (Chinese by default, keeping identifiers/paths/PR numbers verbatim)."
+        "5. Match the user's primary language (Chinese by default, keeping identifiers/paths/PR numbers verbatim).\n"
+        "6. If `pinned_session_id` is non-empty, the user EXPLICITLY launched this window bound to that Logical Session — ALWAYS set `disposition=\"update_session\"` and `target_session_id=pinned_session_id` (unless `dialogue_delta` is purely empty/trivial).\n"
+        "7. NEVER force-fit an unrelated topic (especially sessions started in generic dirs like `~/.config` or `$HOME`) into an unrelated slug from `known_projects`; set `project_slug` to `\"\"` if no existing project truly matches."
     )
     return [
         {"role": "system", "content": system},
@@ -624,6 +640,11 @@ def sync_logical_sessions(
                         break
 
                     prior_sid = prior_cursor["session_id"] if prior_cursor else ""
+                    pinned_sid = _extract_pinned_session_id(dialogue_md)
+                    if pinned_sid and store.get_session(pinned_sid) is not None:
+                        prior_sid = pinned_sid
+                    else:
+                        pinned_sid = ""
                     if not cwd and prior_cursor and prior_cursor.get("cwd"):
                         cwd = prior_cursor["cwd"]
                         if not cand_slugs:
@@ -653,6 +674,7 @@ def sync_logical_sessions(
                         worker_id=wid,
                         delta=delta,
                         prior_session_id=prior_sid,
+                        pinned_session_id=pinned_sid,
                         candidate_slugs=cand_slugs,
                         projects=list(known_project_map.values()),
                         sessions=live_sessions,
@@ -670,11 +692,12 @@ def sync_logical_sessions(
                         continue
 
                     raw_proj = str(parsed.get("project_slug") or "").strip().lower()
-                    eff_proj = (
-                        raw_proj
-                        if raw_proj in known_project_map
-                        else (cand_slugs[0] if cand_slugs else "")
-                    )
+                    if raw_proj in known_project_map:
+                        eff_proj = raw_proj
+                    elif not raw_proj and _is_generic_cwd(cwd) and not detected_repos:
+                        eff_proj = ""
+                    else:
+                        eff_proj = cand_slugs[0] if cand_slugs else ""
 
                     # Optional pull_only memory extraction (allowed even when disposition == 'skip')
                     mem_obj = parsed.get("memory")
@@ -751,6 +774,9 @@ def sync_logical_sessions(
                         closed_sessions.append(close_sid)
 
                     target_sid = str(parsed.get("target_session_id") or "").strip()
+                    if pinned_sid and disp != "skip":
+                        disp = "update_session"
+                        target_sid = pinned_sid
                     target_sess = store.get_session(target_sid) if target_sid else None
                     if disp == "update_session" and target_sess is None:
                         if prior_sid and store.get_session(prior_sid) is not None:
