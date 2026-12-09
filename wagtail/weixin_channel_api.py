@@ -216,3 +216,66 @@ class ChannelBridgeServer:
         self._httpd.server_close()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
+
+
+_APPROVE_WORDS = frozenset({"ok", "y", "yes", "批准", "同意", "确认"})
+_CANCEL_WORDS = frozenset({"no", "n", "cancel", "取消", "拒绝"})
+
+
+def parse_bridge_listen(listen_addr: str, *, has_tls: bool) -> tuple[str, int]:
+    """Parse ``host:port`` for ``ChannelBridgeServer`` and forbid plaintext non-loopback binds."""
+    raw = (listen_addr or "").strip()
+    if ":" not in raw:
+        raise ValueError(f"invalid --channel-bridge-listen (expected host:port): {listen_addr!r}")
+    host, port_s = raw.rsplit(":", 1)
+    host = host.strip().strip("[]")
+    port = int(port_s.strip())
+    if not host or port < 1 or port > 65535:
+        raise ValueError(f"invalid --channel-bridge-listen host/port: {listen_addr!r}")
+    if not has_tls and host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("ChannelBridgeServer refuses non-loopback bind without --channel-bridge-tls-cert and --channel-bridge-tls-key")
+    return host, port
+
+
+def make_brain_turn_handler(brain) -> Callable[[ChannelTurnRequest], str]:
+    """Adapt a resident ``WagtailBrain`` instance to ``WeixinChannelBridgeHandler``."""
+
+    def _handle(req: ChannelTurnRequest) -> str:
+        clean = (req.text or "").strip()
+        lower = clean.lower()
+
+        if lower == "/new":
+            if hasattr(brain, "sessions") and hasattr(brain.sessions, "reset"):
+                brain.sessions.reset(req.session_id)
+            return "已清空当前渠道短对话上下文（长期记忆与 Logical Session 不受影响）。"
+
+        # Check pending HITL approval resolution via plain-text reply ("ok" / "批准" / "取消")
+        if hasattr(brain, "sessions") and hasattr(brain, "resolve_approval"):
+            try:
+                state = brain.sessions.load(req.session_id)
+                has_pending = bool(isinstance(state, dict) and state.get("pending_approval"))
+            except Exception:
+                has_pending = False
+            if has_pending and lower in _APPROVE_WORDS:
+                res = brain.resolve_approval(req.session_id, True)
+                return str(getattr(res, "text", res) or "(已批准执行)")
+            if has_pending and lower in _CANCEL_WORDS:
+                res = brain.resolve_approval(req.session_id, False)
+                return str(getattr(res, "text", res) or "(已取消待审批操作)")
+
+        eff_text = clean
+        if req.attachments:
+            att_lines = [
+                f"- {a.get('name', 'file')} ({a.get('size', 0)}B, sha256={str(a.get('sha256', ''))[:12]}, edge_path={a.get('path', '')})"
+                for a in req.attachments
+            ]
+            att_block = "[渠道附件已解密落盘于边缘节点]\n" + "\n".join(att_lines)
+            eff_text = f"{eff_text}\n\n{att_block}".strip() if eff_text else att_block
+
+        reply = brain.turn(req.session_id, eff_text)
+        reply_text = str(getattr(reply, "text", reply) or "").strip() or "(空回复)"
+        if getattr(reply, "pending_approval", None):
+            reply_text += "\n\n（回复 ok 批准执行，或回复 取消 放弃）"
+        return reply_text
+
+    return _handle

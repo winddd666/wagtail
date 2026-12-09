@@ -18,6 +18,8 @@ from wagtail.weixin_channel_api import (
     ChannelBridgeServer,
     ChannelTurnRequest,
     WeixinChannelBridgeHandler,
+    make_brain_turn_handler,
+    parse_bridge_listen,
 )
 from wagtail.weixin_daemon import (
     EXIT_OK,
@@ -98,6 +100,75 @@ class TestWeixinChannelBridgeAPI(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(resp["ok"])
         self.assertEqual(resp["reply"], "ack:wx-abc123:请总结附件:1")
+
+    def test_brain_turn_adapter_approval_new_reset_and_listen_guard(self) -> None:
+        # Non-loopback plaintext bind must be rejected
+        with self.assertRaises(ValueError):
+            parse_bridge_listen("0.0.0.0:18782", has_tls=False)
+        self.assertEqual(parse_bridge_listen("127.0.0.1:18782", has_tls=False), ("127.0.0.1", 18782))
+        self.assertEqual(parse_bridge_listen("0.0.0.0:18782", has_tls=True), ("0.0.0.0", 18782))
+
+        class _StubSessions:
+            def __init__(self) -> None:
+                self.pending: dict[str, dict | None] = {}
+                self.reset_calls: list[str] = []
+
+            def load(self, sid: str) -> dict:
+                return {"session_id": sid, "pending_approval": self.pending.get(sid)}
+
+            def reset(self, sid: str) -> None:
+                self.pending[sid] = None
+                self.reset_calls.append(sid)
+
+        class _StubReply:
+            def __init__(self, text: str, pending_approval: dict | None = None) -> None:
+                self.text = text
+                self.pending_approval = pending_approval
+
+        class _StubBrain:
+            def __init__(self) -> None:
+                self.sessions = _StubSessions()
+                self.turn_inputs: list[tuple[str, str]] = []
+                self.approvals: list[tuple[str, bool]] = []
+
+            def turn(self, sid: str, text: str) -> _StubReply:
+                self.turn_inputs.append((sid, text))
+                if "重启" in text:
+                    pa = {"approval_id": "apr-1"}
+                    self.sessions.pending[sid] = pa
+                    return _StubReply("已提交待审批申请 apr-1", pending_approval=pa)
+                return _StubReply(f"ok:{text}")
+
+            def resolve_approval(self, sid: str, approve: bool) -> _StubReply:
+                self.approvals.append((sid, approve))
+                self.sessions.pending[sid] = None
+                return _StubReply("已批准执行" if approve else "已取消申请")
+
+        brain = _StubBrain()
+        fn = make_brain_turn_handler(brain)
+
+        # 1) Turn with attachment triggers pending approval hint
+        out1 = fn(
+            ChannelTurnRequest(
+                channel="weixin",
+                session_id="wx-1",
+                sender_id="owner@im.wechat",
+                text="请重启服务",
+                attachments=[{"name": "err.log", "path": "/inbox/err.log", "size": 128, "sha256": "abcdef123456"}],
+            )
+        )
+        self.assertIn("回复 ok 批准执行", out1)
+        self.assertIn("err.log", brain.turn_inputs[0][1])
+
+        # 2) Plain-text "ok" resolves pending approval instead of calling turn()
+        out2 = fn(ChannelTurnRequest(channel="weixin", session_id="wx-1", sender_id="owner@im.wechat", text="ok"))
+        self.assertEqual(out2, "已批准执行")
+        self.assertEqual(brain.approvals, [("wx-1", True)])
+
+        # 3) "/new" resets short-term session state cleanly
+        out3 = fn(ChannelTurnRequest(channel="weixin", session_id="wx-1", sender_id="owner@im.wechat", text="/new"))
+        self.assertIn("已清空", out3)
+        self.assertEqual(brain.sessions.reset_calls, ["wx-1"])
 
 
 class TestWeixinDaemonEndToEnd(unittest.TestCase):

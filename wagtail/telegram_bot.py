@@ -1466,6 +1466,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Send raw 0-LLM watcher alerts/briefs without resident LLM polishing",
     )
+    parser.add_argument(
+        "--channel-bridge-listen",
+        default=os.environ.get("WAGTAIL_CHANNEL_BRIDGE_LISTEN", ""),
+        help="Optional host:port to serve authenticated POST /api/v1/channel/turn for edge channels (e.g. WeChat)",
+    )
+    parser.add_argument(
+        "--channel-bridge-token-file",
+        default=os.environ.get("WAGTAIL_CHANNEL_BRIDGE_TOKEN_FILE", ""),
+        help="File containing Bearer token for --channel-bridge-listen (0600)",
+    )
+    parser.add_argument("--channel-bridge-tls-cert", default=os.environ.get("WAGTAIL_CHANNEL_BRIDGE_TLS_CERT", ""))
+    parser.add_argument("--channel-bridge-tls-key", default=os.environ.get("WAGTAIL_CHANNEL_BRIDGE_TLS_KEY", ""))
     args = parser.parse_args(argv)
 
     token = (
@@ -1520,10 +1532,47 @@ def main(argv: list[str] | None = None) -> int:
         watcher_tick_s=args.watcher_tick_s,
         polish_notifications=not args.no_llm_polish,
     )
+    bridge_server = None
+    if (args.channel_bridge_listen or "").strip():
+        from .weixin_channel_api import (
+            ChannelBridgeServer,
+            WeixinChannelBridgeHandler,
+            make_brain_turn_handler,
+            parse_bridge_listen,
+        )
+
+        bridge_token = (
+            load_token_file(args.channel_bridge_token_file)
+            if (args.channel_bridge_token_file or "").strip()
+            else os.environ.get("WAGTAIL_CHANNEL_BRIDGE_TOKEN", "").strip()
+        )
+        if not bridge_token:
+            raise ValueError("--channel-bridge-listen requires --channel-bridge-token-file or WAGTAIL_CHANNEL_BRIDGE_TOKEN")
+        tls_cert = (args.channel_bridge_tls_cert or "").strip() or None
+        tls_key = (args.channel_bridge_tls_key or "").strip() or None
+        if bool(tls_cert) != bool(tls_key):
+            raise ValueError("Provide both --channel-bridge-tls-cert and --channel-bridge-tls-key")
+        b_host, b_port = parse_bridge_listen(args.channel_bridge_listen, has_tls=bool(tls_cert and tls_key))
+        bridge_server = ChannelBridgeServer(
+            WeixinChannelBridgeHandler(bridge_token, make_brain_turn_handler(brain)),
+            host=b_host,
+            port=b_port,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+        )
+        bridge_server.start()
+        print(
+            f"[telegram_bot] channel bridge listening on {bridge_server.base_url}/api/v1/channel/turn",
+            file=sys.stderr,
+            flush=True,
+        )
+
     try:
         bot.run_forever()
         return 0
     finally:
+        if bridge_server is not None:
+            bridge_server.close()
         brain.close()
 
 
