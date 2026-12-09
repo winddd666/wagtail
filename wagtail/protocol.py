@@ -8,7 +8,7 @@ import pathlib
 import re
 import secrets
 import subprocess
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 PROTOCOL_VERSION = "v1"
 MAX_BODY_BYTES = 1024 * 1024
@@ -449,3 +449,28 @@ def read_host_metrics(include_gpu: bool = False) -> dict:
     if include_gpu:
         metrics["gpus"] = _read_gpu_metrics()
     return metrics
+
+
+def sanitize_git_remote_url(raw_url: str) -> str:
+    """Strip embedded userinfo/query credentials from git remote URLs."""
+    val = (raw_url or "").strip()
+    if not val:
+        return ""
+    if "://" in val:
+        try:
+            sp = urlsplit(val)
+            host = sp.hostname or ""
+            if host:
+                netloc = f"[{host}]" if ":" in host else host
+                if sp.port:
+                    netloc = f"{netloc}:{sp.port}"
+                val = urlunsplit((sp.scheme, netloc, sp.path, "", ""))
+            else:
+                val = re.sub(r"://[^/@]+@", "://", val)
+        except ValueError:
+            val = re.sub(r"://[^/@]+@", "://", val)
+    elif "@" in val:
+        userinfo, rest = val.split("@", 1)
+        if ":" in userinfo or userinfo.lower() != "git":
+            val = rest
+    return val

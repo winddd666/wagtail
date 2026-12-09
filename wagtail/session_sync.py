@@ -36,7 +36,7 @@ from .core_state import (
     utc_now,
 )
 from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
-from .worker_py import _sanitize_git_remote_url
+from .protocol import sanitize_git_remote_url as _sanitize_git_remote_url
 
 
 _SYNC_LOCK_GUARD = threading.Lock()

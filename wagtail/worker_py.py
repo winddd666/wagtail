@@ -32,6 +32,7 @@ from .protocol import (  # noqa: E402
     load_token_file,
     normalize_tmux_agent,
     read_host_metrics,
+    sanitize_git_remote_url,
     validate_server_url,
 )
 from .ring_buffer import RingBuffer  # noqa: E402
@@ -111,27 +112,7 @@ def _redact_transcript_text(text: str) -> str:
 
 def _sanitize_git_remote_url(raw_url: str) -> str:
     """Strip embedded userinfo/query credentials from git remote URLs before leaving the worker."""
-    val = (raw_url or "").strip()
-    if not val:
-        return ""
-    if "://" in val:
-        try:
-            sp = urllib.parse.urlsplit(val)
-            host = sp.hostname or ""
-            if host:
-                netloc = f"[{host}]" if ":" in host else host
-                if sp.port:
-                    netloc = f"{netloc}:{sp.port}"
-                val = urllib.parse.urlunsplit((sp.scheme, netloc, sp.path, "", ""))
-            else:
-                val = re.sub(r"://[^/@]+@", "://", val)
-        except ValueError:
-            val = re.sub(r"://[^/@]+@", "://", val)
-    elif "@" in val:
-        userinfo, rest = val.split("@", 1)
-        if ":" in userinfo or userinfo.lower() != "git":
-            val = rest
-    return _redact_transcript_text(val)
+    return _redact_transcript_text(sanitize_git_remote_url(raw_url))
 
 
 def _inspect_git_repo(raw_path: str) -> dict | None:
