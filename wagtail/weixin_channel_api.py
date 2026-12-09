@@ -193,14 +193,34 @@ class ChannelBridgeServer:
                 code, resp = outer.bridge.handle_http_turn(self.headers.get("Authorization"), body)
                 self._write_json(code, resp)
 
-        self._httpd = http.server.ThreadingHTTPServer((host, int(port)), _RequestHandler)
+        ssl_ctx: ssl.SSLContext | None = None
         self.scheme = "http"
         if tls_cert and tls_key:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
-            self._httpd.socket = ctx.wrap_socket(self._httpd.socket, server_side=True)
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ssl_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
             self.scheme = "https"
+
+        class _ChannelHTTPServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def __init__(self, server_address, RequestHandlerClass):
+                super().__init__(server_address, RequestHandlerClass)
+                self._ssl_ctx = ssl_ctx
+                self._handshake_timeout_s = 10.0
+
+            def process_request_thread(self, request, client_address) -> None:
+                if self._ssl_ctx is not None:
+                    try:
+                        request.settimeout(self._handshake_timeout_s)
+                        request = self._ssl_ctx.wrap_socket(request, server_side=True)
+                        request.settimeout(None)
+                    except (ssl.SSLError, TimeoutError, OSError):
+                        self.shutdown_request(request)
+                        return
+                super().process_request_thread(request, client_address)
+
+        self._httpd = _ChannelHTTPServer((host, int(port)), _RequestHandler)
         self.host, self.port = self._httpd.server_address[:2]
         self.base_url = f"{self.scheme}://{self.host}:{self.port}"
         self._thread: threading.Thread | None = None

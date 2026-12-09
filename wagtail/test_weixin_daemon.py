@@ -7,11 +7,16 @@ import base64
 import json
 import os
 import pathlib
+import shutil
+import socket
+import ssl
 import stat
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 
 from wagtail.test_weixin_transport import _MockWeixinServer
 from wagtail.weixin_channel_api import (
@@ -169,6 +174,49 @@ class TestWeixinChannelBridgeAPI(unittest.TestCase):
         out3 = fn(ChannelTurnRequest(channel="weixin", session_id="wx-1", sender_id="owner@im.wechat", text="/new"))
         self.assertIn("已清空", out3)
         self.assertEqual(brain.sessions.reset_calls, ["wx-1"])
+
+    def test_tls_stalled_raw_tcp_probe_does_not_block_channel_bridge(self) -> None:
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl not installed")
+        with tempfile.TemporaryDirectory() as td:
+            cert = pathlib.Path(td) / "server.crt"
+            key = pathlib.Path(td) / "server.key"
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    str(key),
+                    "-out",
+                    str(cert),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            handler = WeixinChannelBridgeHandler("tls-tok", lambda req: "ok")
+            srv = ChannelBridgeServer(handler, host="127.0.0.1", port=0, tls_cert=str(cert), tls_key=str(key))
+            srv.start()
+            stalled = socket.create_connection(("127.0.0.1", srv.port), timeout=2.0)
+            try:
+                # Hold raw TCP open without sending ClientHello; /healthz over TLS must still succeed immediately
+                ctx = ssl.create_default_context(cafile=str(cert))
+                with urllib.request.urlopen(f"{srv.base_url}/healthz", timeout=3.0, context=ctx) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(data["ok"])
+            finally:
+                stalled.close()
+                srv.close()
 
 
 class TestWeixinDaemonEndToEnd(unittest.TestCase):
@@ -367,6 +415,57 @@ class TestWeixinDaemonEndToEnd(unittest.TestCase):
         daemon = build_daemon_from_args(args)
         self.assertIsInstance(daemon.backend, EchoDebugBackend)
         self.assertEqual(daemon.backend_mode, "dry_run_echo")
+
+    def test_token_expired_during_reply_exits_14_and_writes_marker(self) -> None:
+        daemon = self._make_daemon()
+        self.ilink.updates_queue.append(
+            (
+                200,
+                {
+                    "ret": 0,
+                    "get_updates_buf": "cur-reply-exp",
+                    "msgs": [
+                        {
+                            "message_type": MSG_TYPE_INBOUND,
+                            "from_user_id": "owner_e2e@im.wechat",
+                            "context_token": "ctx-exp",
+                            "item_list": [{"type": ITEM_TEXT, "text_item": {"text": "触发回复过期"}}],
+                        }
+                    ],
+                },
+            )
+        )
+        # Reply sendmessage returns errcode=-14
+        self.ilink.send_queue.append((200, {"errcode": -14, "errmsg": "token expired"}))
+        rc = daemon.run()
+        self.assertEqual(rc, EXIT_TOKEN_EXPIRED)
+        self.assertTrue((self.state_dir / "token_expired.json").is_file())
+        health = json.loads((self.state_dir / "health.json").read_text(encoding="utf-8"))
+        self.assertEqual(health["status"], "token_expired")
+
+    def test_concurrent_drain_outbox_delivers_single_file_once(self) -> None:
+        daemon = self._make_daemon(push_budget=5)
+        daemon.transport.state.remember_context("owner_e2e@im.wechat", "ctx-once")
+        daemon.transport.state.enqueue_outbox("唯一通知，不得重发")
+
+        orig_send = daemon.transport.client.send_text
+
+        def _slow_send(to_uid: str, ctx: str, text: str) -> dict:
+            time.sleep(0.06)
+            return orig_send(to_uid, ctx, text)
+
+        daemon.transport.client.send_text = _slow_send  # type: ignore[method-assign]
+        counts: list[int] = []
+        t1 = threading.Thread(target=lambda: counts.append(daemon.transport.drain_outbox()))
+        t2 = threading.Thread(target=lambda: counts.append(daemon.transport.drain_outbox()))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertEqual(sum(counts), 1)
+        send_reqs = [r for r in self.ilink.requests if r["path"] == "/ilink/bot/sendmessage"]
+        self.assertEqual(len(send_reqs), 1)
 
 
 if __name__ == "__main__":

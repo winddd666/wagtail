@@ -102,6 +102,7 @@ class WeixinDaemon:
         self._last_error: str = ""
         self._turns_handled: int = 0
         self._outbox_delivered: int = 0
+        self._token_expired: bool = False
 
         # Per-sender FIFO queues + active worker threads
         self._sender_lock = threading.Lock()
@@ -147,6 +148,30 @@ class WeixinDaemon:
             _atomic_write_json(self.transport.state.dir / "health.json", self._health_snapshot(status), mode=0o600)
         except OSError:
             pass
+
+    def _mark_token_expired(self, reason: str) -> None:
+        should_write = False
+        with self._stats_lock:
+            self._last_error = reason
+            if not self._token_expired:
+                self._token_expired = True
+                should_write = True
+        if should_write:
+            try:
+                _atomic_write_json(
+                    self.transport.state.dir / "token_expired.json",
+                    {
+                        "expired_at": time.time(),
+                        "message": reason,
+                        "relogin_hint": "python3 -m wagtail.weixin_transport --login ...",
+                    },
+                    mode=0o600,
+                )
+            except OSError:
+                pass
+            self._write_health("token_expired")
+            self._log("iLink bot_token expired (errcode=-14); exiting cleanly with code 14")
+        self.stop_event.set()
 
     def _handle_local_command(self, msg: WeixinInboundMsg) -> str | None:
         cmd = (msg.text or "").strip().split(" ", 1)[0].lower()
@@ -259,10 +284,8 @@ class WeixinDaemon:
                 msg = q.popleft()
             try:
                 self._process_single_turn(msg)
-            except TokenExpired:
-                with self._stats_lock:
-                    self._last_error = "token_expired_during_reply"
-                self.stop_event.set()
+            except TokenExpired as exc:
+                self._mark_token_expired(f"token_expired_during_reply: {exc}")
             except Exception as exc:
                 self._log(f"unexpected turn error: {exc}")
 
@@ -325,10 +348,8 @@ class WeixinDaemon:
                     with self._stats_lock:
                         self._outbox_delivered += delivered
                     self._write_health("running")
-            except TokenExpired:
-                with self._stats_lock:
-                    self._last_error = "token_expired_during_outbox"
-                self.stop_event.set()
+            except TokenExpired as exc:
+                self._mark_token_expired(f"token_expired_during_outbox: {exc}")
                 return
             except Exception as exc:
                 with self._stats_lock:
@@ -362,21 +383,7 @@ class WeixinDaemon:
                                     self._outbox_delivered += delivered
                             self._write_health("running")
                     except TokenExpired as exc:
-                        exit_code = EXIT_TOKEN_EXPIRED
-                        with self._stats_lock:
-                            self._last_error = str(exc)
-                        _atomic_write_json(
-                            self.transport.state.dir / "token_expired.json",
-                            {
-                                "expired_at": time.time(),
-                                "message": str(exc),
-                                "relogin_hint": "python3 -m wagtail.weixin_transport --login ...",
-                            },
-                            mode=0o600,
-                        )
-                        self._write_health("token_expired")
-                        self._log("iLink bot_token expired (errcode=-14); exiting cleanly with code 14")
-                        self.stop_event.set()
+                        self._mark_token_expired(str(exc))
                         break
                     except Exception as exc:
                         with self._stats_lock:
@@ -389,7 +396,9 @@ class WeixinDaemon:
                 self.stop_event.set()
                 self.wait_idle(timeout=10.0)
                 outbox_thread.join(timeout=2.0)
-                if exit_code == EXIT_OK:
+                if self._token_expired:
+                    exit_code = EXIT_TOKEN_EXPIRED
+                else:
                     self._write_health("stopped")
             return exit_code
 

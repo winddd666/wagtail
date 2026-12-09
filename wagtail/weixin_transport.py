@@ -999,6 +999,7 @@ class WeixinTransport:
         self.context_ttl_s = float(context_ttl_s)
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.relogin_fn = relogin_fn
+        self._outbox_lock = threading.Lock()
         self.media = media_transfer or WeixinMediaTransfer(
             client,
             self.state.dir / "inbox",
@@ -1117,33 +1118,34 @@ class WeixinTransport:
 
     def drain_outbox(self, *, now_ts: float | None = None) -> int:
         """Deliver queued files under ``state_dir/outbox`` within ``push_budget``."""
-        outbox = self.state.dir / "outbox"
-        if not outbox.is_dir():
-            return 0
-        delivered = 0
-        for p in sorted(outbox.iterdir()):
-            if not p.is_file() or p.name.startswith("."):
-                continue
-            try:
-                if p.suffix.lower() == ".json":
-                    obj = json.loads(p.read_text(encoding="utf-8"))
-                    to_uid = str(obj.get("to") or "").strip() or None
-                    body = str(obj.get("text") or "").strip()
+        with self._outbox_lock:
+            outbox = self.state.dir / "outbox"
+            if not outbox.is_dir():
+                return 0
+            delivered = 0
+            for p in sorted(outbox.iterdir()):
+                if not p.is_file() or p.name.startswith("."):
+                    continue
+                try:
+                    if p.suffix.lower() == ".json":
+                        obj = json.loads(p.read_text(encoding="utf-8"))
+                        to_uid = str(obj.get("to") or "").strip() or None
+                        body = str(obj.get("text") or "").strip()
+                    else:
+                        to_uid = None
+                        body = p.read_text(encoding="utf-8", errors="replace").strip()
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not body:
+                    p.unlink(missing_ok=True)
+                    continue
+                if self.push(body, to_user_id=to_uid, now_ts=now_ts):
+                    p.unlink(missing_ok=True)
+                    delivered += 1
                 else:
-                    to_uid = None
-                    body = p.read_text(encoding="utf-8", errors="replace").strip()
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not body:
-                p.unlink(missing_ok=True)
-                continue
-            if self.push(body, to_user_id=to_uid, now_ts=now_ts):
-                p.unlink(missing_ok=True)
-                delivered += 1
-            else:
-                # Stop draining once budget is full or context_token is stale/missing
-                break
-        return delivered
+                    # Stop draining once budget is full or context_token is stale/missing
+                    break
+            return delivered
 
 
 # ---------------------------------------------------------------------------
