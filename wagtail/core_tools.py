@@ -17,6 +17,7 @@ from typing import Callable
 from tool_registry import Parameter, Tool
 
 from .core_state import WagtailCoreStore, SILENT_FRAMING
+from .session_sync import sync_logical_sessions
 
 
 def _probe_hub_snapshot(hub, linked_workers: list[str], linked_jobs: list[str]) -> dict:
@@ -84,6 +85,7 @@ class CoreStateTools:
         export_dir: str | pathlib.Path | None = None,
         hub_probe_timeout_s: float = 2.0,
         hub_probe_fn: Callable[[list[str], list[str]], dict] | None = None,
+        sync_chat_fn: Callable[[list[dict]], dict] | None = None,
     ):
         self.store = store
         self.hub = hub
@@ -91,6 +93,7 @@ class CoreStateTools:
         self.export_dir = pathlib.Path(export_dir) if export_dir else None
         self.hub_probe_timeout_s = float(hub_probe_timeout_s)
         self.hub_probe_fn = hub_probe_fn
+        self.sync_chat_fn = sync_chat_fn
 
     def _maybe_export(self) -> None:
         if self.export_dir is not None:
@@ -126,12 +129,14 @@ class CoreStateTools:
         title: str | None = None,
         status: str | None = None,
         current_phase: str | None = None,
+        standing_context_md: str | None = None,
         summary_md: str | None = None,
         source_client: str | None = None,
         linked_workers: list[str] | None = None,
         linked_jobs: list[str] | None = None,
         expected_version: int | None = None,
         query: str | None = None,
+        episode_id: str | None = None,
     ) -> str:
         act = (action or "").strip().lower()
 
@@ -151,6 +156,7 @@ class CoreStateTools:
                     project_slug=project_slug or "",
                     title=title,
                     status=status or "active",
+                    standing_context_md=standing_context_md or "",
                     summary_md=summary_md or "",
                     current_phase=current_phase or "",
                     linked_workers=linked_workers,
@@ -185,6 +191,9 @@ class CoreStateTools:
                         {"source_client": source_client or ""},
                     )
                 project = self.store.get_project(sess["project_slug"]) if sess["project_slug"] else None
+                episodes_toc = self.store.list_episodes(
+                    session_id=session_id, include_dialogue=False, limit=15
+                )
                 sess_mems = self.store.list_memories(
                     scope="session", scope_id=session_id, include_archived=False, limit=6
                 )
@@ -215,10 +224,36 @@ class CoreStateTools:
                     "framing": SILENT_FRAMING,
                     "session": sess,
                     "project": project,
+                    "episodes_toc": episodes_toc,
                     "recent_session_memories": sess_mems,
                     "recent_project_memories": proj_mems,
                     "live_hub_probe": live_probe,
                 }
+
+            if act == "expand":
+                if episode_id:
+                    ep = self.store.get_episode(episode_id, include_dialogue=True)
+                    if ep is None:
+                        raise KeyError(f"unknown episode_id: {episode_id}")
+                    return {"ok": True, "framing": SILENT_FRAMING, "episode": ep}
+                items = self.store.search_episodes(
+                    query or "",
+                    session_id=session_id,
+                    project_slug=project_slug,
+                    include_dialogue=True,
+                    limit=5,
+                )
+                return {"ok": True, "framing": SILENT_FRAMING, "episodes": items}
+
+            if act == "sync":
+                return sync_logical_sessions(
+                    self.store,
+                    self.hub,
+                    chat_fn=self.sync_chat_fn,
+                    min_idle_s=0,
+                    export_dir=self.export_dir,
+                    blocking=True,
+                )
 
             if act in ("pause", "close", "archive"):
                 if not session_id:
@@ -228,6 +263,7 @@ class CoreStateTools:
                     session_id,
                     status=target_status,
                     current_phase=current_phase,
+                    standing_context_md=standing_context_md,
                     summary_md=summary_md,
                     source_client=source_client,
                     expected_version=expected_version,
@@ -238,7 +274,7 @@ class CoreStateTools:
                 return {"ok": True, "session": sess}
 
             raise ValueError(
-                f"unknown action {action!r}; expected one of list, create, resume, pause, close, archive"
+                f"unknown action {action!r}; expected one of list, create, resume, expand, sync, pause, close, archive"
             )
 
         return self._run_json(_op)
@@ -247,6 +283,7 @@ class CoreStateTools:
         self,
         session_id: str,
         current_phase: str | None = None,
+        standing_context_md: str | None = None,
         summary_md: str | None = None,
         next_actions: list[str] | None = None,
         open_questions: list[str] | None = None,
@@ -260,6 +297,7 @@ class CoreStateTools:
             sess = self.store.update_session(
                 session_id,
                 current_phase=current_phase,
+                standing_context_md=standing_context_md,
                 summary_md=summary_md,
                 next_actions=next_actions,
                 open_questions=open_questions,
@@ -298,6 +336,7 @@ class CoreStateTools:
         summary_md: str | None = None,
         primary_machine: str | None = None,
         repo_url: str | None = None,
+        local_paths: list[str] | None = None,
         limit: int = 10,
     ) -> str:
         act = (action or "").strip().lower()
@@ -364,6 +403,7 @@ class CoreStateTools:
                     summary_md=summary_md if summary_md is not None else content,
                     repo_url=repo_url,
                     primary_machine=primary_machine,
+                    local_paths=local_paths,
                     tags=tags,
                     actor=self.actor,
                 )
@@ -395,24 +435,26 @@ class CoreStateTools:
             Tool(
                 name="session_manage",
                 description=(
-                    "Manage Logical Sessions across clients (action: list, create, resume, pause, close, archive). "
-                    "Never create a session for casual chat; confirm briefly with the user first when starting or "
-                    "switching multi-step project work. 'resume' loads session plan + recent memories (with silent "
-                    "framing) and runs a 2s bounded live Hub probe if linked workers/jobs exist."
+                    "Manage Logical Sessions across clients (action: list, create, resume, expand, sync, pause, close, archive). "
+                    "'resume' loads Layer-1 standing consensus + Layer-2 recent context + Layer-3 collapsed episodes_toc "
+                    "(with silent framing) and a 2s bounded live Hub probe. 'expand' retrieves full denoised dialogue of a "
+                    "collapsed historical chapter by episode_id or query. 'sync' pulls fresh agyp/codexp deltas from online dev hosts."
                 ),
                 parameters={
-                    "action": Parameter("Action: list, create, resume, pause, close, archive.", required=True),
+                    "action": Parameter("Action: list, create, resume, expand, sync, pause, close, archive.", required=True),
                     "session_id": Parameter("Logical session ID.", required=False),
+                    "episode_id": Parameter("Historical episode ID for action='expand'.", required=False),
                     "project_slug": Parameter("Project slug (e.g. wagtail, qqbot).", required=False),
                     "title": Parameter("Short session title (required for create).", required=False),
                     "status": Parameter("Target or filter status (active, paused, closed, archived).", required=False),
                     "current_phase": Parameter("Short label for current execution phase.", required=False),
-                    "summary_md": Parameter("Concise session handoff summary in markdown.", required=False),
-                    "source_client": Parameter("Calling client identifier (e.g. gemini-web, chatgpt-web, nano-agent).", required=False),
+                    "standing_context_md": Parameter("Layer-1 durable roadmap order, preferences, and settled/rejected reasons.", required=False),
+                    "summary_md": Parameter("Layer-2 high-res recent session summary in markdown.", required=False),
+                    "source_client": Parameter("Calling client identifier (e.g. gemini-web, chatgpt-web, agyp, codexp).", required=False),
                     "linked_workers": Parameter("Linked Hub worker IDs.", kind="string_array", required=False),
                     "linked_jobs": Parameter("Linked Hub job IDs.", kind="string_array", required=False),
                     "expected_version": Parameter("Optional optimistic lock version integer.", kind="integer", required=False),
-                    "query": Parameter("Search filter used with action='list'.", required=False),
+                    "query": Parameter("Search filter used with action='list' or action='expand'.", required=False),
                 },
                 handler=self._handle_session_manage,
                 concurrency="exclusive",
@@ -420,13 +462,14 @@ class CoreStateTools:
             Tool(
                 name="plan_manage",
                 description=(
-                    "Update structured plan state inside an existing Logical Session: current_phase, summary_md, "
-                    "next_actions, open_questions, decisions (or append_decisions), and linked_workers/linked_jobs. "
+                    "Update structured plan state inside an existing Logical Session: current_phase, standing_context_md, "
+                    "summary_md, next_actions, open_questions, decisions (or append_decisions), and linked_workers/linked_jobs. "
                     "Supports optimistic locking via expected_version."
                 ),
                 parameters={
                     "session_id": Parameter("Target logical session ID.", required=True),
                     "current_phase": Parameter("Updated phase label.", required=False),
+                    "standing_context_md": Parameter("Updated Layer-1 standing consensus & workflow preferences.", required=False),
                     "summary_md": Parameter("Updated concise handoff summary.", required=False),
                     "next_actions": Parameter("Replacement list of next concrete actions.", kind="string_array", required=False),
                     "open_questions": Parameter("Replacement list of unresolved questions.", kind="string_array", required=False),
@@ -468,6 +511,7 @@ class CoreStateTools:
                     "summary_md": Parameter("Project summary_md (<= 1500 chars) for action='upsert_project'.", required=False),
                     "primary_machine": Parameter("Primary worker ID for action='upsert_project'.", required=False),
                     "repo_url": Parameter("Repo URL or path for action='upsert_project'.", required=False),
+                    "local_paths": Parameter("Worker path mappings (e.g. 'worker:/abs/path') for action='upsert_project'.", kind="string_array", required=False),
                     "limit": Parameter("Max items returned for search/list.", kind="integer", required=False),
                 },
                 handler=self._handle_memory_manage,

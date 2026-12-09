@@ -27,6 +27,11 @@ import uuid
 MAX_ALWAYS_RULES = 8
 MAX_ALWAYS_RULE_CHARS = 300
 MAX_PROJECT_SUMMARY_CHARS = 1500
+MAX_STANDING_CONTEXT_CHARS = 1500
+MAX_SESSION_SUMMARY_CHARS = 2500
+MAX_EPISODE_SUMMARY_CHARS = 800
+MAX_EPISODE_DIALOGUE_CHARS = 16000
+MAX_ACTIVE_BINDINGS = 8
 
 VALID_PROJECT_STATUSES = ("active", "paused", "archived")
 VALID_SESSION_STATUSES = ("active", "paused", "closed", "archived")
@@ -134,6 +139,57 @@ def _normalize_str_list(items) -> list[str]:
         if text and text not in out:
             out.append(text)
     return out
+
+
+def _cap_text(text: str | None, max_chars: int) -> str:
+    clean = str(text or "").strip()
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _normalize_bindings(items) -> list[dict]:
+    if not isinstance(items, list):
+        return []
+    merged: dict[tuple[str, str, str], dict] = {}
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        wid = str(raw.get("worker_id") or "").strip()
+        agent = str(raw.get("agent") or raw.get("agent_kind") or "").strip()
+        native_id = str(raw.get("native_id") or raw.get("native_session_id") or "").strip()
+        tmux_target = str(raw.get("tmux_target") or "").strip()
+        if not wid and not agent and not native_id and not tmux_target:
+            continue
+        key = (wid, agent, native_id or tmux_target)
+        entry = {
+            "worker_id": wid,
+            "agent": agent,
+            "native_id": native_id,
+            "cwd": str(raw.get("cwd") or "").strip()[:300],
+            "branch": str(raw.get("branch") or raw.get("git_branch") or "").strip()[:120],
+            "tmux_target": tmux_target[:80],
+            "last_active_at": str(raw.get("last_active_at") or "").strip()[:40],
+        }
+        prev = merged.get(key)
+        if prev is None:
+            merged[key] = entry
+        elif entry["last_active_at"] >= prev["last_active_at"]:
+            merged[key] = {
+                **entry,
+                "cwd": entry["cwd"] or prev["cwd"],
+                "branch": entry["branch"] or prev["branch"],
+                "tmux_target": entry["tmux_target"] or prev["tmux_target"],
+            }
+        else:
+            merged[key] = {
+                **prev,
+                "cwd": prev["cwd"] or entry["cwd"],
+                "branch": prev["branch"] or entry["branch"],
+                "tmux_target": prev["tmux_target"] or entry["tmux_target"],
+            }
+    ordered = sorted(merged.values(), key=lambda b: (b["last_active_at"], b["worker_id"]), reverse=True)
+    return ordered[:MAX_ACTIVE_BINDINGS]
 
 
 def _clean_slug(slug: str) -> str:
@@ -291,11 +347,66 @@ class WagtailCoreStore:
                     summary_md,
                     current_phase
                 );
+
+                CREATE TABLE IF NOT EXISTS session_episodes (
+                    episode_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    project_slug TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    summary_md TEXT NOT NULL DEFAULT '',
+                    dialogue_md TEXT NOT NULL DEFAULT '',
+                    worker_id TEXT NOT NULL DEFAULT '',
+                    agent_kind TEXT NOT NULL DEFAULT '',
+                    native_session_id TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    git_branch TEXT NOT NULL DEFAULT '',
+                    archive_uri TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL DEFAULT '',
+                    ended_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_episodes_session_created
+                    ON session_episodes(session_id, created_at DESC);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+                    episode_id UNINDEXED,
+                    session_id UNINDEXED,
+                    title,
+                    summary_md,
+                    dialogue_md
+                );
+
+                CREATE TABLE IF NOT EXISTS transcript_cursors (
+                    cursor_key TEXT PRIMARY KEY,
+                    worker_id TEXT NOT NULL,
+                    agent_kind TEXT NOT NULL,
+                    native_session_id TEXT NOT NULL,
+                    byte_offset INTEGER NOT NULL DEFAULT 0,
+                    file_mtime REAL NOT NULL DEFAULT 0,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    project_slug TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    archive_uri TEXT NOT NULL DEFAULT '',
+                    last_synced_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_cursors_worker
+                    ON transcript_cursors(worker_id, last_synced_at DESC);
                 """
             )
+            self._ensure_column(conn, "projects", "local_paths_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "logical_sessions", "standing_context_md", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "logical_sessions", "active_bindings_json", "TEXT NOT NULL DEFAULT '[]'")
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('last_consolidation_event_id', '0')"
             )
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl_tail: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_tail}")
 
     def _append_event(
         self,
@@ -317,9 +428,18 @@ class WagtailCoreStore:
 
     def _sync_session_fts(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
         conn.execute("DELETE FROM sessions_fts WHERE session_id = ?", (row["session_id"],))
+        standing = row["standing_context_md"] if "standing_context_md" in row.keys() else ""
+        combined_summary = f"{row['summary_md']}\n{standing}".strip()
         conn.execute(
             "INSERT INTO sessions_fts(session_id, title, summary_md, current_phase) VALUES (?, ?, ?, ?)",
-            (row["session_id"], row["title"], row["summary_md"], row["current_phase"]),
+            (row["session_id"], row["title"], combined_summary, row["current_phase"]),
+        )
+
+    def _sync_episode_fts(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+        conn.execute("DELETE FROM episodes_fts WHERE episode_id = ?", (row["episode_id"],))
+        conn.execute(
+            "INSERT INTO episodes_fts(episode_id, session_id, title, summary_md, dialogue_md) VALUES (?, ?, ?, ?, ?)",
+            (row["episode_id"], row["session_id"], row["title"], row["summary_md"], row["dialogue_md"]),
         )
 
     def _sync_memory_fts(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
@@ -336,6 +456,7 @@ class WagtailCoreStore:
 
     @staticmethod
     def _row_to_project(row: sqlite3.Row) -> dict:
+        keys = row.keys()
         return {
             "slug": row["slug"],
             "name": row["name"],
@@ -343,6 +464,7 @@ class WagtailCoreStore:
             "summary_md": row["summary_md"],
             "repo_url": row["repo_url"],
             "primary_machine": row["primary_machine"],
+            "local_paths": _json_loads(row["local_paths_json"], []) if "local_paths_json" in keys else [],
             "tags": _json_loads(row["tags_json"], []),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -350,11 +472,13 @@ class WagtailCoreStore:
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> dict:
+        keys = row.keys()
         return {
             "session_id": row["session_id"],
             "project_slug": row["project_slug"],
             "title": row["title"],
             "status": row["status"],
+            "standing_context_md": row["standing_context_md"] if "standing_context_md" in keys else "",
             "summary_md": row["summary_md"],
             "current_phase": row["current_phase"],
             "next_actions": _json_loads(row["next_actions_json"], []),
@@ -362,10 +486,52 @@ class WagtailCoreStore:
             "decisions": _json_loads(row["decisions_json"], []),
             "linked_workers": _json_loads(row["linked_workers_json"], []),
             "linked_jobs": _json_loads(row["linked_jobs_json"], []),
+            "active_bindings": _json_loads(row["active_bindings_json"], []) if "active_bindings_json" in keys else [],
             "source_client": row["source_client"],
             "version": int(row["version"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_episode(row: sqlite3.Row, *, include_dialogue: bool = True) -> dict:
+        out = {
+            "episode_id": row["episode_id"],
+            "session_id": row["session_id"],
+            "project_slug": row["project_slug"],
+            "title": row["title"],
+            "summary_md": row["summary_md"],
+            "worker_id": row["worker_id"],
+            "agent_kind": row["agent_kind"],
+            "native_session_id": row["native_session_id"],
+            "cwd": row["cwd"],
+            "git_branch": row["git_branch"],
+            "archive_uri": row["archive_uri"],
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+            "created_at": row["created_at"],
+        }
+        if include_dialogue:
+            out["dialogue_md"] = row["dialogue_md"]
+        else:
+            out["has_dialogue"] = bool(row["dialogue_md"])
+            out["dialogue_chars"] = len(row["dialogue_md"] or "")
+        return out
+
+    @staticmethod
+    def _row_to_cursor(row: sqlite3.Row) -> dict:
+        return {
+            "cursor_key": row["cursor_key"],
+            "worker_id": row["worker_id"],
+            "agent_kind": row["agent_kind"],
+            "native_session_id": row["native_session_id"],
+            "byte_offset": int(row["byte_offset"]),
+            "file_mtime": float(row["file_mtime"]),
+            "session_id": row["session_id"],
+            "project_slug": row["project_slug"],
+            "cwd": row["cwd"],
+            "archive_uri": row["archive_uri"],
+            "last_synced_at": row["last_synced_at"],
         }
 
     @staticmethod
@@ -412,6 +578,7 @@ class WagtailCoreStore:
         summary_md: str | None = None,
         repo_url: str | None = None,
         primary_machine: str | None = None,
+        local_paths: list[str] | None = None,
         tags: list[str] | None = None,
         actor: str = "agent",
     ) -> dict:
@@ -431,13 +598,25 @@ class WagtailCoreStore:
                 eff_summary = (summary_md or "").strip()
                 eff_repo = (repo_url or "").strip()
                 eff_machine = (primary_machine or "").strip()
+                eff_paths = _normalize_str_list(local_paths)
                 eff_tags = _normalize_str_list(tags)
                 conn.execute(
                     """
-                    INSERT INTO projects(slug, name, status, summary_md, repo_url, primary_machine, tags_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO projects(slug, name, status, summary_md, repo_url, primary_machine, local_paths_json, tags_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (clean_slug, eff_name, eff_status, eff_summary, eff_repo, eff_machine, _json_dumps(eff_tags), now, now),
+                    (
+                        clean_slug,
+                        eff_name,
+                        eff_status,
+                        eff_summary,
+                        eff_repo,
+                        eff_machine,
+                        _json_dumps(eff_paths),
+                        _json_dumps(eff_tags),
+                        now,
+                        now,
+                    ),
                 )
                 action = "project.created"
             else:
@@ -446,6 +625,11 @@ class WagtailCoreStore:
                 eff_summary = (summary_md if summary_md is not None else existing["summary_md"]).strip()
                 eff_repo = (repo_url if repo_url is not None else existing["repo_url"]).strip()
                 eff_machine = (primary_machine if primary_machine is not None else existing["primary_machine"]).strip()
+                eff_paths = (
+                    _normalize_str_list(local_paths)
+                    if local_paths is not None
+                    else _json_loads(existing["local_paths_json"], [])
+                )
                 eff_tags = (
                     _normalize_str_list(tags)
                     if tags is not None
@@ -454,10 +638,20 @@ class WagtailCoreStore:
                 conn.execute(
                     """
                     UPDATE projects
-                    SET name = ?, status = ?, summary_md = ?, repo_url = ?, primary_machine = ?, tags_json = ?, updated_at = ?
+                    SET name = ?, status = ?, summary_md = ?, repo_url = ?, primary_machine = ?, local_paths_json = ?, tags_json = ?, updated_at = ?
                     WHERE slug = ?
                     """,
-                    (eff_name, eff_status, eff_summary, eff_repo, eff_machine, _json_dumps(eff_tags), now, clean_slug),
+                    (
+                        eff_name,
+                        eff_status,
+                        eff_summary,
+                        eff_repo,
+                        eff_machine,
+                        _json_dumps(eff_paths),
+                        _json_dumps(eff_tags),
+                        now,
+                        clean_slug,
+                    ),
                 )
                 action = "project.updated"
             self._append_event(conn, actor, action, "project", clean_slug, {"status": eff_status})
@@ -493,6 +687,7 @@ class WagtailCoreStore:
         project_slug: str = "",
         title: str,
         status: str = "active",
+        standing_context_md: str = "",
         summary_md: str = "",
         current_phase: str = "",
         next_actions: list[str] | None = None,
@@ -500,6 +695,7 @@ class WagtailCoreStore:
         decisions: list[str] | None = None,
         linked_workers: list[str] | None = None,
         linked_jobs: list[str] | None = None,
+        active_bindings: list[dict] | None = None,
         source_client: str = "",
         actor: str = "agent",
     ) -> dict:
@@ -517,8 +713,8 @@ class WagtailCoreStore:
                 if proj is None:
                     conn.execute(
                         """
-                        INSERT INTO projects(slug, name, status, summary_md, repo_url, primary_machine, tags_json, created_at, updated_at)
-                        VALUES (?, ?, 'active', '', '', '', '[]', ?, ?)
+                        INSERT INTO projects(slug, name, status, summary_md, repo_url, primary_machine, local_paths_json, tags_json, created_at, updated_at)
+                        VALUES (?, ?, 'active', '', '', '', '[]', '[]', ?, ?)
                         """,
                         (clean_proj, clean_proj, now, now),
                     )
@@ -529,25 +725,27 @@ class WagtailCoreStore:
             conn.execute(
                 """
                 INSERT INTO logical_sessions(
-                    session_id, project_slug, title, status, summary_md, current_phase,
+                    session_id, project_slug, title, status, standing_context_md, summary_md, current_phase,
                     next_actions_json, open_questions_json, decisions_json,
-                    linked_workers_json, linked_jobs_json, source_client,
+                    linked_workers_json, linked_jobs_json, active_bindings_json, source_client,
                     version, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     sid,
                     clean_proj,
                     title_clean,
                     status,
-                    (summary_md or "").strip(),
+                    _cap_text(standing_context_md, MAX_STANDING_CONTEXT_CHARS),
+                    _cap_text(summary_md, MAX_SESSION_SUMMARY_CHARS),
                     (current_phase or "").strip(),
                     _json_dumps(_normalize_str_list(next_actions)),
                     _json_dumps(_normalize_str_list(open_questions)),
                     _json_dumps(_normalize_str_list(decisions)),
                     _json_dumps(_normalize_str_list(linked_workers)),
                     _json_dumps(_normalize_str_list(linked_jobs)),
+                    _json_dumps(_normalize_bindings(active_bindings)),
                     (source_client or "").strip(),
                     now,
                     now,
@@ -580,6 +778,7 @@ class WagtailCoreStore:
         project_slug: str | None = None,
         title: str | None = None,
         status: str | None = None,
+        standing_context_md: str | None = None,
         summary_md: str | None = None,
         current_phase: str | None = None,
         next_actions: list[str] | None = None,
@@ -588,6 +787,8 @@ class WagtailCoreStore:
         append_decisions: list[str] | None = None,
         linked_workers: list[str] | None = None,
         linked_jobs: list[str] | None = None,
+        active_bindings: list[dict] | None = None,
+        upsert_bindings: list[dict] | None = None,
         source_client: str | None = None,
         expected_version: int | None = None,
         actor: str = "agent",
@@ -606,10 +807,22 @@ class WagtailCoreStore:
                 raise ConflictError(
                     f"session {sid} version mismatch: expected {expected_version}, current {cur_ver}"
                 )
-            eff_proj = _clean_slug(project_slug) if project_slug else row["project_slug"]
+            if project_slug is not None:
+                eff_proj = _clean_slug(project_slug) if project_slug.strip() else ""
+            else:
+                eff_proj = row["project_slug"]
             eff_title = (title if title is not None else row["title"]).strip()
             eff_status = status if status is not None else row["status"]
-            eff_summary = (summary_md if summary_md is not None else row["summary_md"]).strip()
+            eff_standing = (
+                _cap_text(standing_context_md, MAX_STANDING_CONTEXT_CHARS)
+                if standing_context_md is not None
+                else row["standing_context_md"]
+            )
+            eff_summary = (
+                _cap_text(summary_md, MAX_SESSION_SUMMARY_CHARS)
+                if summary_md is not None
+                else row["summary_md"]
+            )
             eff_phase = (current_phase if current_phase is not None else row["current_phase"]).strip()
             eff_next = (
                 _normalize_str_list(next_actions)
@@ -638,14 +851,21 @@ class WagtailCoreStore:
                 if linked_jobs is not None
                 else _json_loads(row["linked_jobs_json"], [])
             )
+            eff_bindings = (
+                _normalize_bindings(active_bindings)
+                if active_bindings is not None
+                else _json_loads(row["active_bindings_json"], [])
+            )
+            if upsert_bindings:
+                eff_bindings = _normalize_bindings([*eff_bindings, *upsert_bindings])
             eff_client = (source_client if source_client is not None else row["source_client"]).strip()
 
             conn.execute(
                 """
                 UPDATE logical_sessions
-                SET project_slug = ?, title = ?, status = ?, summary_md = ?, current_phase = ?,
+                SET project_slug = ?, title = ?, status = ?, standing_context_md = ?, summary_md = ?, current_phase = ?,
                     next_actions_json = ?, open_questions_json = ?, decisions_json = ?,
-                    linked_workers_json = ?, linked_jobs_json = ?, source_client = ?,
+                    linked_workers_json = ?, linked_jobs_json = ?, active_bindings_json = ?, source_client = ?,
                     version = ?, updated_at = ?
                 WHERE session_id = ?
                 """,
@@ -653,6 +873,7 @@ class WagtailCoreStore:
                     eff_proj,
                     eff_title,
                     eff_status,
+                    eff_standing,
                     eff_summary,
                     eff_phase,
                     _json_dumps(eff_next),
@@ -660,6 +881,7 @@ class WagtailCoreStore:
                     _json_dumps(eff_decisions),
                     _json_dumps(eff_workers),
                     _json_dumps(eff_jobs),
+                    _json_dumps(eff_bindings),
                     eff_client,
                     cur_ver + 1,
                     now,
@@ -677,6 +899,33 @@ class WagtailCoreStore:
                 {"status": eff_status, "version": cur_ver + 1, "current_phase": eff_phase},
             )
             return self._row_to_session(updated)
+
+    def auto_pause_stale_sessions(self, stale_before_iso: str, *, actor: str = "session_sync") -> list[str]:
+        """Transition active sessions unmodified before ``stale_before_iso`` quietly to ``paused``."""
+        paused_ids: list[str] = []
+        now = utc_now()
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT session_id, version, current_phase FROM logical_sessions WHERE status = 'active' AND updated_at < ?",
+                (str(stale_before_iso).strip(),),
+            ).fetchall()
+            for r in rows:
+                sid = r["session_id"]
+                new_ver = int(r["version"]) + 1
+                conn.execute(
+                    "UPDATE logical_sessions SET status = 'paused', version = ?, updated_at = ? WHERE session_id = ?",
+                    (new_ver, now, sid),
+                )
+                paused_ids.append(sid)
+                self._append_event(
+                    conn,
+                    actor,
+                    "session.auto_paused",
+                    "logical_session",
+                    sid,
+                    {"status": "paused", "version": new_ver, "current_phase": r["current_phase"]},
+                )
+        return paused_ids
 
     def list_sessions(
         self,
@@ -745,10 +994,10 @@ class WagtailCoreStore:
                 for term in terms:
                     pat = f"%{term}%"
                     clauses.append(
-                        "(LOWER(title) LIKE ? OR LOWER(summary_md) LIKE ? OR LOWER(current_phase) LIKE ? "
-                        "OR LOWER(next_actions_json) LIKE ? OR LOWER(decisions_json) LIKE ?)"
+                        "(LOWER(title) LIKE ? OR LOWER(summary_md) LIKE ? OR LOWER(standing_context_md) LIKE ? "
+                        "OR LOWER(current_phase) LIKE ? OR LOWER(next_actions_json) LIKE ? OR LOWER(decisions_json) LIKE ?)"
                     )
-                    args.extend([pat, pat, pat, pat, pat])
+                    args.extend([pat, pat, pat, pat, pat, pat])
                 if project_slug:
                     clauses.append("project_slug = ?")
                     args.append(_clean_slug(project_slug))
@@ -762,6 +1011,327 @@ class WagtailCoreStore:
                     args,
                 ).fetchall()
             return [self._row_to_session(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Session Episodes (Layer 3 Collapsible Chapters) & Transcript Cursors
+    # ------------------------------------------------------------------
+
+    def add_episode(
+        self,
+        *,
+        session_id: str,
+        title: str,
+        summary_md: str = "",
+        dialogue_md: str = "",
+        episode_id: str | None = None,
+        project_slug: str | None = None,
+        worker_id: str = "",
+        agent_kind: str = "",
+        native_session_id: str = "",
+        cwd: str = "",
+        git_branch: str = "",
+        archive_uri: str = "",
+        started_at: str = "",
+        ended_at: str = "",
+        actor: str = "session_sync",
+    ) -> dict:
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required for add_episode")
+        clean_title = _cap_text(title, 200)
+        if not clean_title:
+            raise ValueError("episode title must be non-empty")
+        eid = _clean_slug(episode_id) if episode_id else _new_id("ep")
+        now = utc_now()
+        with self._tx() as conn:
+            sess = conn.execute("SELECT project_slug FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
+            if sess is None:
+                raise KeyError(f"unknown logical session: {sid}")
+            eff_proj = (
+                (_clean_slug(project_slug) if project_slug.strip() else "")
+                if project_slug is not None
+                else sess["project_slug"]
+            )
+            conn.execute(
+                """
+                INSERT INTO session_episodes(
+                    episode_id, session_id, project_slug, title, summary_md, dialogue_md,
+                    worker_id, agent_kind, native_session_id, cwd, git_branch, archive_uri,
+                    started_at, ended_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    sid,
+                    eff_proj,
+                    clean_title,
+                    _cap_text(summary_md, MAX_EPISODE_SUMMARY_CHARS),
+                    _cap_text(dialogue_md, MAX_EPISODE_DIALOGUE_CHARS),
+                    str(worker_id or "").strip(),
+                    str(agent_kind or "").strip(),
+                    str(native_session_id or "").strip(),
+                    str(cwd or "").strip()[:300],
+                    str(git_branch or "").strip()[:120],
+                    str(archive_uri or "").strip()[:500],
+                    str(started_at or "").strip()[:40],
+                    str(ended_at or now).strip()[:40],
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
+            self._sync_episode_fts(conn, row)
+            self._append_event(
+                conn,
+                actor,
+                "episode.created",
+                "session_episode",
+                eid,
+                {"session_id": sid, "project_slug": eff_proj, "title": clean_title},
+            )
+            return self._row_to_episode(row, include_dialogue=True)
+
+    def update_episode(
+        self,
+        episode_id: str,
+        *,
+        title: str | None = None,
+        summary_md: str | None = None,
+        append_dialogue_md: str | None = None,
+        git_branch: str | None = None,
+        archive_uri: str | None = None,
+        ended_at: str | None = None,
+    ) -> dict:
+        eid = str(episode_id or "").strip()
+        now = utc_now()
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown session episode: {eid}")
+            eff_title = _cap_text(title, 200) if (title and title.strip()) else row["title"]
+            eff_summary = (
+                _cap_text(summary_md, MAX_EPISODE_SUMMARY_CHARS)
+                if (summary_md is not None and summary_md.strip())
+                else row["summary_md"]
+            )
+            if append_dialogue_md and append_dialogue_md.strip():
+                joined = f"{row['dialogue_md']}\n\n{append_dialogue_md.strip()}".strip()
+                eff_dialogue = _cap_text(joined, MAX_EPISODE_DIALOGUE_CHARS)
+            else:
+                eff_dialogue = row["dialogue_md"]
+            eff_branch = str(git_branch).strip()[:120] if (git_branch and git_branch.strip()) else row["git_branch"]
+            eff_archive = str(archive_uri).strip()[:500] if (archive_uri and archive_uri.strip()) else row["archive_uri"]
+            eff_ended = str(ended_at or now).strip()[:40]
+            conn.execute(
+                """
+                UPDATE session_episodes
+                SET title = ?, summary_md = ?, dialogue_md = ?, git_branch = ?, archive_uri = ?, ended_at = ?
+                WHERE episode_id = ?
+                """,
+                (eff_title, eff_summary, eff_dialogue, eff_branch, eff_archive, eff_ended, eid),
+            )
+            updated = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
+            self._sync_episode_fts(conn, updated)
+            return self._row_to_episode(updated, include_dialogue=True)
+
+    def get_episode(self, episode_id: str, *, include_dialogue: bool = True) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM session_episodes WHERE episode_id = ?",
+                (str(episode_id or "").strip(),),
+            ).fetchone()
+            return self._row_to_episode(row, include_dialogue=include_dialogue) if row else None
+
+    def list_episodes(
+        self,
+        *,
+        session_id: str | None = None,
+        project_slug: str | None = None,
+        include_dialogue: bool = False,
+        limit: int = 20,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        args: list = []
+        if session_id:
+            clauses.append("session_id = ?")
+            args.append(str(session_id).strip())
+        if project_slug:
+            clauses.append("project_slug = ?")
+            args.append(_clean_slug(project_slug))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM session_episodes {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                args,
+            ).fetchall()
+            return [self._row_to_episode(r, include_dialogue=include_dialogue) for r in rows]
+
+    def search_episodes(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        project_slug: str | None = None,
+        include_dialogue: bool = False,
+        limit: int = 10,
+    ) -> list[dict]:
+        q = (query or "").strip()
+        if not q:
+            return self.list_episodes(
+                session_id=session_id,
+                project_slug=project_slug,
+                include_dialogue=include_dialogue,
+                limit=limit,
+            )
+        with self._lock:
+            rows: list[sqlite3.Row] = []
+            fts_expr = _fts_match_expr(q)
+            if fts_expr and not _NON_ASCII_RE.search(q):
+                try:
+                    clauses = ["episodes_fts MATCH ?"]
+                    args: list = [fts_expr]
+                    if session_id:
+                        clauses.append("e.session_id = ?")
+                        args.append(str(session_id).strip())
+                    if project_slug:
+                        clauses.append("e.project_slug = ?")
+                        args.append(_clean_slug(project_slug))
+                    args.append(int(limit))
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT e.*
+                        FROM episodes_fts f
+                        JOIN session_episodes e ON e.episode_id = f.episode_id
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY bm25(episodes_fts), e.created_at DESC
+                        LIMIT ?
+                        """,
+                        args,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                terms = _like_terms(q)
+                clauses = []
+                args = []
+                for term in terms:
+                    pat = f"%{term}%"
+                    clauses.append(
+                        "(LOWER(title) LIKE ? OR LOWER(summary_md) LIKE ? OR LOWER(dialogue_md) LIKE ?)"
+                    )
+                    args.extend([pat, pat, pat])
+                if session_id:
+                    clauses.append("session_id = ?")
+                    args.append(str(session_id).strip())
+                if project_slug:
+                    clauses.append("project_slug = ?")
+                    args.append(_clean_slug(project_slug))
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                args.append(int(limit))
+                rows = self._conn.execute(
+                    f"SELECT * FROM session_episodes {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    args,
+                ).fetchall()
+            return [self._row_to_episode(r, include_dialogue=include_dialogue) for r in rows]
+
+    def get_transcript_cursor(self, cursor_key: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM transcript_cursors WHERE cursor_key = ?",
+                (str(cursor_key or "").strip(),),
+            ).fetchone()
+            return self._row_to_cursor(row) if row else None
+
+    def list_transcript_cursors(self, *, worker_id: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if worker_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM transcript_cursors WHERE worker_id = ? ORDER BY last_synced_at DESC LIMIT ?",
+                    (str(worker_id).strip(), int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM transcript_cursors ORDER BY last_synced_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [self._row_to_cursor(r) for r in rows]
+
+    def upsert_transcript_cursor(
+        self,
+        *,
+        cursor_key: str,
+        worker_id: str,
+        agent_kind: str,
+        native_session_id: str,
+        byte_offset: int,
+        file_mtime: float = 0.0,
+        session_id: str | None = None,
+        project_slug: str | None = None,
+        cwd: str | None = None,
+        archive_uri: str | None = None,
+    ) -> dict:
+        key = str(cursor_key or "").strip()
+        if not key:
+            raise ValueError("cursor_key must be non-empty")
+        now = utc_now()
+        with self._tx() as conn:
+            existing = conn.execute("SELECT * FROM transcript_cursors WHERE cursor_key = ?", (key,)).fetchone()
+            eff_sid = (
+                str(session_id).strip()
+                if session_id is not None
+                else (existing["session_id"] if existing else "")
+            )
+            eff_proj = (
+                (_clean_slug(project_slug) if project_slug.strip() else "")
+                if project_slug is not None
+                else (existing["project_slug"] if existing else "")
+            )
+            eff_cwd = (
+                str(cwd).strip()[:300]
+                if cwd is not None
+                else (existing["cwd"] if existing else "")
+            )
+            eff_archive = (
+                str(archive_uri).strip()[:500]
+                if archive_uri is not None
+                else (existing["archive_uri"] if existing else "")
+            )
+            conn.execute(
+                """
+                INSERT INTO transcript_cursors(
+                    cursor_key, worker_id, agent_kind, native_session_id, byte_offset, file_mtime,
+                    session_id, project_slug, cwd, archive_uri, last_synced_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cursor_key) DO UPDATE SET
+                    worker_id = excluded.worker_id,
+                    agent_kind = excluded.agent_kind,
+                    native_session_id = excluded.native_session_id,
+                    byte_offset = excluded.byte_offset,
+                    file_mtime = excluded.file_mtime,
+                    session_id = excluded.session_id,
+                    project_slug = excluded.project_slug,
+                    cwd = excluded.cwd,
+                    archive_uri = excluded.archive_uri,
+                    last_synced_at = excluded.last_synced_at
+                """,
+                (
+                    key,
+                    str(worker_id or "").strip(),
+                    str(agent_kind or "").strip(),
+                    str(native_session_id or "").strip(),
+                    max(0, int(byte_offset)),
+                    float(file_mtime or 0.0),
+                    eff_sid,
+                    eff_proj,
+                    eff_cwd,
+                    eff_archive,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM transcript_cursors WHERE cursor_key = ?", (key,)).fetchone()
+            return self._row_to_cursor(row)
 
     # ------------------------------------------------------------------
     # Memory Items
@@ -1138,7 +1708,7 @@ class WagtailCoreStore:
             sess_where = f"WHERE {' AND '.join(sess_clauses)}"
             sess_rows = self._conn.execute(
                 f"""
-                SELECT session_id, project_slug, title, status, current_phase, source_client, version, updated_at
+                SELECT session_id, project_slug, title, status, current_phase, active_bindings_json, source_client, version, updated_at
                 FROM logical_sessions
                 {sess_where}
                 ORDER BY updated_at DESC, session_id ASC
@@ -1146,6 +1716,12 @@ class WagtailCoreStore:
                 """,
                 sess_args,
             ).fetchall()
+            ep_counts = {
+                r["session_id"]: int(r["cnt"])
+                for r in self._conn.execute(
+                    "SELECT session_id, COUNT(*) AS cnt FROM session_episodes GROUP BY session_id"
+                ).fetchall()
+            }
             sessions = [
                 {
                     "session_id": r["session_id"],
@@ -1153,6 +1729,8 @@ class WagtailCoreStore:
                     "title": r["title"],
                     "status": r["status"],
                     "current_phase": r["current_phase"],
+                    "episode_count": ep_counts.get(r["session_id"], 0),
+                    "active_bindings": _json_loads(r["active_bindings_json"], []),
                     "source_client": r["source_client"],
                     "version": int(r["version"]),
                     "updated_at": r["updated_at"],
@@ -1290,6 +1868,7 @@ class WagtailCoreStore:
                 f"- Status: `{p['status']}`",
                 f"- Primary Machine: `{p['primary_machine'] or '-'}`",
                 f"- Repo: `{p['repo_url'] or '-'}`",
+                f"- Local Paths: `{', '.join(p.get('local_paths') or []) or '-'}`",
                 f"- Updated: `{p['updated_at']}`",
                 "",
                 "## Summary",
@@ -1304,6 +1883,16 @@ class WagtailCoreStore:
             (projects_dir / f"{p['slug']}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         for s in sessions:
+            episodes = self.list_episodes(session_id=s["session_id"], include_dialogue=False, limit=30)
+            binding_lines = [
+                f"- `{b.get('worker_id') or '-'}` · `{b.get('agent') or '-'}` @ `{b.get('branch') or '-'}` (`{b.get('cwd') or '-'}`)"
+                for b in (s.get("active_bindings") or [])
+            ]
+            ep_lines = [
+                f"- `{ep['episode_id']}` ({ep['created_at'][:10]}): **{ep['title']}**"
+                + (f" — {ep['summary_md']}" if ep.get("summary_md") else "")
+                for ep in episodes
+            ]
             lines = [
                 f"# Logical Session: {s['title']} (`{s['session_id']}`)",
                 "",
@@ -1315,7 +1904,15 @@ class WagtailCoreStore:
                 f"- Linked Jobs: `{', '.join(s['linked_jobs']) or '-'}`",
                 f"- Updated: `{s['updated_at']}`",
                 "",
-                "## Summary",
+                "## Active Bindings",
+                "",
+                *(binding_lines or ["- _None_"]),
+                "",
+                "## Standing Consensus & Preferences",
+                "",
+                s.get("standing_context_md") or "_None recorded yet._",
+                "",
+                "## Recent High-Res Context",
                 "",
                 s["summary_md"] or "_No summary yet._",
                 "",
@@ -1330,6 +1927,10 @@ class WagtailCoreStore:
                 "## Decisions",
                 "",
                 *([f"- {item}" for item in s["decisions"]] or ["- _None_"]),
+                "",
+                "## Historical Episodes (Collapsed TOC)",
+                "",
+                *(ep_lines or ["- _None_"]),
             ]
             (sessions_dir / f"{s['session_id']}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 

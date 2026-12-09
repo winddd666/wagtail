@@ -31,6 +31,7 @@ from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
 from .protocol import TMUX_INTERRUPT_KEYS, TMUX_TARGET_RE, load_token_file
+from .session_sync import format_sync_report, sync_logical_sessions
 
 
 TG_API_BASE = "https://api.telegram.org"
@@ -333,6 +334,7 @@ DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "brief", "description": "预览早报（支持 midday / evening）"},
     {"command": "drill", "description": "五机只读体检与运维会诊"},
     {"command": "sessions", "description": "查看活跃工作会话"},
+    {"command": "sync", "description": "立即从开发机同步 Logical Session 进度"},
     {"command": "think", "description": "单轮升级聪明档模型思考"},
     {"command": "status", "description": "查看当前模型与会话状态"},
     {"command": "new", "description": "清空当前短对话上下文"},
@@ -356,6 +358,7 @@ class WagtailTelegramBot:
         polish_notifications: bool = True,
         calendar_summary_fn=None,
         async_ops: bool = False,
+        session_sync_interval_s: float = 900.0,
     ):
         if not allowed_user_ids:
             raise ValueError("allowed_user_ids must contain at least one owner user ID")
@@ -369,6 +372,9 @@ class WagtailTelegramBot:
         self.polish_notifications = bool(polish_notifications)
         self._calendar_summary_fn = calendar_summary_fn
         self.async_ops = bool(async_ops)
+        self.session_sync_interval_s = max(0.0, float(session_sync_interval_s))
+        self._last_session_sync_ts: float = 0.0
+        self._session_sync_inflight = False
         self._chat_session_epoch: dict[int, int] = {}
         self._watcher_stop = threading.Event()
         self._ops_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wagtail-ops")
@@ -867,6 +873,7 @@ class WagtailTelegramBot:
                 "- /brief [midday|evening]：预览早报/午报/晚报\n"
                 "- /drill [说明]：五机只读体检与运维会诊\n"
                 "- /sessions：查看当前活跃 Logical Sessions\n"
+                "- /sync：立即从在线开发机同步 agyp/codexp 会话进度\n"
                 "- /new：清空当前短对话上下文\n"
                 "- /status：查看当前模型与会话状态",
             )
@@ -892,15 +899,67 @@ class WagtailTelegramBot:
 
         if text == "/sessions":
             idx = self.brain.core.context_index()
+            active = [s for s in idx["sessions"] if s["status"] == "active"]
+            paused = [s for s in idx["sessions"] if s["status"] != "active"]
             lines = [
-                f"项目数: {len(idx['projects'])} | always 规则: {idx['always_rules_count']}",
-                "活跃/暂停 Logical Sessions:",
+                f"📚 **Logical Sessions**（项目: {len(idx['projects'])} | 活跃: {len(active)} | 暂停: {len(paused)}）",
             ]
-            for s in idx["sessions"]:
-                lines.append(f"- {s['session_id']} [{s['status']}] ({s['project_slug']}) {s['title']}")
-            if not idx["sessions"]:
-                lines.append("- (暂无)")
+            if active:
+                lines.append("\n**🟢 进行中**")
+                for s in active:
+                    proj_tag = f" (`{s['project_slug']}`)" if s.get("project_slug") else ""
+                    phase = f" — {s['current_phase']}" if s.get("current_phase") else ""
+                    ep_cnt = int(s.get("episode_count") or 0)
+                    ep_tag = f" · {ep_cnt}章" if ep_cnt else ""
+                    b_list = s.get("active_bindings") or []
+                    b_tag = ""
+                    if b_list and isinstance(b_list[0], dict):
+                        b0 = b_list[0]
+                        br = f"@{b0['branch']}" if b0.get("branch") else ""
+                        tmux_t = f" [{b0['tmux_target']}]" if b0.get("tmux_target") else ""
+                        b_tag = f"\n  ↳ `{b0.get('worker_id') or '?'}` · `{b0.get('agent') or '?'}`{br}{tmux_t}"
+                    lines.append(f"• `{s['session_id']}`{proj_tag} **{s['title']}**{phase}{ep_tag}{b_tag}")
+            if paused:
+                lines.append("\n**💤 已暂停**")
+                for s in paused[:8]:
+                    proj_tag = f" (`{s['project_slug']}`)" if s.get("project_slug") else ""
+                    lines.append(f"• `{s['session_id']}`{proj_tag} {s['title']}")
+            if not active and not paused:
+                lines.append("- (暂无，发 `/sync` 可从在线开发机提取当前会话)")
             self._send_reply(chat_id, "\n".join(lines))
+            return True
+
+        if text == "/sync" or text.startswith("/sync "):
+            ph_id: int | None = None
+            try:
+                try:
+                    ph_obj = self.api.send_message(chat_id, "⏳ 正在从在线开发机同步会话增量…", disable_notification=True)
+                except TypeError:
+                    ph_obj = self.api.send_message(chat_id, "⏳ 正在从在线开发机同步会话增量…")
+                if isinstance(ph_obj, dict) and ph_obj.get("message_id") is not None:
+                    ph_id = int(ph_obj["message_id"])
+            except Exception:
+                ph_id = None
+            try:
+                res = sync_logical_sessions(
+                    self.brain.core,
+                    self.brain.hub,
+                    chat_fn=self.brain.smart_chat_fn or self.brain.chat_fn,
+                    profile=self.brain.smart_llm_profile or self.brain.llm_profile,
+                    min_idle_s=0,
+                    export_dir=self.brain.state_dir / "markdown-view",
+                    blocking=True,
+                )
+                report = format_sync_report(res)
+            except Exception as exc:
+                report = f"⚠️ 会话同步异常：{exc}"
+            finally:
+                if ph_id is not None and hasattr(self.api, "delete_message"):
+                    try:
+                        self.api.delete_message(chat_id, ph_id)
+                    except Exception:
+                        pass
+            self._send_reply(chat_id, report)
             return True
 
         pending = self.brain.sessions.load(sid).get("pending_approval")
@@ -1270,11 +1329,51 @@ class WagtailTelegramBot:
                 # Mark slot processed for today even if midday/evening was silent (no qualifying items)
                 watcher.mark_brief_sent(slot, today)
 
+        # Periodic background Logical Session auto-sync (quiet, 20m idle threshold)
+        eff_now_ts = float(now_ts) if now_ts is not None else time.time()
+        session_sync_dispatched = False
+        if (
+            self.session_sync_interval_s > 0
+            and self.brain.hub is not None
+            and (eff_now_ts - self._last_session_sync_ts) >= self.session_sync_interval_s
+        ):
+            should_run_sync = False
+            with self._ops_lock:
+                if not self._session_sync_inflight:
+                    self._session_sync_inflight = True
+                    self._last_session_sync_ts = eff_now_ts
+                    should_run_sync = True
+            if should_run_sync:
+                def _bg_session_sync() -> None:
+                    try:
+                        sync_logical_sessions(
+                            self.brain.core,
+                            self.brain.hub,
+                            chat_fn=self.brain.smart_chat_fn or self.brain.chat_fn,
+                            profile=self.brain.smart_llm_profile or self.brain.llm_profile,
+                            min_idle_s=1200,
+                            export_dir=self.brain.state_dir / "markdown-view",
+                            blocking=False,
+                            now_ts=eff_now_ts,
+                        )
+                    except Exception as exc:
+                        print(f"[telegram_bot] background session_sync error: {exc}", file=sys.stderr, flush=True)
+                    finally:
+                        with self._ops_lock:
+                            self._session_sync_inflight = False
+
+                if use_async_ops:
+                    self._ops_executor.submit(_bg_session_sync)
+                else:
+                    _bg_session_sync()
+                session_sync_dispatched = True
+
         return {
             "checked": res.get("checked", 0),
             "sent_immediate": sent_immediate,
             "ops_dispatched_async": ops_dispatched_async,
             "auto_dispatched": len(auto_dispatched),
+            "session_sync_dispatched": session_sync_dispatched,
             "sent_brief": "morning" in sent_slots,
             "sent_slots": sent_slots,
         }
