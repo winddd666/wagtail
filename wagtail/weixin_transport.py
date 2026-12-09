@@ -525,6 +525,18 @@ class ILinkClient:
             "item_list": items,
         }
         _, data = self.post("ilink/bot/sendmessage", {"msg": msg}, timeout_s=timeout_s)
+        if isinstance(data, dict):
+            ret = data.get("ret")
+            errcode = data.get("errcode")
+            ret_bad = ret is not None and str(ret).strip() not in ("", "0")
+            err_bad = errcode is not None and str(errcode).strip() not in ("", "0")
+            if ret_bad or err_bad:
+                errmsg = str(data.get("errmsg") or "").strip()[:200]
+                raise ILinkError(
+                    self._redact(
+                        f"iLink sendmessage rejected (ret={ret}, errcode={errcode}): {errmsg}"
+                    )
+                )
         return data
 
     def send_text(
@@ -1139,11 +1151,17 @@ class WeixinTransport:
                 if not body:
                     p.unlink(missing_ok=True)
                     continue
-                if self.push(body, to_user_id=to_uid, now_ts=now_ts):
-                    p.unlink(missing_ok=True)
-                    delivered += 1
-                else:
-                    # Stop draining once budget is full or context_token is stale/missing
+                try:
+                    if self.push(body, to_user_id=to_uid, now_ts=now_ts):
+                        p.unlink(missing_ok=True)
+                        delivered += 1
+                    else:
+                        # Stop draining once budget is full or context_token is stale/missing
+                        break
+                except TokenExpired:
+                    raise
+                except ILinkError:
+                    # Preserve queued outbox file and daily quota when iLink rejects/fails a send
                     break
             return delivered
 

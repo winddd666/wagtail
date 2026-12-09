@@ -466,6 +466,13 @@ class TestWeixinProtocolMediaAndBridge(unittest.TestCase):
         self.assertTrue(f3.is_file())
         self.assertEqual(state.push_count_today(), 2)
 
+        # HTTP 200 with negative application ret must raise ILinkError, preserve f3, and NOT spend budget
+        transport.push_budget = 5
+        self.server.send_queue.append((200, {"ret": -5, "errmsg": "rejected_by_upstream"}))
+        self.assertEqual(transport.drain_outbox(now_ts=10_100.0), 0)
+        self.assertTrue(f3.is_file())
+        self.assertEqual(state.push_count_today(), 2)
+
     def test_cdn_domain_validation_no_redirect_and_encrypted_file_roundtrip(self) -> None:
         # Strict domain & HTTPS validation
         ok_url = build_weixin_cdn_url({"encrypt_query_param": "abc"}, "download")
