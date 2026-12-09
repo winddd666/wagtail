@@ -136,6 +136,34 @@ Known trade-offs (hardening tracked in issue #7):
 - `/send` and `/key` act immediately for allowlisted owners, without a
   per-action approval card.
 
+### 7. Logical Session LCM Sync (Three-Layer Zoom)
+
+`sandbox_exec` Python Workers also expose read-only `transcript_scan`, allowing
+`wagtail/session_sync.py` to incrementally digest local `agyp` and `codexp`
+transcripts by byte offset without modifying agent hooks or configs:
+
+1. **Layer 1 — Standing Consensus (`standing_context_md` + `decisions`)**:
+   Durable roadmap sequence, chosen/rejected alternatives with reasons, and
+   project workflow preferences that persist across sub-milestones.
+2. **Layer 2 — High-Res Recent Context (`summary_md` + `current_phase` + `next_actions`)**:
+   Nuanced recap of active discussions, touched paths/branches, and next steps.
+3. **Layer 3 — Collapsible Historical Chapters (`session_episodes` + FTS5)**:
+   Completed chapters collapse into a 1-line TOC in `session_manage(action="resume")`
+   while retaining denoised verbatim dialogue in SQLite for on-demand lossless
+   recall via `session_manage(action="expand", episode_id=...)`.
+
+Passive background sync runs every 15 minutes (with a 20-minute transcript idle
+threshold and 7-day quiet auto-pause); `/sync` in Telegram or
+`session_manage(action="sync")` over MCP triggers an immediate `min_idle_s=0`
+catch-up.
+
+Known trade-offs (cold archiving tracked in issue #10):
+- Hot SQLite storage caps each episode's denoised dialogue (`16,000` chars) and
+  strips bulky tool outputs/base64 blobs; full raw `.jsonl.gz` cloud archiving
+  via `rclone copy` is tracked in issue #10.
+- Background digest attribution relies on LLM JSON synthesis guided by git
+  remote/path signals; cursors advance only after successful synthesis.
+
 ## Roadmap
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the Phase 2 (`M2.0`–`M2.3`) Personal Agent roadmap covering:

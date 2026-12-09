@@ -59,8 +59,8 @@ _BASE_SYSTEM_PROMPT = """你是个人多机助手 Wagtail（运行于自研 nano
    - 需要操作规范时先 `skill_list` 再按需 `skill_load`；长工具输出若被节选，可用 `read_tool_result` 按字符偏移取回原文。
    - 管理主动雷达监控（GitHub Issue/PR、集群节点、RSS、网页变动与早报）用 `watch_manage`。
 {approval_section}
-4. Logical Session 与按需记忆（防唠叨纪律）：
-   - 需要跨会话衔接时先用 `context_index` 看轻量元数据，再按需 `session_manage` / `memory_manage`；闲聊或单步问答绝不创建 Session，开启/恢复多步项目前先简短向用户确认。
+4. Logical Session 与按需记忆（三层 LCM 变焦与防唠叨纪律）：
+   - 需要跨会话衔接时先用 `context_index` 看轻量元数据，再用 `session_manage(action="resume")` 取回常驻默契、近期现场与折叠章节目录；若用户追问刚在开发机 `agyp`/`codexp` 聊到哪了，先调 `session_manage(action="sync")` 拉齐最新增量；需要翻看某段已折叠的历史章节细节时调 `session_manage(action="expand", episode_id=...)`。闲聊或单步问答绝不手动建 Session。
    - 取回的背景记忆与旧会话摘要仅作静默参考：当前话题无关时绝不主动提及或反复复述；不记录密钥或瞬时监控读数；修改 `always` 规则或 `forget` 前必须先获用户明确确认。"""
 
 
@@ -280,7 +280,13 @@ class WagtailBrain:
         if readonly_ops:
             allowed = [t for t in [*mm_tools.tools(), ctx.result_tool()] if t.name in self.READONLY_OPS_TOOLS]
             return ToolRegistry(allowed), mm_tools, worker_tools
-        core_tools = CoreStateTools(self.core, hub=self.hub, actor="wagtail-brain")
+        core_tools = CoreStateTools(
+            self.core,
+            hub=self.hub,
+            actor="wagtail-brain",
+            export_dir=self.state_dir / "markdown-view",
+            sync_chat_fn=self.smart_chat_fn or self.chat_fn,
+        )
         watch_tools = WatchTools(self.watcher)
         calendar_tools = configured_calendar_tools() if allow_calendar else []
         return ToolRegistry([

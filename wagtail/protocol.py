@@ -36,6 +36,7 @@ ALLOWED_TASK_TYPES = (
     "tmux_send",
     "tmux_interrupt",
     "tmux_kill",
+    "transcript_scan",
 )
 MUTATING_TASK_TYPES = frozenset({
     "job_start",
@@ -328,6 +329,41 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if scope_s == "session" and not TMUX_SESSION_RE.fullmatch(target_s):
             raise ValueError("tmux_kill with scope='session' requires a plain session name")
         clean["scope"] = scope_s
+    elif task_type == "transcript_scan":
+        cursors = clean.get("cursors", {})
+        if cursors is None:
+            cursors = {}
+        if not isinstance(cursors, dict) or len(cursors) > 250:
+            raise ValueError("transcript_scan cursors must be a JSON object with <= 250 entries")
+        clean_cursors: dict[str, int] = {}
+        for k, v in cursors.items():
+            if not isinstance(k, str) or not k.strip() or len(k) > 200 or "\x00" in k:
+                raise ValueError("transcript_scan cursor key must be a non-empty string <= 200 chars")
+            if type(v) is not int or v < 0:
+                raise ValueError("transcript_scan cursor offset must be a non-negative integer")
+            clean_cursors[k.strip()] = v
+        clean["cursors"] = clean_cursors
+
+        since_mtime = clean.get("since_mtime")
+        if since_mtime is not None:
+            if type(since_mtime) not in (int, float) or since_mtime < 0:
+                raise ValueError("transcript_scan since_mtime must be a non-negative number")
+            clean["since_mtime"] = float(since_mtime)
+
+        min_idle_s = clean.get("min_idle_s", 0)
+        if type(min_idle_s) is not int or min_idle_s < 0 or min_idle_s > 86400:
+            raise ValueError("transcript_scan min_idle_s must be an integer 0..86400")
+        clean["min_idle_s"] = min_idle_s
+
+        max_files = clean.get("max_files", 5)
+        if type(max_files) is not int or max_files < 1 or max_files > 20:
+            raise ValueError("transcript_scan max_files must be an integer 1..20")
+        clean["max_files"] = max_files
+
+        max_chars_per_file = clean.get("max_chars_per_file", 12000)
+        if type(max_chars_per_file) is not int or max_chars_per_file < 500 or max_chars_per_file > 32000:
+            raise ValueError("transcript_scan max_chars_per_file must be an integer 500..32000")
+        clean["max_chars_per_file"] = max_chars_per_file
     return clean
 
 

@@ -2324,12 +2324,15 @@ class UnifiedWatcher:
         if self.core_store is not None:
             try:
                 idx = self.core_store.context_index()
+                raw_sessions = idx.get("sessions") if "sessions" in idx else idx.get("logical_sessions")
                 active_sessions = [
-                    s for s in (idx.get("logical_sessions") or []) if s.get("status") == "active"
+                    s for s in (raw_sessions or []) if s.get("status") == "active"
                 ]
                 if active_sessions:
                     s_lines = [
-                        f"- `{s['slug']}`：{s.get('title', '')}（阶段：{s.get('current_phase') or '未标注'}）"
+                        f"- `{s.get('session_id') or s.get('slug', '')}`"
+                        + (f" (`{s['project_slug']}`)" if s.get("project_slug") else "")
+                        + f"：{s.get('title', '')}（阶段：{s.get('current_phase') or '未标注'}）"
                         for s in active_sessions[:6]
                     ]
                     sections.append("**进行中的项目会话**\n" + "\n".join(s_lines))
