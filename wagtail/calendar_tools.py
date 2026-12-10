@@ -487,9 +487,7 @@ class CalendarTools:
         cal = icalendar.Calendar.from_ical(ics_text)
         vevent = next((c for c in cal.walk("VEVENT") if str(c.get("UID", "")) == clean_uid), None)
         if vevent is None:
-            vevent = next(iter(cal.walk("VEVENT")), None)
-        if vevent is None:
-            raise ValueError("原日程缺少 VEVENT 内容")
+            raise ValueError(f"原日程快照中未找到精确匹配的 UID={clean_uid}，已中止更新以防误改其他日程")
 
         if title is not None:
             clean_title = title.strip()[:200]

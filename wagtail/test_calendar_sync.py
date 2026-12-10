@@ -64,6 +64,19 @@ class CalendarAndSyncTests(unittest.TestCase):
             self.assertIn("LOCATION:Room B", str(captured["ics"]))
             self.assertNotIn("LOCATION:Room A", str(captured["ics"]))
 
+            # If paired GET returns a different UID at the same URL, refuse to overwrite it
+            different_uid_ics = phone_edited_ics.replace("UID:ev-room-1", "UID:piano")
+            captured.clear()
+            with (
+                mock.patch.object(tools, "_resolve_writable_calendar", return_value=("https://cal.example.com/u/personal/", "个人日历")),
+                mock.patch.object(tools, "_find_event_by_uid", return_value=("https://cal.example.com/u/personal/ev-room-1.ics", None, stale_ics)),
+                mock.patch.object(tools, "_fetch_event_with_etag", return_value=('"etag-piano"', different_uid_ics)),
+                mock.patch.object(tools, "_put_ics", side_effect=fake_put),
+            ):
+                with self.assertRaises(ValueError):
+                    tools._update_event(uid="ev-room-1", title="New Title")
+            self.assertEqual(captured, {})
+
     def test_sync_nju_calendar_tz_roundtrip_and_valarm_preserved_on_get_failure(self) -> None:
         try:
             import icalendar
