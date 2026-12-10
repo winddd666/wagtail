@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
@@ -631,6 +632,9 @@ class PythonWorker:
         self._tmux_lock = threading.Lock()
         self._rings: dict[str, RingBuffer] = {}
         self._file_pos: dict[str, int] = {}
+        self._seen_tasks_lock = threading.Lock()
+        self._inflight_tasks: dict[str, threading.Event] = {}
+        self._completed_tasks: collections.OrderedDict[str, tuple[bool, object, str]] = collections.OrderedDict()
 
     @property
     def active_server_url(self) -> str:
@@ -1981,7 +1985,40 @@ class PythonWorker:
             raise RuntimeError(f"register failed status={status}: {data}")
 
     def _run_and_report(self, task: dict, *, client: PersistentHTTPClient | None = None) -> None:
-        ok, res, err = self.execute_task(task)
+        tid = str(task.get("task_id") or "")
+        cached: tuple[bool, object, str] | None = None
+        wait_ev: threading.Event | None = None
+        if tid:
+            with self._seen_tasks_lock:
+                if tid in self._completed_tasks:
+                    cached = self._completed_tasks[tid]
+                    self._completed_tasks.move_to_end(tid)
+                elif tid in self._inflight_tasks:
+                    wait_ev = self._inflight_tasks[tid]
+                else:
+                    self._inflight_tasks[tid] = threading.Event()
+        if wait_ev is not None:
+            wait_ev.wait(timeout=30.0)
+            with self._seen_tasks_lock:
+                cached = self._completed_tasks.get(tid)
+            if cached is None:
+                return
+        if cached is not None:
+            ok, res, err = cached
+        else:
+            ok, res, err = False, None, "unexpected task failure"
+            try:
+                ok, res, err = self.execute_task(task)
+            finally:
+                if tid:
+                    with self._seen_tasks_lock:
+                        self._completed_tasks[tid] = (ok, res, err)
+                        self._completed_tasks.move_to_end(tid)
+                        while len(self._completed_tasks) > 256:
+                            self._completed_tasks.popitem(last=False)
+                        ev = self._inflight_tasks.pop(tid, None)
+                        if ev is not None:
+                            ev.set()
         target_client = client or self._result_clients[self._hub_index]
         payload = {
             "task_id": task["task_id"],

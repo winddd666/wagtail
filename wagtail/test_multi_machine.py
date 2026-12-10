@@ -794,6 +794,45 @@ class TlsAcceptIsolationTests(unittest.TestCase):
             cp5 = ControlPlaneState(state_dir=td)
             self.assertEqual(cp5.poll_worker("edge-persist", {}, timeout_s=0.05), [])
 
+            # Verify PythonWorker deduplicates redelivered task_id and reuses cached result
+            reported: list[dict] = []
+
+            class _StubClient:
+                def post_json(self, path, payload, token=""):
+                    reported.append(dict(payload))
+                    return 200, {"ok": True}
+                def close(self):
+                    pass
+
+            w = PythonWorker(
+                server_url="http://127.0.0.1:18780",
+                worker_id="edge-persist",
+                token=tok,
+                policy_mode="named_tasks",
+                named_tasks={"echo_ok": [sys.executable, "-c", "print('ok')"]},
+                workspace_dir=td,
+                allow_insecure_http=True,
+            )
+            try:
+                exec_count = 0
+                orig_exec = w.execute_task
+
+                def counting_exec(t):
+                    nonlocal exec_count
+                    exec_count += 1
+                    return orig_exec(t)
+
+                w.execute_task = counting_exec  # type: ignore[method-assign]
+                dup_task = {"task_id": tid, "type": "job_start", "params": {"task_name": "echo_ok"}}
+                stub = _StubClient()
+                w._run_and_report(dup_task, client=stub)
+                w._run_and_report(dup_task, client=stub)
+                self.assertEqual(exec_count, 1)
+                self.assertEqual(len(reported), 2)
+                self.assertEqual(reported[0]["data"]["job_id"], reported[1]["data"]["job_id"])
+            finally:
+                w.close()
+
 
 if __name__ == "__main__":
     unittest.main()
