@@ -439,14 +439,58 @@ class LLMClientUnitTests(unittest.TestCase):
                 }
             return {"role": "assistant", "content": "日历提醒已修改为 09:50 ✅"}
 
+        from unittest import mock
+
         with tempfile.TemporaryDirectory() as tmp:
-            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=single_tier_unrelated)
-            try:
-                reply = brain.turn("guard-single-unrel", "帮我把日历提醒修改为 09:50")
-                self.assertNotIn("日历提醒已修改为 09:50", reply.text)
-                self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
-            finally:
-                brain.close()
+            with mock.patch("wagtail.brain.resolve_llm_profile", return_value=None):
+                brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=single_tier_unrelated)
+                try:
+                    reply = brain.turn("guard-single-unrel", "帮我把日历提醒修改为 09:50")
+                    self.assertNotIn("日历提醒已修改为 09:50", reply.text)
+                    self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
+                finally:
+                    brain.close()
+
+        # 4b-2) Single-tier target UID / calendar / reminder_minutes verification
+        from wagtail.brain import _write_receipt_matches_target
+
+        dentist_req = "请把个人日历里牙医事件（UID dentist）的提醒改为提前 10 分钟"
+        dentist_reply = "已把牙医事件的提醒改为提前 10 分钟 ✅"
+        wrong_uid_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "piano", "calendar": "个人日历", "reminder_minutes": 10}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "piano", "calendar": "个人日历", "title": "钢琴", "reminders": ["-PT10M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(dentist_req, dentist_reply, wrong_uid_trace))
+
+        wrong_min_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "reminder_minutes": 30}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": ["-PT30M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(dentist_req, dentist_reply, wrong_min_trace))
+
+        wrong_cal_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "南大课表", "reminder_minutes": 10}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "南大课表", "title": "牙医", "reminders": ["-PT10M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(dentist_req, dentist_reply, wrong_cal_trace))
+
+        right_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "reminder_minutes": 10}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": ["-PT10M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertTrue(_write_receipt_matches_target(dentist_req, dentist_reply, right_trace))
 
         # 4c) Wire protocol accepts 251 cursors & worker transcript reset flag is emitted on truncation
         from wagtail.protocol import validate_task_payload

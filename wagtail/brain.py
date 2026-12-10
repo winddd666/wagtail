@@ -64,43 +64,147 @@ def _claims_mutation(text: str) -> bool:
     return bool(_CLAIM_MUTATION_RE.search(text or ""))
 
 
-def _successful_write_tools(tool_trace: list[dict]) -> set[str]:
-    out: set[str] = set()
+def _successful_write_records(tool_trace: list[dict]) -> list[dict]:
+    records: list[dict] = []
     for item in tool_trace or []:
         name = str(item.get("name") or "")
         preview = str(item.get("preview") or "").strip()
         if preview.startswith("错误：") or '"ok": false' in preview.lower():
             continue
-        if name in _DIRECT_WRITE_TOOLS:
-            out.add(name)
-        elif name in _ACTION_WRITE_TOOLS:
-            try:
-                args = json.loads(item.get("arguments") or "{}")
-            except (TypeError, ValueError):
+        try:
+            args = json.loads(item.get("arguments") or "{}")
+            if not isinstance(args, dict):
                 args = {}
+        except (TypeError, ValueError):
+            args = {}
+        try:
+            parsed_res = json.loads(preview)
+            result = parsed_res if isinstance(parsed_res, dict) else {}
+        except (TypeError, ValueError):
+            result = {}
+        is_write = False
+        if name in _DIRECT_WRITE_TOOLS:
+            is_write = True
+        elif name in _ACTION_WRITE_TOOLS:
             action = str(args.get("action") or "").strip().lower()
             if action in _ACTION_WRITE_TOOLS[name]:
-                out.add(name)
+                is_write = True
             elif name == "session_manage" and action == "resume" and str(args.get("status") or "").strip():
-                out.add(name)
-    return out
+                is_write = True
+        if is_write:
+            records.append({"name": name, "args": args, "result": result, "preview": preview})
+    return records
+
+
+def _successful_write_tools(tool_trace: list[dict]) -> set[str]:
+    return {rec["name"] for rec in _successful_write_records(tool_trace)}
 
 
 def _has_successful_write_tool(tool_trace: list[dict]) -> bool:
-    return bool(_successful_write_tools(tool_trace))
+    return bool(_successful_write_records(tool_trace))
 
 
 _CALENDAR_CLAIM_RE = re.compile(r"(日历|日程|课表|calendar|caldav)", re.IGNORECASE)
 _WATCH_CLAIM_RE = re.compile(r"(监控规则|雷达规则|watch_manage|监控项)", re.IGNORECASE)
 _CALENDAR_WRITE_TOOLS = frozenset({"calendar_create_event", "calendar_update_event", "calendar_delete_event"})
+_CAL_UID_RE = re.compile(r"(?:\buid\b)\s*(?:[:=：]|为|是)?\s*['\"`]?([A-Za-z0-9][A-Za-z0-9_.@:-]*)", re.IGNORECASE)
+_CAL_NAME_RE = re.compile(r"(?:calendar|日历)\s*(?:[:=：]|为|是)\s*['\"`]?([^\s,，。;；)）'\"`]+)", re.IGNORECASE)
+_CAL_REMINDER_MIN_RE = re.compile(r"(?:提前|提醒[^\d]{0,8}|-PT)(\d+)\s*(?:分钟|分|min|m\b)", re.IGNORECASE)
+
+
+def _text_overlaps_title(user_text: str, title: str) -> bool:
+    low_user = (user_text or "").lower()
+    low_title = (title or "").strip().lower()
+    if not low_title:
+        return False
+    if low_title in low_user:
+        return True
+    # Match any 2+ char contiguous CJK/alphanumeric token from title
+    for tok in re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}", low_title):
+        if tok in low_user:
+            return True
+        if len(tok) >= 3:
+            for i in range(len(tok) - 1):
+                if tok[i : i + 2] in low_user:
+                    return True
+    return False
+
+
+def _calendar_receipt_matches(user_text: str, records: list[dict]) -> bool:
+    cal_recs = [r for r in records if r["name"] in _CALENDAR_WRITE_TOOLS]
+    if not cal_recs:
+        return False
+    utext = user_text or ""
+    wants_delete = bool(re.search(r"(删除|删掉|移除|取消.{0,6}(?:日程|事件|日历)|\bdelete\b)", utext, re.IGNORECASE))
+    wants_update = bool(
+        re.search(r"(修改|改成|改为|调整|更新|改到|提前|推迟|延后|取消提醒|删除提醒|清除提醒|\bupdate\b)", utext, re.IGNORECASE)
+    )
+    wants_create = bool(re.search(r"(新建|创建|添加|加一个|新增|\bcreate\b)", utext, re.IGNORECASE))
+    if wants_delete and not wants_update and not wants_create:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_delete_event"]
+    elif wants_update and not wants_create and not wants_delete:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_update_event"]
+    elif wants_create and not wants_update and not wants_delete:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_create_event"]
+    if not cal_recs:
+        return False
+
+    explicit_uids = {u.lower() for u in _CAL_UID_RE.findall(utext)}
+    explicit_cals = {c.lower() for c in _CAL_NAME_RE.findall(utext)}
+    for known_cal in ("个人日历", "南大课表"):
+        if known_cal in utext:
+            explicit_cals.add(known_cal.lower())
+    wants_clear_rem = bool(re.search(r"(清除提醒|取消提醒|去掉提醒|关闭提醒|不要提醒)", utext))
+    rem_mins = _CAL_REMINDER_MIN_RE.findall(utext)
+    target_rem_min = int(rem_mins[-1]) if rem_mins else None
+
+    utext_low = utext.lower()
+    for rec in cal_recs:
+        args = rec["args"]
+        res = rec["result"]
+        rec_uid = str(res.get("uid") or args.get("uid") or "").strip()
+        rec_cal = str(res.get("calendar") or args.get("calendar") or "个人日历").strip()
+        rec_title = str(res.get("title") or args.get("title") or "").strip()
+
+        if explicit_uids:
+            if not rec_uid or rec_uid.lower() not in explicit_uids:
+                continue
+        elif rec["name"] in ("calendar_update_event", "calendar_delete_event"):
+            uid_hit = bool(rec_uid and rec_uid.lower() in utext_low)
+            title_hit = _text_overlaps_title(utext, rec_title)
+            if (rec_uid or rec_title) and not (uid_hit or title_hit):
+                continue
+
+        if explicit_cals and rec_cal.lower() not in explicit_cals:
+            continue
+
+        if rec["name"] == "calendar_update_event":
+            changed_fields = ("title", "start", "end", "location", "description", "all_day", "reminder_minutes")
+            if not any(args.get(k) is not None for k in changed_fields):
+                continue
+            if wants_clear_rem:
+                res_rems = res.get("reminders")
+                if args.get("reminder_minutes") != -1 and res_rems != []:
+                    continue
+            elif target_rem_min is not None:
+                res_rems = [str(x).upper() for x in (res.get("reminders") or [])]
+                expected_triggers = {f"-PT{target_rem_min}M"}
+                if target_rem_min == 0:
+                    expected_triggers.add("PT0M")
+                if args.get("reminder_minutes") != target_rem_min and not (expected_triggers & set(res_rems)):
+                    continue
+
+        return True
+    return False
 
 
 def _write_receipt_matches_target(user_text: str, reply_text: str, tool_trace: list[dict]) -> bool:
-    written = _successful_write_tools(tool_trace)
-    if not written:
+    records = _successful_write_records(tool_trace)
+    if not records:
         return False
+    written = {r["name"] for r in records}
     combined = f"{user_text or ''}\n{reply_text or ''}"
-    if _CALENDAR_CLAIM_RE.search(combined) and not (written & _CALENDAR_WRITE_TOOLS):
+    if _CALENDAR_CLAIM_RE.search(combined) and not _calendar_receipt_matches(user_text, records):
         return False
     if _WATCH_CLAIM_RE.search(combined) and "watch_manage" not in written:
         return False
