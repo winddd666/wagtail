@@ -25,7 +25,7 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 1. **Work Watchers & Pluggable Perception (Passive & Low-Noise)**
    - **Done**: 0-LLM Unified Watcher (`aihot_items`, `aihot_resets`, `cluster_workers` with `confirm_failures` debounce, `github_issues`, `github_prs`, `rss`, `webpage`), outbox reliable delivery, quiet hours, 3-slot briefs (`09:00` / `12:30` / `18:30`), resident LLM polish + dual-model read-only ops triage, and External Worker Bus v2 (QBot Webhook + Dot Resend HTTPS + native PR review + `👀` ACK).
    - **Planned (Pluggable Collectors — "Collectors Outsourced, Single Brain")**:
-     - Built-in structured sources: `lore_list` (`lore.kernel.org` Atom + author/thread dedup), `gitlab_mrs` / `gitlab_issues`, `github_prs` comment/review tracking, `github_releases`, `calendar_alerts`, and `worker_dispatch` Brain tool.
+     - Built-in structured sources: `lore_list` (`lore.kernel.org` Atom + author/thread dedup), `gitlab_mrs` / `gitlab_issues`, `github_prs` comment/review tracking, `github_releases`, and `worker_dispatch` Brain tool. *(Note: `calendar_alerts` was intentionally dropped in Phase 2 closure since native CalDAV `VALARM` via DAVx5 already handles mobile reminders.)*
      - Active pull bridge (`script` / `webchanges` CLI on `dmit-hk`, zero resident RAM) for CSS/XPath selection, line diffs, and isolated `0600` Cookie sources with `auth_expired` alerts.
      - Passive push webhook (`POST /internal/watcher/ingest`) so heavy JS/multi-step login collectors (e.g. `changedetection.io` on `nju-beast`/`aliyun` or a dedicated CAS data-plane proxy like `nova-mcp` for 3+ NJU CAS systems) can feed straight into Wagtail's unified dedup/quiet-hours/brief pipeline without touching core code.
 2. **Communication & Life Context Bridges (Opt-In, Local-First)**
@@ -69,13 +69,28 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
    - Ship concrete high-value sources first (`github_prs` comment/review tracking, `lore_list` for `lore.kernel.org`, `gitlab_mrs`/`gitlab_issues`, concrete course/webpage diff), plus the dual pluggable hooks (`script`/`webchanges` active pull + `POST /internal/watcher/ingest` passive webhook).
 3. **Terminal Awareness → Session Continuity (`tmux` first, then `/bind` & `session_match`)**
    - Add Tier-1 read-only `tmux` inspection first, then build automatic `logical_sessions` matching on top of git + `tmux` signals.
-4. **Phase 2 Closure: Full Feature Audit & Legacy Bug Cleanup (Issue #5)**
-   - Run a comprehensive end-to-end feature & bug audit across all live Phase 2 modules, fix remaining P0/P1 items from Issue #5 and newly uncovered regressions, then cut a stable Phase 2 milestone baseline.
-5. **Polish & UX (Issue #8)** (brief card typography, message tone/copy, quick `/snooze`/`/defer` buttons — iterate gradually from real daily usage).
+4. **Phase 2 Closure (`v2.0.0`) — Done (2026-12-10)**
+   - Completed full-repo feature & bug audit (QBot + Dot dual blind review), merged PR #12 (WeChat transport), PR #13 (audit regression fixes & systemd alignment), PR #14 (Group A reliability: Hub approvals persistence, poll requeue, Rust/Python Hub-A failback & SQL optimistic lock), PR #15 (Group C: CalDAV ETag/SEQUENCE, `scripts/sync_nju_calendar.py`, Watcher 304/pagination guards & legacy memory cleanup), plus `session_manage(action="fork")` and `wagtail-session-pick`.
+5. **Polish & UX (Issue #8)** (ongoing long-term iteration from daily usage: brief card typography, message tone/copy, quick `/snooze`/`/defer` buttons).
 
 ---
 
-## Phase 3 — Autonomous Task Engine, WeChat Deep Integration & Memory v2
+## Phase 3 — Architecture Modernization, Autonomous Task Engine & Deep Integrations
+
+### Phase 3.0 — Architecture Decoupling, Repo Modernization & Security Hardening (First Milestone)
+
+1. **Decouple `wagtail-tg-bot` God Process & Split Oversized Modules**:
+   - Split the single-process `wagtail-tg-bot` into `wagtail-core` (Brain + State + Watcher + Channel Bridge) and thin channel adapters (Telegram / WeChat), and break down monolithic files (`watcher.py`, `worker_py.py`, `brain.py`, `telegram_bot.py`) into focused subpackages.
+2. **Unify Live Service & DB Naming (`nano-jarvis-*` → `wagtail-*`)**:
+   - Migrate live systemd units, state directory (`/opt/nano-jarvis` → `/opt/wagtail`), and SQLite filenames (`jarvis_core.db` → `wagtail_core.db`) cleanly with rollback scripts.
+3. **Repository Modernization & CI**:
+   - Add `pyproject.toml`, dependency groups (CalDAV / sync / dev), and GitHub Actions CI running Python unittest + Rust `cargo test` + linting on every PR.
+4. **Progressive Tool & Skill Exposure**:
+   - Replace flat 30+ tool schemas in Brain prompts with progressive/on-demand skill & tool-pack loading to cut prompt tokens and reduce tool confusion.
+5. **Security Hardening (Deferred from Issue #5 Group B)**:
+   - OAuth 2.1 DCR `/oauth/register` abuse protection, constant-time `ingest.token` & `channel_bridge.token` checks, SSRF egress guardrails, `script` watcher sandboxing, and Hub metadata/response size caps.
+
+### Phase 3.1+ — Autonomous Task Engine, WeChat Deep Integration & Memory v2
 
 Approved Autonomous Engine specification: [docs/AUTONOMOUS-TASK-ENGINE.md](./AUTONOMOUS-TASK-ENGINE.md).
 
