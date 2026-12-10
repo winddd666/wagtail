@@ -11,7 +11,7 @@
   2. **Private forum repository** (`<owner>/wagtail-forum`): Cross-repo coordination, ops investigations, research reports, and private drafts (`tasks/<issue_number>/`, `reports/`, `drafts/`).
 - **Zero-polling event triggers**:
   - **Inbound HTTP Webhook** (e.g. QBot inbound webhook → `HTTP 202 Accepted`);
-  - **Send-only HTTPS Doorbell Email (Resend)** or SMTP fallback: matches `[wagtail:dot]` subject prefix with round-specific task ID (e.g. `[wagtail:dot] PR #<N> (<owner>/<repo>) [t:<task_id>]` or `[wagtail:dot] Issue #<N> [t:<task_id>]`); receiver extracts only target repo, number, and `task_id` and never executes email body text;
+  - **Send-only HTTPS Doorbell Email (Resend)** or SMTP fallback: matches `[wagtail:dot]` subject prefix with round-specific task ID (e.g. `[wagtail:dot] PR #<N> (<owner>/<repo>) [t:<task_id>]` or `[wagtail:dot] Issue #<N> (<owner>/<repo>) [t:<task_id>]`, also tolerating legacy Issue subjects without `(<owner>/<repo>)`); receiver extracts only target repo, number, and `task_id` and never executes email body text;
   - **SEP-3415 `MCP Events`** (`wagtail.task.created` via Standard Webhooks HMAC-SHA256) on `/mcp` for future native MCP 2.0 event subscribers.
 
 ## 2. Silent `👀` ACK + Retry + Idempotency Protocol (Zero Timeline Spam)
