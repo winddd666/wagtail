@@ -492,6 +492,45 @@ class LLMClientUnitTests(unittest.TestCase):
         ]
         self.assertTrue(_write_receipt_matches_target(dentist_req, dentist_reply, right_trace))
 
+        # 4b-3) Deleting reminder must NEVER accept calendar_delete_event; editing location must reject description-only writes
+        clear_rem_req = "删除牙医日历日程（UID dentist）的提醒，保留日程"
+        clear_rem_reply = "已删除牙医日程的提醒，日程仍保留 ✅"
+        deleted_event_trace = [
+            {
+                "name": "calendar_delete_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历"}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "deleted": True, "uid": "dentist", "calendar": "个人日历"}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(clear_rem_req, clear_rem_reply, deleted_event_trace))
+        cleared_rem_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "reminder_minutes": -1}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": []}, ensure_ascii=False),
+            }
+        ]
+        self.assertTrue(_write_receipt_matches_target(clear_rem_req, clear_rem_reply, cleared_rem_trace))
+
+        loc_req = "把日历里 UID dentist 的地点改为新诊所"
+        loc_reply = "已将牙医日程的地点改为新诊所 ✅"
+        wrong_field_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "description": "新诊所"}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": []}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(loc_req, loc_reply, wrong_field_trace))
+        right_loc_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "location": "新诊所"}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": []}, ensure_ascii=False),
+            }
+        ]
+        self.assertTrue(_write_receipt_matches_target(loc_req, loc_reply, right_loc_trace))
+
         # 4c) Wire protocol accepts 251 cursors & worker transcript reset flag is emitted on truncation
         from wagtail.protocol import validate_task_payload
         from wagtail.worker_py import PythonWorker

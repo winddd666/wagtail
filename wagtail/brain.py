@@ -130,22 +130,45 @@ def _text_overlaps_title(user_text: str, title: str) -> bool:
     return False
 
 
-def _calendar_receipt_matches(user_text: str, records: list[dict]) -> bool:
+def _calendar_receipt_matches(user_text: str, reply_text: str, records: list[dict]) -> bool:
     cal_recs = [r for r in records if r["name"] in _CALENDAR_WRITE_TOOLS]
     if not cal_recs:
         return False
     utext = user_text or ""
-    wants_delete = bool(re.search(r"(删除|删掉|移除|取消.{0,6}(?:日程|事件|日历)|\bdelete\b)", utext, re.IGNORECASE))
-    wants_update = bool(
-        re.search(r"(修改|改成|改为|调整|更新|改到|提前|推迟|延后|取消提醒|删除提醒|清除提醒|\bupdate\b)", utext, re.IGNORECASE)
+    rtext = reply_text or ""
+    combined = f"{utext}\n{rtext}"
+    wants_clear_rem = bool(
+        re.search(r"(清除提醒|取消提醒|去掉提醒|关闭提醒|不要提醒|(?:删除|删掉|移除).{0,24}(?:提醒|闹钟))", utext)
+    )
+    wants_keep_event = bool(re.search(r"(保留(?:日程|事件|日历)|不删(?:日程|事件)|不要删(?:日程|事件))", utext))
+    wants_delete = (
+        not wants_clear_rem
+        and not wants_keep_event
+        and bool(re.search(r"(删除|删掉|移除|取消.{0,6}(?:日程|事件|日历)|\bdelete\b)", utext, re.IGNORECASE))
+    )
+    wants_update = (
+        wants_clear_rem
+        or wants_keep_event
+        or bool(
+            re.search(
+                r"(修改|改成|改为|调整|更新|改到|提前|推迟|延后|取消提醒|删除提醒|清除提醒|\bupdate\b)",
+                utext,
+                re.IGNORECASE,
+            )
+        )
     )
     wants_create = bool(re.search(r"(新建|创建|添加|加一个|新增|\bcreate\b)", utext, re.IGNORECASE))
-    if wants_delete and not wants_update and not wants_create:
+
+    if wants_clear_rem or wants_keep_event:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_update_event"]
+    elif wants_delete and not wants_update and not wants_create:
         cal_recs = [r for r in cal_recs if r["name"] == "calendar_delete_event"]
     elif wants_update and not wants_create and not wants_delete:
         cal_recs = [r for r in cal_recs if r["name"] == "calendar_update_event"]
     elif wants_create and not wants_update and not wants_delete:
         cal_recs = [r for r in cal_recs if r["name"] == "calendar_create_event"]
+    else:
+        return False
     if not cal_recs:
         return False
 
@@ -154,9 +177,22 @@ def _calendar_receipt_matches(user_text: str, records: list[dict]) -> bool:
     for known_cal in ("个人日历", "南大课表"):
         if known_cal in utext:
             explicit_cals.add(known_cal.lower())
-    wants_clear_rem = bool(re.search(r"(清除提醒|取消提醒|去掉提醒|关闭提醒|不要提醒)", utext))
     rem_mins = _CAL_REMINDER_MIN_RE.findall(utext)
     target_rem_min = int(rem_mins[-1]) if rem_mins else None
+
+    required_fields: set[str] = set()
+    if re.search(r"(地点|位置|教室|地址|房间|\blocation\b)", combined, re.IGNORECASE):
+        required_fields.add("location")
+    if re.search(r"(标题|名称|主题|改名|重命名|\btitle\b|\bsummary\b)", combined, re.IGNORECASE):
+        required_fields.add("title")
+    if re.search(r"(备注|说明|描述|详情|\bnotes?\b|\bdescription\b)", combined, re.IGNORECASE):
+        required_fields.add("description")
+    if re.search(r"(改到.{0,6}\d|时间|推迟|延后|提前到|开始时间|结束时间|\bstart\b|\bend\b|\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2})", combined, re.IGNORECASE):
+        required_fields.add("time")
+    if re.search(r"(全天|\ball_day\b)", combined, re.IGNORECASE):
+        required_fields.add("all_day")
+    if wants_clear_rem or target_rem_min is not None or re.search(r"(提醒|闹钟|\breminder\b|\bvalarm\b)", combined, re.IGNORECASE):
+        required_fields.add("reminder_minutes")
 
     utext_low = utext.lower()
     for rec in cal_recs:
@@ -179,20 +215,39 @@ def _calendar_receipt_matches(user_text: str, records: list[dict]) -> bool:
             continue
 
         if rec["name"] == "calendar_update_event":
-            changed_fields = ("title", "start", "end", "location", "description", "all_day", "reminder_minutes")
-            if not any(args.get(k) is not None for k in changed_fields):
+            if not required_fields:
                 continue
-            if wants_clear_rem:
-                res_rems = res.get("reminders")
-                if args.get("reminder_minutes") != -1 and res_rems != []:
+            field_mismatch = False
+            for fkey in ("location", "title", "description"):
+                if fkey in required_fields:
+                    val = args.get(fkey)
+                    if val is None:
+                        field_mismatch = True
+                        break
+                    val_s = str(val).strip().lower()
+                    if val_s and val_s not in utext_low:
+                        field_mismatch = True
+                        break
+            if field_mismatch:
+                continue
+            if "time" in required_fields and args.get("start") is None and args.get("end") is None:
+                continue
+            if "all_day" in required_fields and args.get("all_day") is None:
+                continue
+            if "reminder_minutes" in required_fields:
+                if args.get("reminder_minutes") is None:
                     continue
-            elif target_rem_min is not None:
-                res_rems = [str(x).upper() for x in (res.get("reminders") or [])]
-                expected_triggers = {f"-PT{target_rem_min}M"}
-                if target_rem_min == 0:
-                    expected_triggers.add("PT0M")
-                if args.get("reminder_minutes") != target_rem_min and not (expected_triggers & set(res_rems)):
-                    continue
+                if wants_clear_rem:
+                    res_rems = res.get("reminders")
+                    if args.get("reminder_minutes") != -1 or (res_rems is not None and res_rems != []):
+                        continue
+                elif target_rem_min is not None:
+                    res_rems = [str(x).upper() for x in (res.get("reminders") or [])]
+                    expected_triggers = {f"-PT{target_rem_min}M"}
+                    if target_rem_min == 0:
+                        expected_triggers.add("PT0M")
+                    if args.get("reminder_minutes") != target_rem_min or (res_rems and not (expected_triggers & set(res_rems))):
+                        continue
 
         return True
     return False
@@ -204,7 +259,7 @@ def _write_receipt_matches_target(user_text: str, reply_text: str, tool_trace: l
         return False
     written = {r["name"] for r in records}
     combined = f"{user_text or ''}\n{reply_text or ''}"
-    if _CALENDAR_CLAIM_RE.search(combined) and not _calendar_receipt_matches(user_text, records):
+    if _CALENDAR_CLAIM_RE.search(combined) and not _calendar_receipt_matches(user_text, reply_text, records):
         return False
     if _WATCH_CLAIM_RE.search(combined) and "watch_manage" not in written:
         return False
