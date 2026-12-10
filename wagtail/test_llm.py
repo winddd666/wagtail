@@ -263,6 +263,10 @@ class LLMClientUnitTests(unittest.TestCase):
         def smart_reviewer_and_fixer(messages, tools=None):
             sys_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
             if "事实复核官" in sys_txt:
+                user_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
+                if "memory_manage" in user_txt:
+                    smart_calls.append("recheck_pass")
+                    return {"role": "assistant", "content": '{"pass": true, "reason": "已调用 memory_manage 完成保存"}'}
                 smart_calls.append("review")
                 return {"role": "assistant", "content": '{"pass": false, "reason": "未调用写工具却声称改好了"}'}
             if tools is not None and not any(m.get("role") == "tool" for m in messages):
@@ -282,7 +286,7 @@ class LLMClientUnitTests(unittest.TestCase):
                     ],
                 }
             smart_calls.append("escalate_final")
-            return {"role": "assistant", "content": "已通过写工具真正保存提醒偏好 09:50。"}
+            return {"role": "assistant", "content": "已保存提醒偏好 09:50 ✅"}
 
         with tempfile.TemporaryDirectory() as tmp:
             brain = WagtailBrain(
@@ -293,8 +297,8 @@ class LLMClientUnitTests(unittest.TestCase):
             )
             try:
                 reply = brain.turn("guard-1", "把提醒时间改到 9 点 50")
-                self.assertEqual(smart_calls, ["review", "escalate_tool", "escalate_final"])
-                self.assertIn("真正保存", reply.text)
+                self.assertEqual(smart_calls, ["review", "escalate_tool", "escalate_final", "recheck_pass"])
+                self.assertIn("已保存", reply.text)
                 self.assertTrue(any(t["name"] == "memory_manage" for t in reply.tool_trace))
             finally:
                 brain.close()
@@ -375,9 +379,66 @@ class LLMClientUnitTests(unittest.TestCase):
             try:
                 reply = brain.turn("guard-fc", "帮我把提醒改成 9:50")
                 self.assertNotIn("两条日程都改好了", reply.text)
-                self.assertIn("未能实际完成写工具调用", reply.text)
+                self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
             finally:
                 brain.close()
+
+        # 4b) Unrelated write tool during smart escalation MUST still be rejected by post-escalation recheck
+        def unrelated_smart(messages, tools=None):
+            sys_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+            if "事实复核官" in sys_txt:
+                return {"role": "assistant", "content": '{"pass": false, "reason": "仅调用了无关写工具，未修改日历"}'}
+            if tools is not None and not any(m.get("role") == "tool" for m in messages):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "unrel-1",
+                            "type": "function",
+                            "function": {
+                                "name": "memory_manage",
+                                "arguments": '{"action":"remember","kind":"fact","title":"无关笔记","content":"无关"}',
+                            },
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "两条日程都改好了 ✅"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=bad_resident, smart_chat_fn=unrelated_smart)
+            try:
+                reply = brain.turn("guard-unrel", "帮我把日程提醒改成 9:50")
+                self.assertNotIn("两条日程都改好了", reply.text)
+                self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
+            finally:
+                brain.close()
+
+        # 4c) Wire protocol accepts 251 cursors & worker transcript reset flag is emitted on truncation
+        from wagtail.protocol import validate_task_payload
+        from wagtail.worker_py import PythonWorker
+
+        big_cursors = {f"agyp:conv-{i}": i * 10 for i in range(251)}
+        validated = validate_task_payload("transcript_scan", {"cursors": big_cursors})
+        self.assertEqual(len(validated["cursors"]), 251)
+
+        with tempfile.TemporaryDirectory() as td:
+            tf = pathlib.Path(td) / "transcript.jsonl"
+            line = json.dumps({"role": "user", "content": "重新开始的新对话内容超过二十字符测试"}) + "\n"
+            tf.write_text(line, encoding="utf-8")
+            delta = PythonWorker._scan_single_transcript(
+                agent_kind="agyp",
+                fpath=tf,
+                native_id="conv-reset",
+                cursor_key="agyp:conv-reset",
+                prev_offset=5000,
+                file_size=tf.stat().st_size,
+                file_mtime=tf.stat().st_mtime,
+                max_chars=4000,
+            )
+            self.assertTrue(delta["reset"])
+            self.assertEqual(delta["prev_offset"], 0)
+            self.assertGreater(delta["new_offset"], 0)
 
         # 5) Concurrent background pending_approval is preserved when normal turn saves
         with tempfile.TemporaryDirectory() as tmp:

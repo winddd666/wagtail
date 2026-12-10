@@ -8,12 +8,12 @@ Type=simple
 WorkingDirectory=/opt/wagtail
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/opt/wagtail/state/llm.env
+# Matches stock wagtail-hub.service loopback HTTP; switch to https:// + --ca-cert when Hub enables TLS.
 ExecStart=/usr/bin/python3 -m wagtail.telegram_bot \
   --bot-token-file /opt/wagtail/state/telegram.token \
   --allowed-user-ids <OWNER_TG_USER_ID> \
-  --hub-urls https://127.0.0.1:18780 \
+  --hub-urls http://127.0.0.1:18780 \
   --admin-token-file /opt/wagtail/cluster/admin.token \
-  --ca-cert /opt/wagtail/cluster/ca.crt \
   --state-dir /opt/wagtail/state
 Restart=always
 RestartSec=5

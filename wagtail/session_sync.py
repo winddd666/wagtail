@@ -36,7 +36,7 @@ from .core_state import (
     utc_now,
 )
 from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
-from .protocol import sanitize_git_remote_url as _sanitize_git_remote_url
+from .protocol import MAX_TRANSCRIPT_CURSORS, sanitize_git_remote_url as _sanitize_git_remote_url
 
 
 _SYNC_LOCK_GUARD = threading.Lock()
@@ -534,7 +534,7 @@ def sync_logical_sessions(
                 w_caps = w_info.get("capabilities") or []
                 existing_cursors = {
                     c["native_key"] if "native_key" in c else f"{c['agent_kind']}:{c['native_session_id']}": c["byte_offset"]
-                    for c in store.list_transcript_cursors(worker_id=wid, limit=10000)
+                    for c in store.list_transcript_cursors(worker_id=wid, limit=MAX_TRANSCRIPT_CURSORS)
                 }
                 scan_res = None
                 tmux_res = None
@@ -609,7 +609,13 @@ def sync_logical_sessions(
                     detected_repos = delta.get("detected_repos") or []
 
                     prior_cursor = store.get_transcript_cursor(store_ckey)
-                    if prior_cursor and new_offset > 0 and int(prior_cursor["byte_offset"]) >= new_offset:
+                    was_reset = bool(delta.get("reset"))
+                    if (
+                        not was_reset
+                        and prior_cursor
+                        and new_offset > 0
+                        and int(prior_cursor["byte_offset"]) >= new_offset
+                    ):
                         skipped_deltas += 1
                         continue
 

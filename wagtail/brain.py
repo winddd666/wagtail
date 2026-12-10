@@ -47,8 +47,6 @@ _DIRECT_WRITE_TOOLS = frozenset({
     "calendar_update_event",
     "calendar_delete_event",
     "plan_manage",
-    "propose_remote_action",
-    "propose_tmux_action",
     "run_remote_task",
     "cancel_remote_job",
     "worker_dispatch",
@@ -329,9 +327,10 @@ class WagtailBrain:
             {
                 "role": "system",
                 "content": (
-                    "你是严格的事实复核官（Reviewer）。判断助手草稿是否存在“未真正执行写工具却声称已修改/已创建/已删除/已设置”的幻觉。\n"
+                    "你是严格的事实复核官（Reviewer）。判断助手草稿是否存在“未真正执行对应写工具却声称已修改/已创建/已删除/已设置”的幻觉。\n"
                     "只输出一行 JSON：{\"pass\": true/false, \"reason\": \"一句话原因\"}。\n"
-                    "若草稿声称完成了写操作，但工具轨迹里没有任何对应的成功写工具调用，必须输出 pass=false。"
+                    "硬性核验规则：必须核对工具轨迹里实际调用的具体工具名和参数是否与草稿声称完成的操作目标一致；"
+                    "若草稿声称修改了日历/日程但轨迹里只有无关写工具（如 plan_manage）或待审批提案（propose_*），必须输出 pass=false。"
                 ),
             },
             {
@@ -635,16 +634,23 @@ class WagtailBrain:
                             {"tool_call_id": call["id"], "name": tname, "arguments": targs, "content": res},
                         )
                 all_pending = [*mm_tools.pending_approvals, *worker_tools.pending_approvals]
-                if escalated_text and (
-                    not _claims_mutation(escalated_text)
-                    or _has_successful_write_tool(tool_trace)
-                    or bool(all_pending)
-                ):
+                esc_verified = False
+                if escalated_text:
+                    if not _claims_mutation(escalated_text):
+                        esc_verified = True
+                    elif _has_successful_write_tool(tool_trace):
+                        if self._has_independent_smart_tier():
+                            model_calls += 1
+                            recheck_ok, _ = self._review_unverified_mutation(eff_text, tool_trace, escalated_text)
+                            esc_verified = recheck_ok
+                        else:
+                            esc_verified = True
+                if esc_verified:
                     final_text = escalated_text
                 else:
                     final_text = (
-                        "⚠️ 本轮未能实际完成写工具调用（复核未通过），并未修改任何日程、记忆或外部状态；"
-                        "请明确目标参数后重试。"
+                        "⚠️ 本轮未能核验到与请求目标匹配的写工具成功回执（复核未通过），并未确认修改落盘；"
+                        "请核实参数后重试。"
                     )
 
         if not final_text and tool_trace and not all_pending:
