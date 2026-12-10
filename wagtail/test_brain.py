@@ -103,8 +103,9 @@ class BrainIntegrationTests(unittest.TestCase):
                 "content": "已核查 beast-sim 在线，已加载 cluster-ops 规范并记录记忆。",
             },
         ])
-        brain = WagtailBrain(self.hub, self.brain_dir, chat_fn=chat)
+        brain = WagtailBrain(self.hub, self.brain_dir, chat_fn=chat, expose_legacy_memory_tools=True)
         rep = brain.turn("s1", "检查集群、读笔记并记住配置")
+        brain.close()
 
         self.assertEqual(rep.model_calls, 3)
         self.assertIsNone(rep.pending_approval)
@@ -115,9 +116,17 @@ class BrainIntegrationTests(unittest.TestCase):
         self.assertIn("beast-sim", previews["list_workers"])
         self.assertIn("RTX 5060 Ti", previews["remote_read_file"])
         self.assertIn("五机集群巡检", previews["skill_load"])
-        # Verify memory persisted across fresh WagtailBrain instance
+        # Verify memory persisted across fresh WagtailBrain instance & legacy tools are hidden by default
         brain2 = WagtailBrain(self.hub, self.brain_dir, chat_fn=chat)
-        self.assertIn("beast-sim 挂载测试笔记目录", brain2.memory.load_prompt_block())
+        try:
+            self.assertIn("beast-sim 挂载测试笔记目录", brain2.memory.load_prompt_block())
+            from context import RequestContext
+            reg, _, _ = brain2._build_registry(RequestContext(4000))
+            tool_names = {s["function"]["name"] for s in reg.schemas()}
+            self.assertNotIn("memory_append", tool_names)
+            self.assertIn("memory_manage", tool_names)
+        finally:
+            brain2.close()
 
     def test_session_persistence_and_compaction_keeps_raw_events(self):
         def _echo_chat(messages, tools=None):

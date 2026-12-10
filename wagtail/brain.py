@@ -320,6 +320,7 @@ class WagtailBrain:
         smart_llm_profile: LLMProfile | None = None,
         extra_system_prompt: str = "",
         allow_direct_named_tasks: bool = False,
+        expose_legacy_memory_tools: bool = False,
         max_calls: int = 16,
         tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
         worker_tools_factory=None,
@@ -339,6 +340,7 @@ class WagtailBrain:
         self.smart_llm_profile = smart_llm_profile
         self.extra_system_prompt = (extra_system_prompt or "").strip()
         self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
+        self.expose_legacy_memory_tools = bool(expose_legacy_memory_tools)
         self.chat_fn = chat_fn
         self.smart_chat_fn = smart_chat_fn
         self._scheduled_client_cache: dict[tuple[str, str, str], OpenAICompatClient] = {}
@@ -636,7 +638,7 @@ class WagtailBrain:
             *worker_tools.tools(),
             *calendar_tools,
             *self.skills.tools(),
-            *self.memory.tools(),
+            *(self.memory.tools() if self.expose_legacy_memory_tools else ()),
             ctx.result_tool(),
         ]), mm_tools, worker_tools
 

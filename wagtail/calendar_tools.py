@@ -143,6 +143,32 @@ class CalendarTools:
                 raise ValueError(f"CalDAV 删除未成功（HTTP {response.status}）")
             return int(response.status)
 
+    def _fetch_etag(self, url: str) -> str | None:
+        req = urllib.request.Request(url, None, {"Authorization": self._auth_header()}, method="HEAD")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        try:
+            with opener.open(req, timeout=8) as response:
+                etag = response.headers.get("ETag")
+                return etag.strip() if etag else None
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+            return None
+
+    def _fetch_event_with_etag(self, url: str) -> tuple[str | None, str | None]:
+        """Fetch an event's current ICS body and ETag from a single GET response."""
+        req = urllib.request.Request(url, None, {"Authorization": self._auth_header()}, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        try:
+            with opener.open(req, timeout=8) as response:
+                if response.status != 200:
+                    return None, None
+                etag = response.headers.get("ETag")
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise ValueError("日程数据过大，已中止更新")
+                return (etag.strip() if etag else None), body.decode("utf-8", errors="replace")
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+            return None, None
+
     def _find_event_by_uid(self, cal_url: str, uid: str) -> tuple[str, str | None, str]:
         body = QUERY_BY_UID.format(uid=xml_escape(uid)).encode("utf-8")
         reply = self._request("REPORT", cal_url, "1", body)
@@ -343,7 +369,7 @@ class CalendarTools:
         cal_url, resolved_name = self._resolve_writable_calendar(calendar)
 
         now_utc = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        uid = f"wagtail-{uuid.uuid4().hex}@xiaaa.top"
+        uid = f"wagtail-{uuid.uuid4().hex}@wagtail.local"
 
         if all_day:
             s_day = date.fromisoformat(start.strip()[:10])
@@ -451,13 +477,17 @@ class CalendarTools:
             raise ValueError("必须提供日程的 uid")
         cal_url, resolved_name = self._resolve_writable_calendar(calendar)
         event_url, etag, ics_text = self._find_event_by_uid(cal_url, clean_uid)
+        if not etag:
+            fetched_etag, fetched_ics = self._fetch_event_with_etag(event_url)
+            if not fetched_etag or not fetched_ics:
+                raise ValueError("无法获取原日程配对快照与 ETag，已拒绝无条件更新以防覆盖最新修改，请刷新后重试")
+            etag = fetched_etag
+            ics_text = fetched_ics
 
         cal = icalendar.Calendar.from_ical(ics_text)
         vevent = next((c for c in cal.walk("VEVENT") if str(c.get("UID", "")) == clean_uid), None)
         if vevent is None:
-            vevent = next(iter(cal.walk("VEVENT")), None)
-        if vevent is None:
-            raise ValueError("原日程缺少 VEVENT 内容")
+            raise ValueError(f"原日程快照中未找到精确匹配的 UID={clean_uid}，已中止更新以防误改其他日程")
 
         if title is not None:
             clean_title = title.strip()[:200]
@@ -510,8 +540,17 @@ class CalendarTools:
                 alarm.add("DESCRIPTION", str(vevent.get("SUMMARY", "日程提醒"))[:200])
                 vevent.add_component(alarm)
 
+        try:
+            cur_seq = int(vevent.get("SEQUENCE", 0) or 0)
+        except (TypeError, ValueError):
+            cur_seq = 0
+        vevent.pop("SEQUENCE", None)
+        vevent.add("SEQUENCE", cur_seq + 1)
+        now_utc = datetime.now(timezone.utc)
+        vevent.pop("LAST-MODIFIED", None)
+        vevent.add("LAST-MODIFIED", now_utc)
         vevent.pop("DTSTAMP", None)
-        vevent.add("DTSTAMP", datetime.now(timezone.utc))
+        vevent.add("DTSTAMP", now_utc)
         updated_bytes = cal.to_ical()
         status = self._put_ics(event_url, updated_bytes, if_none_match=False, if_match=etag)
 
@@ -551,6 +590,10 @@ class CalendarTools:
             raise ValueError("必须提供日程的 uid")
         cal_url, resolved_name = self._resolve_writable_calendar(calendar)
         event_url, etag, _ = self._find_event_by_uid(cal_url, clean_uid)
+        if not etag:
+            etag = self._fetch_etag(event_url)
+        if not etag:
+            raise ValueError("无法获取原日程 ETag，已拒绝无条件删除以防覆盖最新修改，请刷新后重试")
         status = self._delete_ics(event_url, if_match=etag)
         return {"ok": True, "status": status, "deleted": True, "uid": clean_uid, "calendar": resolved_name}
 
