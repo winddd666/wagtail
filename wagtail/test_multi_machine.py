@@ -712,21 +712,65 @@ class TlsAcceptIsolationTests(unittest.TestCase):
             self.assertEqual(code, 202)
             aid = resp["approval_id"]
 
-            # Simulate Hub restart from the same state_dir
+            # Simulate Hub restart from the same state_dir BEFORE approval
             cp2 = ControlPlaneState(state_dir=td)
             self.assertIn(aid, cp2.approvals)
             code2, approved = cp2.approve(aid)
             self.assertEqual(code2, 201)
             tid = approved["task_id"]
 
-            # Simulate poll dequeue followed by socket write failure -> requeue_dispatched restores task
-            dispatched = cp2.poll_worker("edge-persist", {}, timeout_s=0.1)
+            # Simulate Hub restart AFTER approval but BEFORE worker polls -> task must recover into queue
+            cp3 = ControlPlaneState(state_dir=td)
+            recovered = cp3.get_task(tid)
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered["status"], "queued")
+
+            # Simulate HTTP handler poll path where headers flush OK (write #1) and body write fails (write #2 -> BrokenPipeError)
+            import io
+            from wagtail.control_plane import _ControlPlaneHandler
+
+            class _FailingBodyWfile:
+                def __init__(self):
+                    self.writes = 0
+                def write(self, data):
+                    self.writes += 1
+                    if self.writes >= 2:
+                        raise BrokenPipeError("peer disconnected before body")
+                    return len(data)
+                def flush(self):
+                    pass
+
+            class _FakeServer:
+                cp_state = cp3
+
+            h = _ControlPlaneHandler.__new__(_ControlPlaneHandler)
+            h.server = _FakeServer()
+            h.path = "/api/v1/worker/poll"
+            h.request_version = "HTTP/1.1"
+            h.requestline = "POST /api/v1/worker/poll HTTP/1.1"
+            h.command = "POST"
+            h.close_connection = False
+            h.wfile = _FailingBodyWfile()
+            h._headers_buffer = []
+            h.headers = {"Authorization": f"Bearer {tok}", "Content-Length": "2"}
+            h.rfile = io.BytesIO(b"{}")
+            h.send_response = lambda code, message=None: None
+            h.send_header = lambda k, v: None
+            h.end_headers = lambda: h.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
+            h.do_POST()
+            # Body BrokenPipeError must have triggered requeue_dispatched -> status back to queued & undispatched
+            self.assertEqual(cp3.tasks[tid]["status"], "queued")
+            self.assertIn(tid, cp3.worker_queues["edge-persist"])
+            self.assertFalse(cp3.approvals[aid]["dispatched"])
+
+            # Now a healthy poll receives the recovered task and marks approval dispatched
+            dispatched = cp3.poll_worker("edge-persist", {}, timeout_s=0.1)
             self.assertEqual([t["task_id"] for t in dispatched], [tid])
-            self.assertEqual(cp2.tasks[tid]["status"], "dispatched")
-            self.assertEqual(cp2.requeue_dispatched("edge-persist", [tid]), 1)
-            self.assertEqual(cp2.tasks[tid]["status"], "queued")
-            dispatched2 = cp2.poll_worker("edge-persist", {}, timeout_s=0.1)
-            self.assertEqual([t["task_id"] for t in dispatched2], [tid])
+            self.assertTrue(cp3.approvals[aid]["dispatched"])
+
+            # Restarting again after successful dispatch must NOT re-enqueue the already-dispatched task
+            cp4 = ControlPlaneState(state_dir=td)
+            self.assertEqual(cp4.poll_worker("edge-persist", {}, timeout_s=0.05), [])
 
 
 if __name__ == "__main__":

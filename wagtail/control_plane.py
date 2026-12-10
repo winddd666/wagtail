@@ -166,7 +166,7 @@ class ControlPlaneState:
             exp = float(rec.get("expires_at") or 0.0)
             if rec.get("consumed") and exp > 0 and (now - exp) > 86400:
                 continue
-            self.approvals[str(aid)] = {
+            apr_obj = {
                 "approval_id": str(rec.get("approval_id") or aid),
                 "worker_id": str(rec.get("worker_id") or ""),
                 "type": str(rec.get("type") or ""),
@@ -175,7 +175,28 @@ class ControlPlaneState:
                 "consumed": bool(rec.get("consumed")),
                 "rejected": bool(rec.get("rejected")),
                 "task_id": rec.get("task_id"),
+                "dispatched": bool(rec.get("dispatched", False)),
             }
+            self.approvals[str(aid)] = apr_obj
+            # Recover approved-but-undispatched tasks across Hub restarts
+            tid = apr_obj.get("task_id")
+            wid = apr_obj["worker_id"]
+            if (
+                apr_obj["consumed"]
+                and not apr_obj["rejected"]
+                and not apr_obj["dispatched"]
+                and tid
+                and wid in self.workers
+                and not self.workers[wid].get("revoked")
+            ):
+                with self._lock:
+                    self._enqueue_task_locked(
+                        wid,
+                        apr_obj["type"],
+                        apr_obj["params"],
+                        task_id=str(tid),
+                        approval_id=apr_obj["approval_id"],
+                    )
 
     def _save_approvals_locked(self) -> None:
         apr_path = self._approvals_path()
@@ -192,6 +213,7 @@ class ControlPlaneState:
                 "consumed": bool(a.get("consumed")),
                 "rejected": bool(a.get("rejected")),
                 "task_id": a.get("task_id"),
+                "dispatched": bool(a.get("dispatched", False)),
             }
             for aid, a in self.approvals.items()
             if not (a.get("consumed") and float(a.get("expires_at") or 0.0) > 0 and (now - float(a["expires_at"])) > 86400)
@@ -395,15 +417,22 @@ class ControlPlaneState:
             if w.get("revoked"):
                 return []
             dispatched = []
+            approvals_dirty = False
             while q:
                 tid = q.pop(0)
                 task = self.tasks[tid]
                 task["status"] = "dispatched"
+                aid = task.get("approval_id")
+                if aid and aid in self.approvals and not self.approvals[aid].get("dispatched"):
+                    self.approvals[aid]["dispatched"] = True
+                    approvals_dirty = True
                 dispatched.append({
                     "task_id": tid,
                     "type": task["type"],
                     "params": task["params"],
                 })
+            if approvals_dirty:
+                self._save_approvals_locked()
             return dispatched
 
     def requeue_dispatched(self, worker_id: str, task_ids: list[str]) -> int:
@@ -415,13 +444,20 @@ class ControlPlaneState:
             q = self.worker_queues.get(worker_id)
             if q is None:
                 return 0
+            approvals_dirty = False
             for tid in reversed(task_ids):
                 task = self.tasks.get(tid)
                 if task is not None and task["worker_id"] == worker_id and task["status"] == "dispatched":
                     task["status"] = "queued"
+                    aid = task.get("approval_id")
+                    if aid and aid in self.approvals and self.approvals[aid].get("dispatched"):
+                        self.approvals[aid]["dispatched"] = False
+                        approvals_dirty = True
                     if tid not in q:
                         q.insert(0, tid)
                     requeued += 1
+            if approvals_dirty:
+                self._save_approvals_locked()
             if requeued:
                 cond = self.worker_conditions.get(worker_id)
                 if cond is not None:
@@ -541,8 +577,16 @@ class ControlPlaneState:
         self.audit_log("task.queued", task_id=view["task_id"], worker_id=worker_id, task_type=task_type)
         return HTTPStatus.CREATED, view
 
-    def _enqueue_task_locked(self, worker_id: str, task_type: str, clean_params: dict) -> dict:
-        tid = "task-" + uuid.uuid4().hex[:12]
+    def _enqueue_task_locked(
+        self,
+        worker_id: str,
+        task_type: str,
+        clean_params: dict,
+        *,
+        task_id: str | None = None,
+        approval_id: str | None = None,
+    ) -> dict:
+        tid = task_id or ("task-" + uuid.uuid4().hex[:12])
         task = {
             "task_id": tid,
             "worker_id": worker_id,
@@ -553,6 +597,7 @@ class ControlPlaneState:
             "error": "",
             "created_at": time.time(),
             "completed_at": None,
+            "approval_id": approval_id,
         }
         self.tasks[tid] = task
         self.task_events[tid] = threading.Event()
@@ -576,7 +621,13 @@ class ControlPlaneState:
             if self.workers[apr["worker_id"]]["revoked"]:
                 return HTTPStatus.FORBIDDEN, {"error": "worker revoked"}
             apr["consumed"] = True
-            task = self._enqueue_task_locked(apr["worker_id"], apr["type"], apr["params"])
+            apr["dispatched"] = False
+            task = self._enqueue_task_locked(
+                apr["worker_id"],
+                apr["type"],
+                apr["params"],
+                approval_id=approval_id,
+            )
             apr["task_id"] = task["task_id"]
             self._save_approvals_locked()
             view = self._task_view_locked(task)
@@ -686,16 +737,21 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
             return None
         return parsed
 
-    def _send_json(self, status: int, payload: dict) -> None:
+    def _send_json(self, status: int, payload: dict, *, raise_on_error: bool = False) -> bool:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
+            return True
         except (BrokenPipeError, ConnectionResetError, OSError):
             self.close_connection = True
+            if raise_on_error:
+                raise
+            return False
 
     def _require_admin(self) -> bool:
         if not self.server.cp_state.authenticate_admin(self._bearer_token()):
@@ -805,7 +861,7 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "hub shutting down"})
                     return
                 try:
-                    self._send_json(HTTPStatus.OK, {"tasks": tasks})
+                    self._send_json(HTTPStatus.OK, {"tasks": tasks}, raise_on_error=True)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     if tasks:
                         st.requeue_dispatched(wid, [t["task_id"] for t in tasks])
