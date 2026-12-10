@@ -763,14 +763,36 @@ class TlsAcceptIsolationTests(unittest.TestCase):
             self.assertIn(tid, cp3.worker_queues["edge-persist"])
             self.assertFalse(cp3.approvals[aid]["dispatched"])
 
-            # Now a healthy poll receives the recovered task and marks approval dispatched
-            dispatched = cp3.poll_worker("edge-persist", {}, timeout_s=0.1)
-            self.assertEqual([t["task_id"] for t in dispatched], [tid])
-            self.assertTrue(cp3.approvals[aid]["dispatched"])
-
-            # Restarting again after successful dispatch must NOT re-enqueue the already-dispatched task
+            # Simulate Hub crash AFTER poll_worker dequeues task but BEFORE HTTP response is sent:
+            # dispatched must still be False on disk so restart recovers the task!
+            dequeued_before_crash = cp3.poll_worker("edge-persist", {}, timeout_s=0.1)
+            self.assertEqual([t["task_id"] for t in dequeued_before_crash], [tid])
+            self.assertFalse(cp3.approvals[aid]["dispatched"])
             cp4 = ControlPlaneState(state_dir=td)
-            self.assertEqual(cp4.poll_worker("edge-persist", {}, timeout_s=0.05), [])
+            self.assertIsNotNone(cp4.get_task(tid))
+            self.assertIn(tid, cp4.worker_queues["edge-persist"])
+
+            # Now simulate a complete HTTP poll write -> mark_dispatched persists dispatched=True
+            h2 = _ControlPlaneHandler.__new__(_ControlPlaneHandler)
+            h2.server = type("_S", (), {"cp_state": cp4})()
+            h2.path = "/api/v1/worker/poll"
+            h2.request_version = "HTTP/1.1"
+            h2.requestline = "POST /api/v1/worker/poll HTTP/1.1"
+            h2.command = "POST"
+            h2.close_connection = False
+            h2.wfile = io.BytesIO()
+            h2._headers_buffer = []
+            h2.headers = {"Authorization": f"Bearer {tok}", "Content-Length": "2"}
+            h2.rfile = io.BytesIO(b"{}")
+            h2.send_response = lambda code, message=None: None
+            h2.send_header = lambda k, v: None
+            h2.end_headers = lambda: None
+            h2.do_POST()
+            self.assertTrue(cp4.approvals[aid]["dispatched"])
+
+            # Restarting again after successful HTTP response delivery must NOT re-enqueue
+            cp5 = ControlPlaneState(state_dir=td)
+            self.assertEqual(cp5.poll_worker("edge-persist", {}, timeout_s=0.05), [])
 
 
 if __name__ == "__main__":

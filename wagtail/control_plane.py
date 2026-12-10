@@ -417,23 +417,36 @@ class ControlPlaneState:
             if w.get("revoked"):
                 return []
             dispatched = []
-            approvals_dirty = False
             while q:
                 tid = q.pop(0)
                 task = self.tasks[tid]
                 task["status"] = "dispatched"
-                aid = task.get("approval_id")
-                if aid and aid in self.approvals and not self.approvals[aid].get("dispatched"):
-                    self.approvals[aid]["dispatched"] = True
-                    approvals_dirty = True
                 dispatched.append({
                     "task_id": tid,
                     "type": task["type"],
                     "params": task["params"],
                 })
+            return dispatched
+
+    def mark_dispatched(self, worker_id: str, task_ids: list[str]) -> int:
+        """Persist approval dispatched state only after the poll HTTP response was written."""
+        if not task_ids:
+            return 0
+        marked = 0
+        with self._lock:
+            approvals_dirty = False
+            for tid in task_ids:
+                task = self.tasks.get(tid)
+                if task is None or task["worker_id"] != worker_id:
+                    continue
+                aid = task.get("approval_id")
+                if aid and aid in self.approvals and not self.approvals[aid].get("dispatched"):
+                    self.approvals[aid]["dispatched"] = True
+                    approvals_dirty = True
+                    marked += 1
             if approvals_dirty:
                 self._save_approvals_locked()
-            return dispatched
+        return marked
 
     def requeue_dispatched(self, worker_id: str, task_ids: list[str]) -> int:
         """Re-enqueue tasks that failed to transmit over the poll HTTP response socket."""
@@ -483,6 +496,10 @@ class ControlPlaneState:
             task["status"] = "completed" if ok else "failed"
             task["result"] = body.get("data")
             task["error"] = body.get("error") or ""
+            aid = task.get("approval_id")
+            if aid and aid in self.approvals and not self.approvals[aid].get("dispatched"):
+                self.approvals[aid]["dispatched"] = True
+                self._save_approvals_locked()
             task["completed_at"] = time.time()
             ev.set()
             view = self._task_view_locked(task)
@@ -866,6 +883,9 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                     if tasks:
                         st.requeue_dispatched(wid, [t["task_id"] for t in tasks])
                     self.close_connection = True
+                    return
+                if tasks:
+                    st.mark_dispatched(wid, [t["task_id"] for t in tasks])
                 return
             if path == "/api/v1/worker/result":
                 try:
