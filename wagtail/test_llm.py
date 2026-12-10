@@ -212,6 +212,133 @@ class LLMClientUnitTests(unittest.TestCase):
             finally:
                 brain.close()
 
+    def test_scheduled_model_routing_qoder_offpeak_and_overrides(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from wagtail.llm import resolve_scheduled_model
+
+        tz = ZoneInfo("Asia/Shanghai")
+        # Disabled by default
+        self.assertIsNone(resolve_scheduled_model("resident", schedule_spec=""))
+
+        # Night 22:00-08:00 CST (Qoder off-peak): qfmodel + qmodel_latest
+        night_t = datetime(2026, 12, 10, 23, 15, tzinfo=tz)
+        self.assertEqual(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", now=night_t), "qoder-team/qfmodel")
+        self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=night_t), "qoder-team/qmodel_latest")
+
+        # Weekday DeepSeek peak (Thu 10:30 & 15:30 CST): mmodel_latest + mmodel_latest
+        peak_am = datetime(2026, 12, 10, 10, 30, tzinfo=tz)
+        peak_pm = datetime(2026, 12, 10, 15, 30, tzinfo=tz)
+        for ts in (peak_am, peak_pm):
+            self.assertEqual(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", now=ts), "qoder-team/mmodel_latest")
+            self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=ts), "qoder-team/mmodel_latest")
+
+        # Daytime DeepSeek off-peak (Thu 12:30, Thu 19:30, Sat 10:30): dfmodel + mmodel_latest
+        for ts in (
+            datetime(2026, 12, 10, 12, 30, tzinfo=tz),
+            datetime(2026, 12, 10, 19, 30, tzinfo=tz),
+            datetime(2026, 12, 12, 10, 30, tzinfo=tz),
+        ):
+            self.assertEqual(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", now=ts), "qoder-team/dfmodel")
+            self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=ts), "qoder-team/mmodel_latest")
+
+        # Env override works cleanly
+        self.assertEqual(
+            resolve_scheduled_model(
+                "resident",
+                schedule_spec="qoder_offpeak",
+                now=peak_am,
+                env={"WAGTAIL_LLM_PEAK_RESIDENT": "qoder-team/custom"},
+            ),
+            "qoder-team/custom",
+        )
+
+    def test_mutation_hallucination_guard_reviews_and_escalates_to_smart(self):
+        smart_calls: list[str] = []
+
+        def hallucinating_resident(messages, tools=None):
+            # Pretends it already modified the reminder without calling any write tool
+            return {"role": "assistant", "content": "两条日程都改好了，提醒统一落在 09:50 ✅"}
+
+        def smart_reviewer_and_fixer(messages, tools=None):
+            sys_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+            if "事实复核官" in sys_txt:
+                smart_calls.append("review")
+                return {"role": "assistant", "content": '{"pass": false, "reason": "未调用写工具却声称改好了"}'}
+            if tools is not None and not any(m.get("role") == "tool" for m in messages):
+                smart_calls.append("escalate_tool")
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "fix-1",
+                            "type": "function",
+                            "function": {
+                                "name": "memory_manage",
+                                "arguments": '{"action":"remember","kind":"preference","title":"起床提醒","content":"09:50","tags":["routine"]}',
+                            },
+                        }
+                    ],
+                }
+            smart_calls.append("escalate_final")
+            return {"role": "assistant", "content": "已通过写工具真正保存提醒偏好 09:50。"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(
+                hub=_StubHub(),
+                state_dir=tmp,
+                chat_fn=hallucinating_resident,
+                smart_chat_fn=smart_reviewer_and_fixer,
+            )
+            try:
+                reply = brain.turn("guard-1", "把提醒时间改到 9 点 50")
+                self.assertEqual(smart_calls, ["review", "escalate_tool", "escalate_final"])
+                self.assertIn("真正保存", reply.text)
+                self.assertTrue(any(t["name"] == "memory_manage" for t in reply.tool_trace))
+            finally:
+                brain.close()
+
+    def test_on_demand_calendar_routine_preference_injection_and_weekday(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from wagtail.calendar_tools import CalendarEvent
+
+        ev = CalendarEvent(
+            start=datetime(2026, 12, 10, 10, 10, tzinfo=ZoneInfo("Asia/Shanghai")),
+            end=datetime(2026, 12, 10, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+            calendar="南大课表",
+            title="数字信号处理",
+            location="苏教B207",
+            all_day=False,
+            busy=True,
+        )
+        self.assertEqual(ev.details()["weekday"], "周四")
+
+        seen_systems: list[str] = []
+
+        def capture_model(messages, tools=None):
+            seen_systems.append(str(messages[0].get("content", "")))
+            return {"role": "assistant", "content": "收到"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=capture_model)
+            try:
+                brain.core.add_memory(
+                    kind="preference",
+                    scope="global",
+                    title="早上提醒默认时间",
+                    content="早上提醒默认 09:50 左右",
+                    load_policy="pull_only",
+                    tags=["calendar", "routine"],
+                )
+                brain.turn("ctx-1", "查一下 laptop-arch 的 GPU 温度")
+                brain.turn("ctx-1", "帮我定一个明天早上提醒")
+                self.assertNotIn("09:50", seen_systems[0])
+                self.assertIn("09:50", seen_systems[1])
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

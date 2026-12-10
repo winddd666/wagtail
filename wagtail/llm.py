@@ -9,12 +9,14 @@ and fallback to DeepSeek when configured — without touching original
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import os
 import pathlib
 import urllib.error
 import urllib.parse
 import urllib.request
+from zoneinfo import ZoneInfo
 
 from .core_state import resolve_deepseek_key
 
@@ -22,6 +24,79 @@ from .core_state import resolve_deepseek_key
 DEFAULT_MAGPIE_BASE_URL = "http://127.0.0.1:3425/v1"
 DEFAULT_RESIDENT_MODEL = "qoder-team/qfmodel"
 DEFAULT_SMART_MODEL = "qoder-team/qmodel_latest"
+
+DEFAULT_SCHEDULE_TZ = "Asia/Shanghai"
+QODER_OFFPEAK_PRESET = {
+    # Night 22:00-08:00 CST (UTC 14:00-00:00, Qoder native off-peak discount)
+    "night_resident": "qoder-team/qfmodel",
+    "night_smart": "qoder-team/qmodel_latest",
+    # Weekday DeepSeek peak 09:00-12:00 & 14:00-18:00 CST
+    "peak_resident": "qoder-team/mmodel_latest",
+    "peak_smart": "qoder-team/mmodel_latest",
+    # Daytime DeepSeek off-peak (other 08:00-22:00 CST & weekends)
+    "offpeak_resident": "qoder-team/dfmodel",
+    "offpeak_smart": "qoder-team/mmodel_latest",
+}
+
+
+def resolve_scheduled_model(
+    role: str = "resident",
+    *,
+    schedule_spec: str | None = None,
+    now: datetime | None = None,
+    tz_name: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve time-of-day model routing when ``WAGTAIL_LLM_SCHEDULE`` is enabled.
+
+    Returns ``None`` when no schedule is active so callers keep static model config.
+    """
+    if role not in ("resident", "smart"):
+        raise ValueError(f"unknown LLM role: {role!r}")
+    eff_env = env if env is not None else _merged_env()
+    spec = (schedule_spec if schedule_spec is not None else eff_env.get("WAGTAIL_LLM_SCHEDULE", "")).strip()
+    if not spec:
+        return None
+
+    cfg = dict(QODER_OFFPEAK_PRESET)
+    if spec.startswith("{"):
+        try:
+            parsed = json.loads(spec)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if k in cfg and isinstance(v, str) and v.strip():
+                        cfg[k] = v.strip()
+        except json.JSONDecodeError:
+            return None
+    elif spec.lower() != "qoder_offpeak":
+        return None
+
+    for key, env_name in (
+        ("night_resident", "WAGTAIL_LLM_NIGHT_RESIDENT"),
+        ("night_smart", "WAGTAIL_LLM_NIGHT_SMART"),
+        ("peak_resident", "WAGTAIL_LLM_PEAK_RESIDENT"),
+        ("peak_smart", "WAGTAIL_LLM_PEAK_SMART"),
+        ("offpeak_resident", "WAGTAIL_LLM_OFFPEAK_RESIDENT"),
+        ("offpeak_smart", "WAGTAIL_LLM_OFFPEAK_SMART"),
+    ):
+        override = (eff_env.get(env_name) or "").strip()
+        if override:
+            cfg[key] = override
+
+    tz = ZoneInfo((tz_name or eff_env.get("WAGTAIL_LLM_SCHEDULE_TZ") or DEFAULT_SCHEDULE_TZ).strip())
+    cur = now.astimezone(tz) if (now is not None and now.tzinfo is not None) else (
+        now.replace(tzinfo=tz) if now is not None else datetime.now(tz)
+    )
+    hour = cur.hour
+    is_weekday = cur.weekday() < 5
+
+    if hour >= 22 or hour < 8:
+        slot = "night"
+    elif is_weekday and (9 <= hour < 12 or 14 <= hour < 18):
+        slot = "peak"
+    else:
+        slot = "offpeak"
+    return cfg.get(f"{slot}_{role}")
 
 DEFAULT_ENV_FILES = (
     pathlib.Path.home() / ".config" / "wagtail" / "llm.env",

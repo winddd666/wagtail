@@ -23,7 +23,7 @@ from .calendar_tools import configured_calendar_tools  # noqa: E402
 from .core_state import WagtailCoreStore, resolve_deepseek_key  # noqa: E402
 from .core_tools import CoreStateTools  # noqa: E402
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient, MultiMachineTools  # noqa: E402
-from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile  # noqa: E402
+from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile, resolve_scheduled_model  # noqa: E402
 from .protocol import load_token_file  # noqa: E402
 from .session import MemoryStore, SessionStore  # noqa: E402
 from .skills import SkillStore  # noqa: E402
@@ -32,6 +32,57 @@ from .watcher import UnifiedWatcher, WatchStore  # noqa: E402
 from .worker_tools import ExternalWorkerTools  # noqa: E402
 
 DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
+
+_CALENDAR_ROUTINE_RE = re.compile(
+    r"(日程|提醒|课表|日历|预约|空档|空闲|起床|睡觉|作息|睡眠|运动|早上|上午|中午|下午|晚上|几点|明天|后天|下周|本周|周[一二三四五六日天]|星期[一二三四五六日天]|calendar|schedule|remind|routine)",
+    re.IGNORECASE,
+)
+_ROUTINE_MEMORY_TAGS = frozenset({"calendar", "routine", "reminder", "health", "sleep"})
+
+_CLAIM_MUTATION_RE = re.compile(
+    r"(已修改|改好了|都改好了|已更新|已创建|已添加|已设置|已删除|已移除|已取消|已写入|已保存|已安排|已记住|拆好了|已经改好|已经修改|已经创建|已经更新|已经删除|已经设置|已经添加|统一落在|改为.*✅|提醒.*✅)"
+)
+_DIRECT_WRITE_TOOLS = frozenset({
+    "calendar_create_event",
+    "calendar_update_event",
+    "calendar_delete_event",
+    "propose_remote_action",
+    "propose_tmux_action",
+    "run_remote_task",
+    "cancel_remote_job",
+    "worker_dispatch",
+    "memory_write",
+    "memory_append",
+})
+_ACTION_WRITE_TOOLS: dict[str, frozenset[str]] = {
+    "memory_manage": frozenset({"remember", "forget", "upsert_project"}),
+    "plan_manage": frozenset({"update", "checkpoint", "add_action", "complete_action", "create"}),
+    "session_manage": frozenset({"create", "pause", "close", "archive", "sync"}),
+    "watch_manage": frozenset({"add", "update", "remove", "pause", "resume"}),
+}
+
+
+def _claims_mutation(text: str) -> bool:
+    return bool(_CLAIM_MUTATION_RE.search(text or ""))
+
+
+def _has_successful_write_tool(tool_trace: list[dict]) -> bool:
+    for item in tool_trace or []:
+        name = str(item.get("name") or "")
+        preview = str(item.get("preview") or "").strip()
+        if preview.startswith("错误：") or '"ok": false' in preview.lower():
+            continue
+        if name in _DIRECT_WRITE_TOOLS:
+            return True
+        if name in _ACTION_WRITE_TOOLS:
+            try:
+                args = json.loads(item.get("arguments") or "{}")
+            except (TypeError, ValueError):
+                args = {}
+            action = str(args.get("action") or "").strip().lower()
+            if action in _ACTION_WRITE_TOOLS[name]:
+                return True
+    return False
 
 _APPROVAL_PROMPT_STRICT = """3. 变更审批边界（铁律）：
    - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
@@ -46,7 +97,7 @@ _APPROVAL_PROMPT_DIRECT = """3. 远程命令与变更边界：
 
 _BASE_SYSTEM_PROMPT = """你是个人多机助手 Wagtail（运行于自研 nano-agent 控制内核之上），统一用中文回复。
 核心原则：
-1. 事实纪律：只陈述工具实际返回的在线状态、指标、日志、调用栈和文件内容；严禁编造数字或未调用工具的内容。
+1. 事实纪律：只陈述工具实际返回的在线状态、指标、日志、调用栈和文件内容；严禁编造数字或未调用工具的内容。声称已创建、修改、更新或删除日程、记忆、任务或任何外部状态前，必须先实际调用对应写工具并确认返回成功，严禁只读查询后编造“已修改/改好了”回执。
 2. 工具使用：
    - 查集群概览用 `list_workers`，查单机指标/GPU/服务用 `host_metrics`（多个只读调用会并发执行）。
    - 查任务状态用 `remote_job_status`，读增量日志用 `remote_job_logs`，看卡死原因或 Python 实时调用栈用 `remote_job_inspect`；查主力机（`nju-beast` / `laptop-arch`）上的活跃 `tmux` 终端与本地 CLI Agent（固定仅使用 **`agyp`** 与 **`codexp`** 两个 Plus 隔离账号预设）用 `tmux_list` / `tmux_capture`，托管控制用 `propose_tmux_action`。
@@ -109,6 +160,7 @@ class WagtailBrain:
         self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
         self.chat_fn = chat_fn
         self.smart_chat_fn = smart_chat_fn
+        self._scheduled_client_cache: dict[tuple[str, str, str], OpenAICompatClient] = {}
         self.max_calls = max_calls
         self.tool_output_chars = tool_output_chars
         self._worker_tools_factory = worker_tools_factory or (lambda: ExternalWorkerTools(self.state_dir))
@@ -117,7 +169,36 @@ class WagtailBrain:
         self.watch_store.close()
         self.core.close()
 
-    def _build_system_prompt(self, session_summary: str, *, bound_tmux: dict | None = None) -> str:
+    def _load_on_demand_routine_context(self, user_text: str) -> str:
+        if not _CALENDAR_ROUTINE_RE.search(user_text or ""):
+            return ""
+        try:
+            items = self.core.list_memories(load_policy="pull_only", limit=50)
+        except Exception:
+            return ""
+        matched: list[str] = []
+        for item in items:
+            raw_tags = item.get("tags") or []
+            tags = {str(t).strip().lower() for t in raw_tags if str(t).strip()}
+            if not (tags & _ROUTINE_MEMORY_TAGS):
+                continue
+            title = str(item.get("title") or "").strip()
+            content = str(item.get("content") or "").strip()
+            if title and content:
+                matched.append(f"- **{title}**：{content}")
+            elif content:
+                matched.append(f"- {content}")
+            if len(matched) >= 6:
+                break
+        return "\n".join(matched)
+
+    def _build_system_prompt(
+        self,
+        session_summary: str,
+        *,
+        bound_tmux: dict | None = None,
+        on_demand_context: str = "",
+    ) -> str:
         approval_section = _APPROVAL_PROMPT_DIRECT if self.allow_direct_named_tasks else _APPROVAL_PROMPT_STRICT
         parts = [_BASE_SYSTEM_PROMPT.format(approval_section=approval_section)]
         if self.extra_system_prompt:
@@ -125,6 +206,8 @@ class WagtailBrain:
         always_rules = self.core.load_always_rules_block()
         if always_rules:
             parts.append("\n## 核心行为规则（always）\n" + always_rules)
+        if on_demand_context:
+            parts.append("\n## 按需加载的日程与作息偏好（pull_only）\n" + on_demand_context)
         if isinstance(bound_tmux, dict) and bound_tmux.get("worker_id") and bound_tmux.get("target"):
             parts.append(
                 "\n## 当前绑定的 tmux 终端窗格\n"
@@ -136,16 +219,40 @@ class WagtailBrain:
         return "\n".join(parts)
 
     def _resolve_chat_fn(self, tier: str = "resident"):
+        if tier == "smart" and self.smart_chat_fn is not None:
+            return self.smart_chat_fn
+        if tier != "smart" and self.chat_fn is not None:
+            return self.chat_fn
+
+        sched_model = resolve_scheduled_model("smart" if tier == "smart" else "resident")
+        if sched_model:
+            base_prof = (
+                (self.smart_llm_profile or self.llm_profile or resolve_llm_profile("smart") or resolve_llm_profile("resident"))
+                if tier == "smart"
+                else (self.llm_profile or resolve_llm_profile("resident"))
+            )
+            if base_prof is not None:
+                cache_key = (base_prof.base_url, sched_model, "smart" if tier == "smart" else "resident")
+                client = self._scheduled_client_cache.get(cache_key)
+                if client is None:
+                    dyn_prof = LLMProfile(
+                        base_url=base_prof.base_url,
+                        model=sched_model,
+                        api_key=base_prof.api_key,
+                        timeout_s=base_prof.timeout_s,
+                        temperature=base_prof.temperature,
+                        role="smart" if tier == "smart" else "resident",
+                    )
+                    client = OpenAICompatClient(dyn_prof)
+                    self._scheduled_client_cache[cache_key] = client
+                return client.chat
+
         if tier == "smart":
-            if self.smart_chat_fn is not None:
-                return self.smart_chat_fn
             prof = self.smart_llm_profile or resolve_llm_profile("smart")
             if prof is not None:
                 self.smart_llm_profile = prof
                 self.smart_chat_fn = OpenAICompatClient(prof).chat
                 return self.smart_chat_fn
-        if self.chat_fn is not None:
-            return self.chat_fn
         prof = self.llm_profile or resolve_llm_profile("resident")
         if prof is not None:
             self.llm_profile = prof
@@ -193,7 +300,52 @@ class WagtailBrain:
             return True
         if self.smart_llm_profile is not None:
             return True
+        if resolve_scheduled_model("smart") is not None:
+            return True
         return resolve_llm_profile("smart") is not None
+
+    def _review_unverified_mutation(
+        self,
+        user_text: str,
+        tool_trace: list[dict],
+        draft_reply: str,
+    ) -> tuple[bool, str]:
+        """Use the smart tier as a lightweight Reviewer when a resident draft claims a mutation with 0 write tools."""
+        if not self._has_independent_smart_tier():
+            return False, "回复声称已完成修改，但本轮未成功调用任何写工具。"
+        trace_summary = "\n".join(
+            f"- {t['name']}({str(t.get('arguments') or '')[:120]}) -> {str(t.get('preview') or '')[:120]}"
+            for t in tool_trace[-8:]
+        ) or "（本轮未调用任何工具）"
+        review_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "你是严格的事实复核官（Reviewer）。判断助手草稿是否存在“未真正执行写工具却声称已修改/已创建/已删除/已设置”的幻觉。\n"
+                    "只输出一行 JSON：{\"pass\": true/false, \"reason\": \"一句话原因\"}。\n"
+                    "若草稿声称完成了写操作，但工具轨迹里没有任何对应的成功写工具调用，必须输出 pass=false。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"【用户请求】\n{user_text}\n\n"
+                    f"【本轮实际工具轨迹】\n{trace_summary}\n\n"
+                    f"【助手草稿回复】\n{draft_reply}"
+                ),
+            },
+        ]
+        try:
+            resp = self._call_model(review_msgs, None, tier="smart")
+            raw = str(resp.get("content") or "").strip()
+            m = re.search(r"\{.*\}", raw, re.DOTALL)
+            if m:
+                parsed = json.loads(m.group(0))
+                if isinstance(parsed, dict) and isinstance(parsed.get("pass"), bool):
+                    return parsed["pass"], str(parsed.get("reason") or "").strip()
+        except Exception:
+            pass
+        return False, "Reviewer 复核未通过：草稿声称已完成写操作但未见对应写工具调用。"
 
     def investigate_ops_incident(
         self,
@@ -329,12 +481,14 @@ class WagtailBrain:
         schemas = registry.schemas()
         events = EventSink()
 
+        on_demand_ctx = self._load_on_demand_routine_context(eff_text)
         messages: list[dict] = [
             {
                 "role": "system",
                 "content": self._build_system_prompt(
                     state.get("summary") or "",
                     bound_tmux=state.get("bound_tmux"),
+                    on_demand_context=on_demand_ctx,
                 ),
             },
             *list(state.get("recent_turns") or []),
@@ -421,6 +575,59 @@ class WagtailBrain:
                     }
                 )
         all_pending = [*mm_tools.pending_approvals, *worker_tools.pending_approvals]
+        # 0ms deterministic mutation-hallucination guard -> Reviewer -> auto-escalate to smart tier
+        if (
+            eff_tier == "resident"
+            and not readonly_ops
+            and not all_pending
+            and final_text
+            and _claims_mutation(final_text)
+            and not _has_successful_write_tool(tool_trace)
+        ):
+            model_calls += 1 if self._has_independent_smart_tier() else 0
+            review_ok, review_reason = self._review_unverified_mutation(eff_text, tool_trace, final_text)
+            if not review_ok:
+                eff_tier = "smart"
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            f"[REVIEWER REJECTED] 上一轮草稿未通过事实复核：{review_reason or '未调用写工具却声称已完成修改'}。\n"
+                            "现在已升级到高阶模型接管：请基于已有只读结果立即真正调用所需的写工具完成用户请求，并在收到工具成功返回后再如实回复。"
+                        ),
+                    }
+                )
+                escalated_text = ""
+                for esc_step in range(4):
+                    esc_final = esc_step == 3
+                    esc_pending = bool(mm_tools.pending_approvals or worker_tools.pending_approvals)
+                    esc_schemas = None if (esc_pending or esc_final) else schemas
+                    model_calls += 1
+                    esc_msg = self._call_model(ctx.build(messages), esc_schemas, tier="smart")
+                    messages.append(esc_msg)
+                    self.sessions.append_raw_event(sid, "assistant", {"message": esc_msg, "tier": "smart", "escalated": True})
+                    esc_calls = esc_msg.get("tool_calls") or []
+                    if not esc_calls or esc_pending or esc_final:
+                        escalated_text = (esc_msg.get("content") or "").strip()
+                        break
+                    esc_scheduler = ToolScheduler(registry, events)
+                    esc_results = esc_scheduler.run(esc_calls)
+                    for call, res in zip(esc_calls, esc_results):
+                        fn = call.get("function") or {}
+                        tname = fn.get("name", "")
+                        targs = fn.get("arguments", "")
+                        tool_trace.append({"name": tname, "arguments": targs, "preview": res[:200]})
+                        tool_msg = {"role": "tool", "tool_call_id": call["id"], "content": res}
+                        messages.append(tool_msg)
+                        self.sessions.append_raw_event(
+                            sid,
+                            "tool",
+                            {"tool_call_id": call["id"], "name": tname, "arguments": targs, "content": res},
+                        )
+                if escalated_text:
+                    final_text = escalated_text
+                all_pending = [*mm_tools.pending_approvals, *worker_tools.pending_approvals]
+
         if not final_text and tool_trace and not all_pending:
             # Force one clean text-only synthesis pass with NO tool_calls in history so findings are never discarded.
             trace_lines = [

@@ -24,6 +24,11 @@ DAV = "{DAV:}"
 CALDAV = "{urn:ietf:params:xml:ns:caldav}"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_EVENTS_SHOWN = 50
+_CN_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _weekday_cn(value: date | datetime) -> str:
+    return _CN_WEEKDAYS[value.weekday()]
 
 DISCOVER = b"""<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
 <d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/></d:prop>
@@ -63,6 +68,7 @@ class CalendarEvent:
             "location": self.location,
             "start": (self.start.date() if self.all_day else self.start).isoformat(),
             "end": (self.end.date() if self.all_day else self.end).isoformat(),
+            "weekday": _weekday_cn(self.start),
             "all_day": self.all_day,
             "busy": self.busy,
             "reminders": list(self.reminders),
@@ -259,6 +265,7 @@ class CalendarTools:
         names, events = self._events(start, end, calendar)
         return {
             "timezone": self.tz.key, "start": start.isoformat(), "end": end.isoformat(),
+            "start_weekday": _weekday_cn(start),
             "calendars": names, "total": len(events),
             "events": [event.details() for event in events[:MAX_EVENTS_SHOWN]],
         }
@@ -298,7 +305,8 @@ class CalendarTools:
         if end - cursor >= minimum:
             slots.append({"start": cursor.isoformat(), "end": end.isoformat()})
         return {
-            "timezone": self.tz.key, "date": target.isoformat(), "calendars": names,
+            "timezone": self.tz.key, "date": target.isoformat(), "weekday": _weekday_cn(target),
+            "calendars": names,
             "start": start.isoformat(), "end": end.isoformat(), "free_slots": slots,
         }
 
