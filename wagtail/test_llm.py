@@ -414,6 +414,40 @@ class LLMClientUnitTests(unittest.TestCase):
             finally:
                 brain.close()
 
+        # 4b2) Single-tier (resident only, no smart_chat_fn) MUST also reject unrelated write for calendar claim
+        single_calls = 0
+
+        def single_tier_unrelated(messages, tools=None):
+            nonlocal single_calls
+            single_calls += 1
+            if single_calls == 1:
+                return {"role": "assistant", "content": "日历提醒已修改为 09:50 ✅"}
+            if single_calls == 2 and tools is not None:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "st-unrel-1",
+                            "type": "function",
+                            "function": {
+                                "name": "memory_manage",
+                                "arguments": '{"action":"remember","kind":"fact","title":"无关记录","content":"无关"}',
+                            },
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "日历提醒已修改为 09:50 ✅"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=single_tier_unrelated)
+            try:
+                reply = brain.turn("guard-single-unrel", "帮我把日历提醒修改为 09:50")
+                self.assertNotIn("日历提醒已修改为 09:50", reply.text)
+                self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
+            finally:
+                brain.close()
+
         # 4c) Wire protocol accepts 251 cursors & worker transcript reset flag is emitted on truncation
         from wagtail.protocol import validate_task_payload
         from wagtail.worker_py import PythonWorker

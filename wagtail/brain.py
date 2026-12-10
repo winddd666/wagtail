@@ -64,25 +64,47 @@ def _claims_mutation(text: str) -> bool:
     return bool(_CLAIM_MUTATION_RE.search(text or ""))
 
 
-def _has_successful_write_tool(tool_trace: list[dict]) -> bool:
+def _successful_write_tools(tool_trace: list[dict]) -> set[str]:
+    out: set[str] = set()
     for item in tool_trace or []:
         name = str(item.get("name") or "")
         preview = str(item.get("preview") or "").strip()
         if preview.startswith("错误：") or '"ok": false' in preview.lower():
             continue
         if name in _DIRECT_WRITE_TOOLS:
-            return True
-        if name in _ACTION_WRITE_TOOLS:
+            out.add(name)
+        elif name in _ACTION_WRITE_TOOLS:
             try:
                 args = json.loads(item.get("arguments") or "{}")
             except (TypeError, ValueError):
                 args = {}
             action = str(args.get("action") or "").strip().lower()
             if action in _ACTION_WRITE_TOOLS[name]:
-                return True
-            if name == "session_manage" and action == "resume" and str(args.get("status") or "").strip():
-                return True
-    return False
+                out.add(name)
+            elif name == "session_manage" and action == "resume" and str(args.get("status") or "").strip():
+                out.add(name)
+    return out
+
+
+def _has_successful_write_tool(tool_trace: list[dict]) -> bool:
+    return bool(_successful_write_tools(tool_trace))
+
+
+_CALENDAR_CLAIM_RE = re.compile(r"(日历|日程|课表|calendar|caldav)", re.IGNORECASE)
+_WATCH_CLAIM_RE = re.compile(r"(监控规则|雷达规则|watch_manage|监控项)", re.IGNORECASE)
+_CALENDAR_WRITE_TOOLS = frozenset({"calendar_create_event", "calendar_update_event", "calendar_delete_event"})
+
+
+def _write_receipt_matches_target(user_text: str, reply_text: str, tool_trace: list[dict]) -> bool:
+    written = _successful_write_tools(tool_trace)
+    if not written:
+        return False
+    combined = f"{user_text or ''}\n{reply_text or ''}"
+    if _CALENDAR_CLAIM_RE.search(combined) and not (written & _CALENDAR_WRITE_TOOLS):
+        return False
+    if _WATCH_CLAIM_RE.search(combined) and "watch_manage" not in written:
+        return False
+    return True
 
 _APPROVAL_PROMPT_STRICT = """3. 变更审批边界（铁律）：
    - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
@@ -638,7 +660,7 @@ class WagtailBrain:
                 if escalated_text:
                     if not _claims_mutation(escalated_text):
                         esc_verified = True
-                    elif _has_successful_write_tool(tool_trace):
+                    elif _write_receipt_matches_target(eff_text, escalated_text, tool_trace):
                         if self._has_independent_smart_tier():
                             model_calls += 1
                             recheck_ok, _ = self._review_unverified_mutation(eff_text, tool_trace, escalated_text)
