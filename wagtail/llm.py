@@ -13,10 +13,11 @@ from datetime import datetime
 import json
 import os
 import pathlib
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .core_state import resolve_deepseek_key
 
@@ -83,7 +84,12 @@ def resolve_scheduled_model(
         if override:
             cfg[key] = override
 
-    tz = ZoneInfo((tz_name or eff_env.get("WAGTAIL_LLM_SCHEDULE_TZ") or DEFAULT_SCHEDULE_TZ).strip())
+    tz_raw = (tz_name or eff_env.get("WAGTAIL_LLM_SCHEDULE_TZ") or DEFAULT_SCHEDULE_TZ).strip()
+    try:
+        tz = ZoneInfo(tz_raw)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        print(f"[wagtail.llm] invalid WAGTAIL_LLM_SCHEDULE_TZ={tz_raw!r}; falling back to static model", file=sys.stderr, flush=True)
+        return None
     cur = now.astimezone(tz) if (now is not None and now.tzinfo is not None) else (
         now.replace(tzinfo=tz) if now is not None else datetime.now(tz)
     )

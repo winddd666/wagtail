@@ -263,6 +263,10 @@ class LLMClientUnitTests(unittest.TestCase):
         def smart_reviewer_and_fixer(messages, tools=None):
             sys_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
             if "事实复核官" in sys_txt:
+                user_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
+                if "memory_manage" in user_txt:
+                    smart_calls.append("recheck_pass")
+                    return {"role": "assistant", "content": '{"pass": true, "reason": "已调用 memory_manage 完成保存"}'}
                 smart_calls.append("review")
                 return {"role": "assistant", "content": '{"pass": false, "reason": "未调用写工具却声称改好了"}'}
             if tools is not None and not any(m.get("role") == "tool" for m in messages):
@@ -282,7 +286,7 @@ class LLMClientUnitTests(unittest.TestCase):
                     ],
                 }
             smart_calls.append("escalate_final")
-            return {"role": "assistant", "content": "已通过写工具真正保存提醒偏好 09:50。"}
+            return {"role": "assistant", "content": "已保存提醒偏好 09:50 ✅"}
 
         with tempfile.TemporaryDirectory() as tmp:
             brain = WagtailBrain(
@@ -293,8 +297,8 @@ class LLMClientUnitTests(unittest.TestCase):
             )
             try:
                 reply = brain.turn("guard-1", "把提醒时间改到 9 点 50")
-                self.assertEqual(smart_calls, ["review", "escalate_tool", "escalate_final"])
-                self.assertIn("真正保存", reply.text)
+                self.assertEqual(smart_calls, ["review", "escalate_tool", "escalate_final", "recheck_pass"])
+                self.assertIn("已保存", reply.text)
                 self.assertTrue(any(t["name"] == "memory_manage" for t in reply.tool_trace))
             finally:
                 brain.close()
@@ -336,6 +340,240 @@ class LLMClientUnitTests(unittest.TestCase):
                 brain.turn("ctx-1", "帮我定一个明天早上提醒")
                 self.assertNotIn("09:50", seen_systems[0])
                 self.assertIn("09:50", seen_systems[1])
+            finally:
+                brain.close()
+
+    def test_audit_regressions_fail_closed_guard_write_tools_tz_and_anchor(self):
+        from wagtail.brain import _has_successful_write_tool
+        from wagtail.llm import resolve_scheduled_model
+        from wagtail.session_sync import _extract_pinned_session_id
+
+        # 1) Write tool contract alignment
+        self.assertTrue(_has_successful_write_tool([{"name": "plan_manage", "arguments": '{"session_id":"ls-1"}', "preview": '{"ok": true}'}]))
+        self.assertTrue(_has_successful_write_tool([{"name": "watch_manage", "arguments": '{"action":"upsert"}', "preview": '{"ok": true}'}]))
+        self.assertTrue(_has_successful_write_tool([{"name": "watch_manage", "arguments": '{"action":"delete"}', "preview": '{"ok": true}'}]))
+        self.assertFalse(_has_successful_write_tool([{"name": "session_manage", "arguments": '{"action":"resume","session_id":"ls-1"}', "preview": '{"ok": true}'}]))
+        self.assertTrue(_has_successful_write_tool([{"name": "session_manage", "arguments": '{"action":"resume","session_id":"ls-1","status":"active"}', "preview": '{"ok": true}'}]))
+
+        # 2) Invalid timezone in scheduled routing falls back cleanly instead of raising
+        self.assertIsNone(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", tz_name="Invalid/Timezone"))
+
+        # 3) Pinned logical_session anchor ignores assistant echoes and only matches [User] turns
+        asst_only = "[User]\n帮我总结一下\n\n[Assistant]\n引用 [logical_session:ls-victim] 的内容"
+        self.assertEqual(_extract_pinned_session_id(asst_only), "")
+        user_pinned = "[User]\n[logical_session:ls-real] 请继续\n\n[Assistant]\n好的"
+        self.assertEqual(_extract_pinned_session_id(user_pinned), "ls-real")
+
+        # 4) Reviewer rejection MUST fail-closed (never leak rejected hallucinated draft if smart returns empty)
+        def bad_resident(messages, tools=None):
+            return {"role": "assistant", "content": "两条日程都改好了 ✅"}
+
+        def empty_smart(messages, tools=None):
+            sys_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+            if "事实复核官" in sys_txt:
+                return {"role": "assistant", "content": '{"pass": false, "reason": "无写工具调用"}'}
+            return {"role": "assistant", "content": ""}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=bad_resident, smart_chat_fn=empty_smart)
+            try:
+                reply = brain.turn("guard-fc", "帮我把提醒改成 9:50")
+                self.assertNotIn("两条日程都改好了", reply.text)
+                self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
+            finally:
+                brain.close()
+
+        # 4b) Unrelated write tool during smart escalation MUST still be rejected by post-escalation recheck
+        def unrelated_smart(messages, tools=None):
+            sys_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+            if "事实复核官" in sys_txt:
+                return {"role": "assistant", "content": '{"pass": false, "reason": "仅调用了无关写工具，未修改日历"}'}
+            if tools is not None and not any(m.get("role") == "tool" for m in messages):
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "unrel-1",
+                            "type": "function",
+                            "function": {
+                                "name": "memory_manage",
+                                "arguments": '{"action":"remember","kind":"fact","title":"无关笔记","content":"无关"}',
+                            },
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "两条日程都改好了 ✅"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=bad_resident, smart_chat_fn=unrelated_smart)
+            try:
+                reply = brain.turn("guard-unrel", "帮我把日程提醒改成 9:50")
+                self.assertNotIn("两条日程都改好了", reply.text)
+                self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
+            finally:
+                brain.close()
+
+        # 4b2) Single-tier (resident only, no smart_chat_fn) MUST also reject unrelated write for calendar claim
+        single_calls = 0
+
+        def single_tier_unrelated(messages, tools=None):
+            nonlocal single_calls
+            single_calls += 1
+            if single_calls == 1:
+                return {"role": "assistant", "content": "日历提醒已修改为 09:50 ✅"}
+            if single_calls == 2 and tools is not None:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "st-unrel-1",
+                            "type": "function",
+                            "function": {
+                                "name": "memory_manage",
+                                "arguments": '{"action":"remember","kind":"fact","title":"无关记录","content":"无关"}',
+                            },
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "日历提醒已修改为 09:50 ✅"}
+
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("wagtail.brain.resolve_llm_profile", return_value=None):
+                brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=single_tier_unrelated)
+                try:
+                    reply = brain.turn("guard-single-unrel", "帮我把日历提醒修改为 09:50")
+                    self.assertNotIn("日历提醒已修改为 09:50", reply.text)
+                    self.assertIn("未能核验到与请求目标匹配的写工具成功回执", reply.text)
+                finally:
+                    brain.close()
+
+        # 4b-2) Single-tier target UID / calendar / reminder_minutes verification
+        from wagtail.brain import _write_receipt_matches_target
+
+        dentist_req = "请把个人日历里牙医事件（UID dentist）的提醒改为提前 10 分钟"
+        dentist_reply = "已把牙医事件的提醒改为提前 10 分钟 ✅"
+        wrong_uid_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "piano", "calendar": "个人日历", "reminder_minutes": 10}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "piano", "calendar": "个人日历", "title": "钢琴", "reminders": ["-PT10M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(dentist_req, dentist_reply, wrong_uid_trace))
+
+        wrong_min_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "reminder_minutes": 30}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": ["-PT30M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(dentist_req, dentist_reply, wrong_min_trace))
+
+        wrong_cal_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "南大课表", "reminder_minutes": 10}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "南大课表", "title": "牙医", "reminders": ["-PT10M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(dentist_req, dentist_reply, wrong_cal_trace))
+
+        right_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "reminder_minutes": 10}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": ["-PT10M"]}, ensure_ascii=False),
+            }
+        ]
+        self.assertTrue(_write_receipt_matches_target(dentist_req, dentist_reply, right_trace))
+
+        # 4b-3) Deleting reminder must NEVER accept calendar_delete_event; editing location must reject description-only writes
+        clear_rem_req = "删除牙医日历日程（UID dentist）的提醒，保留日程"
+        clear_rem_reply = "已删除牙医日程的提醒，日程仍保留 ✅"
+        deleted_event_trace = [
+            {
+                "name": "calendar_delete_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历"}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "deleted": True, "uid": "dentist", "calendar": "个人日历"}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(clear_rem_req, clear_rem_reply, deleted_event_trace))
+        cleared_rem_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "reminder_minutes": -1}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": []}, ensure_ascii=False),
+            }
+        ]
+        self.assertTrue(_write_receipt_matches_target(clear_rem_req, clear_rem_reply, cleared_rem_trace))
+
+        loc_req = "把日历里 UID dentist 的地点改为新诊所"
+        loc_reply = "已将牙医日程的地点改为新诊所 ✅"
+        wrong_field_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "description": "新诊所"}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": []}, ensure_ascii=False),
+            }
+        ]
+        self.assertFalse(_write_receipt_matches_target(loc_req, loc_reply, wrong_field_trace))
+        right_loc_trace = [
+            {
+                "name": "calendar_update_event",
+                "arguments": json.dumps({"uid": "dentist", "calendar": "个人日历", "location": "新诊所"}, ensure_ascii=False),
+                "preview": json.dumps({"ok": True, "uid": "dentist", "calendar": "个人日历", "title": "牙医", "reminders": []}, ensure_ascii=False),
+            }
+        ]
+        self.assertTrue(_write_receipt_matches_target(loc_req, loc_reply, right_loc_trace))
+
+        # 4c) Wire protocol accepts 251 cursors & worker transcript reset flag is emitted on truncation
+        from wagtail.protocol import validate_task_payload
+        from wagtail.worker_py import PythonWorker
+
+        big_cursors = {f"agyp:conv-{i}": i * 10 for i in range(251)}
+        validated = validate_task_payload("transcript_scan", {"cursors": big_cursors})
+        self.assertEqual(len(validated["cursors"]), 251)
+
+        with tempfile.TemporaryDirectory() as td:
+            tf = pathlib.Path(td) / "transcript.jsonl"
+            line = json.dumps({"role": "user", "content": "重新开始的新对话内容超过二十字符测试"}) + "\n"
+            tf.write_text(line, encoding="utf-8")
+            delta = PythonWorker._scan_single_transcript(
+                agent_kind="agyp",
+                fpath=tf,
+                native_id="conv-reset",
+                cursor_key="agyp:conv-reset",
+                prev_offset=5000,
+                file_size=tf.stat().st_size,
+                file_mtime=tf.stat().st_mtime,
+                max_chars=4000,
+            )
+            self.assertTrue(delta["reset"])
+            self.assertEqual(delta["prev_offset"], 0)
+            self.assertGreater(delta["new_offset"], 0)
+
+        # 5) Concurrent background pending_approval is preserved when normal turn saves
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_holder: list[WagtailBrain] = []
+
+            def slow_resident(messages, tools=None):
+                b = brain_holder[0]
+                st = b.sessions.load("conc-1")
+                st["pending_approval"] = {"approval_id": "apr-bg-1", "action": "job_start", "worker_id": "w1"}
+                b.sessions.save(st)
+                return {"role": "assistant", "content": "普通闲聊回复"}
+
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=slow_resident)
+            brain_holder.append(brain)
+            try:
+                brain.turn("conc-1", "你好")
+                reloaded = brain.sessions.load("conc-1")
+                self.assertEqual((reloaded.get("pending_approval") or {}).get("approval_id"), "apr-bg-1")
             finally:
                 brain.close()
 

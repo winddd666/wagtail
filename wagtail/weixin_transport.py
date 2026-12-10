@@ -1171,7 +1171,25 @@ class WeixinTransport:
 
                 target = (to_uid or self.default_to or "").strip()
                 if not target or not self.is_allowed(target):
-                    break
+                    # Quarantine undeliverable/disallowed recipient item instead of blocking valid items behind it
+                    failed_dir = outbox / ".failed"
+                    failed_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.chmod(failed_dir, 0o700)
+                    except OSError:
+                        pass
+                    quarantined = {
+                        "to": to_uid or "",
+                        "text": "\n\n".join(bubbles),
+                        "bubbles": bubbles,
+                        "failures": int(obj.get("failures") or 0) + 1,
+                        "last_error": "recipient_not_allowed",
+                        "created_at": obj.get("created_at", time.time()),
+                    }
+                    dest = failed_dir / (p.name if p.suffix.lower() == ".json" else f"{p.stem}.json")
+                    _atomic_write_json(dest, quarantined, mode=0o600)
+                    p.unlink(missing_ok=True)
+                    continue
                 if self.state.push_count_today() >= self.push_budget:
                     break
                 ctx_tok = self.state.get_context(target, max_age_s=self.context_ttl_s, now_ts=now_ts)

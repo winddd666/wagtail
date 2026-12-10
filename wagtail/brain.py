@@ -46,8 +46,7 @@ _DIRECT_WRITE_TOOLS = frozenset({
     "calendar_create_event",
     "calendar_update_event",
     "calendar_delete_event",
-    "propose_remote_action",
-    "propose_tmux_action",
+    "plan_manage",
     "run_remote_task",
     "cancel_remote_job",
     "worker_dispatch",
@@ -56,9 +55,8 @@ _DIRECT_WRITE_TOOLS = frozenset({
 })
 _ACTION_WRITE_TOOLS: dict[str, frozenset[str]] = {
     "memory_manage": frozenset({"remember", "forget", "upsert_project"}),
-    "plan_manage": frozenset({"update", "checkpoint", "add_action", "complete_action", "create"}),
     "session_manage": frozenset({"create", "fork", "pause", "close", "archive", "sync"}),
-    "watch_manage": frozenset({"add", "update", "remove", "pause", "resume"}),
+    "watch_manage": frozenset({"upsert", "enable", "disable", "delete"}),
 }
 
 
@@ -66,23 +64,206 @@ def _claims_mutation(text: str) -> bool:
     return bool(_CLAIM_MUTATION_RE.search(text or ""))
 
 
-def _has_successful_write_tool(tool_trace: list[dict]) -> bool:
+def _successful_write_records(tool_trace: list[dict]) -> list[dict]:
+    records: list[dict] = []
     for item in tool_trace or []:
         name = str(item.get("name") or "")
         preview = str(item.get("preview") or "").strip()
         if preview.startswith("错误：") or '"ok": false' in preview.lower():
             continue
-        if name in _DIRECT_WRITE_TOOLS:
-            return True
-        if name in _ACTION_WRITE_TOOLS:
-            try:
-                args = json.loads(item.get("arguments") or "{}")
-            except (TypeError, ValueError):
+        try:
+            args = json.loads(item.get("arguments") or "{}")
+            if not isinstance(args, dict):
                 args = {}
+        except (TypeError, ValueError):
+            args = {}
+        try:
+            parsed_res = json.loads(preview)
+            result = parsed_res if isinstance(parsed_res, dict) else {}
+        except (TypeError, ValueError):
+            result = {}
+        is_write = False
+        if name in _DIRECT_WRITE_TOOLS:
+            is_write = True
+        elif name in _ACTION_WRITE_TOOLS:
             action = str(args.get("action") or "").strip().lower()
             if action in _ACTION_WRITE_TOOLS[name]:
-                return True
+                is_write = True
+            elif name == "session_manage" and action == "resume" and str(args.get("status") or "").strip():
+                is_write = True
+        if is_write:
+            records.append({"name": name, "args": args, "result": result, "preview": preview})
+    return records
+
+
+def _successful_write_tools(tool_trace: list[dict]) -> set[str]:
+    return {rec["name"] for rec in _successful_write_records(tool_trace)}
+
+
+def _has_successful_write_tool(tool_trace: list[dict]) -> bool:
+    return bool(_successful_write_records(tool_trace))
+
+
+_CALENDAR_CLAIM_RE = re.compile(r"(日历|日程|课表|calendar|caldav)", re.IGNORECASE)
+_WATCH_CLAIM_RE = re.compile(r"(监控规则|雷达规则|watch_manage|监控项)", re.IGNORECASE)
+_CALENDAR_WRITE_TOOLS = frozenset({"calendar_create_event", "calendar_update_event", "calendar_delete_event"})
+_CAL_UID_RE = re.compile(r"(?:\buid\b)\s*(?:[:=：]|为|是)?\s*['\"`]?([A-Za-z0-9][A-Za-z0-9_.@:-]*)", re.IGNORECASE)
+_CAL_NAME_RE = re.compile(r"(?:calendar|日历)\s*(?:[:=：]|为|是)\s*['\"`]?([^\s,，。;；)）'\"`]+)", re.IGNORECASE)
+_CAL_REMINDER_MIN_RE = re.compile(r"(?:提前|提醒[^\d]{0,8}|-PT)(\d+)\s*(?:分钟|分|min|m\b)", re.IGNORECASE)
+
+
+def _text_overlaps_title(user_text: str, title: str) -> bool:
+    low_user = (user_text or "").lower()
+    low_title = (title or "").strip().lower()
+    if not low_title:
+        return False
+    if low_title in low_user:
+        return True
+    # Match any 2+ char contiguous CJK/alphanumeric token from title
+    for tok in re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{2,}", low_title):
+        if tok in low_user:
+            return True
+        if len(tok) >= 3:
+            for i in range(len(tok) - 1):
+                if tok[i : i + 2] in low_user:
+                    return True
     return False
+
+
+def _calendar_receipt_matches(user_text: str, reply_text: str, records: list[dict]) -> bool:
+    cal_recs = [r for r in records if r["name"] in _CALENDAR_WRITE_TOOLS]
+    if not cal_recs:
+        return False
+    utext = user_text or ""
+    rtext = reply_text or ""
+    combined = f"{utext}\n{rtext}"
+    wants_clear_rem = bool(
+        re.search(r"(清除提醒|取消提醒|去掉提醒|关闭提醒|不要提醒|(?:删除|删掉|移除).{0,24}(?:提醒|闹钟))", utext)
+    )
+    wants_keep_event = bool(re.search(r"(保留(?:日程|事件|日历)|不删(?:日程|事件)|不要删(?:日程|事件))", utext))
+    wants_delete = (
+        not wants_clear_rem
+        and not wants_keep_event
+        and bool(re.search(r"(删除|删掉|移除|取消.{0,6}(?:日程|事件|日历)|\bdelete\b)", utext, re.IGNORECASE))
+    )
+    wants_update = (
+        wants_clear_rem
+        or wants_keep_event
+        or bool(
+            re.search(
+                r"(修改|改成|改为|调整|更新|改到|提前|推迟|延后|取消提醒|删除提醒|清除提醒|\bupdate\b)",
+                utext,
+                re.IGNORECASE,
+            )
+        )
+    )
+    wants_create = bool(re.search(r"(新建|创建|添加|加一个|新增|\bcreate\b)", utext, re.IGNORECASE))
+
+    if wants_clear_rem or wants_keep_event:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_update_event"]
+    elif wants_delete and not wants_update and not wants_create:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_delete_event"]
+    elif wants_update and not wants_create and not wants_delete:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_update_event"]
+    elif wants_create and not wants_update and not wants_delete:
+        cal_recs = [r for r in cal_recs if r["name"] == "calendar_create_event"]
+    else:
+        return False
+    if not cal_recs:
+        return False
+
+    explicit_uids = {u.lower() for u in _CAL_UID_RE.findall(utext)}
+    explicit_cals = {c.lower() for c in _CAL_NAME_RE.findall(utext)}
+    for known_cal in ("个人日历", "南大课表"):
+        if known_cal in utext:
+            explicit_cals.add(known_cal.lower())
+    rem_mins = _CAL_REMINDER_MIN_RE.findall(utext)
+    target_rem_min = int(rem_mins[-1]) if rem_mins else None
+
+    required_fields: set[str] = set()
+    if re.search(r"(地点|位置|教室|地址|房间|\blocation\b)", combined, re.IGNORECASE):
+        required_fields.add("location")
+    if re.search(r"(标题|名称|主题|改名|重命名|\btitle\b|\bsummary\b)", combined, re.IGNORECASE):
+        required_fields.add("title")
+    if re.search(r"(备注|说明|描述|详情|\bnotes?\b|\bdescription\b)", combined, re.IGNORECASE):
+        required_fields.add("description")
+    if re.search(r"(改到.{0,6}\d|时间|推迟|延后|提前到|开始时间|结束时间|\bstart\b|\bend\b|\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2})", combined, re.IGNORECASE):
+        required_fields.add("time")
+    if re.search(r"(全天|\ball_day\b)", combined, re.IGNORECASE):
+        required_fields.add("all_day")
+    if wants_clear_rem or target_rem_min is not None or re.search(r"(提醒|闹钟|\breminder\b|\bvalarm\b)", combined, re.IGNORECASE):
+        required_fields.add("reminder_minutes")
+
+    utext_low = utext.lower()
+    for rec in cal_recs:
+        args = rec["args"]
+        res = rec["result"]
+        rec_uid = str(res.get("uid") or args.get("uid") or "").strip()
+        rec_cal = str(res.get("calendar") or args.get("calendar") or "个人日历").strip()
+        rec_title = str(res.get("title") or args.get("title") or "").strip()
+
+        if explicit_uids:
+            if not rec_uid or rec_uid.lower() not in explicit_uids:
+                continue
+        elif rec["name"] in ("calendar_update_event", "calendar_delete_event"):
+            uid_hit = bool(rec_uid and rec_uid.lower() in utext_low)
+            title_hit = _text_overlaps_title(utext, rec_title)
+            if (rec_uid or rec_title) and not (uid_hit or title_hit):
+                continue
+
+        if explicit_cals and rec_cal.lower() not in explicit_cals:
+            continue
+
+        if rec["name"] == "calendar_update_event":
+            if not required_fields:
+                continue
+            field_mismatch = False
+            for fkey in ("location", "title", "description"):
+                if fkey in required_fields:
+                    val = args.get(fkey)
+                    if val is None:
+                        field_mismatch = True
+                        break
+                    val_s = str(val).strip().lower()
+                    if val_s and val_s not in utext_low:
+                        field_mismatch = True
+                        break
+            if field_mismatch:
+                continue
+            if "time" in required_fields and args.get("start") is None and args.get("end") is None:
+                continue
+            if "all_day" in required_fields and args.get("all_day") is None:
+                continue
+            if "reminder_minutes" in required_fields:
+                if args.get("reminder_minutes") is None:
+                    continue
+                if wants_clear_rem:
+                    res_rems = res.get("reminders")
+                    if args.get("reminder_minutes") != -1 or (res_rems is not None and res_rems != []):
+                        continue
+                elif target_rem_min is not None:
+                    res_rems = [str(x).upper() for x in (res.get("reminders") or [])]
+                    expected_triggers = {f"-PT{target_rem_min}M"}
+                    if target_rem_min == 0:
+                        expected_triggers.add("PT0M")
+                    if args.get("reminder_minutes") != target_rem_min or (res_rems and not (expected_triggers & set(res_rems))):
+                        continue
+
+        return True
+    return False
+
+
+def _write_receipt_matches_target(user_text: str, reply_text: str, tool_trace: list[dict]) -> bool:
+    records = _successful_write_records(tool_trace)
+    if not records:
+        return False
+    written = {r["name"] for r in records}
+    combined = f"{user_text or ''}\n{reply_text or ''}"
+    if _CALENDAR_CLAIM_RE.search(combined) and not _calendar_receipt_matches(user_text, reply_text, records):
+        return False
+    if _WATCH_CLAIM_RE.search(combined) and "watch_manage" not in written:
+        return False
+    return True
 
 _APPROVAL_PROMPT_STRICT = """3. 变更审批边界（铁律）：
    - 任何启动或取消远程任务（`job_start` / `job_cancel`）都只能调用 `propose_remote_action` 提交待确认申请，绝不会立即执行。
@@ -224,6 +405,10 @@ class WagtailBrain:
         if tier != "smart" and self.chat_fn is not None:
             return self.chat_fn
 
+        # Respect injected resident chat_fn when no independent smart tier is explicitly configured
+        if tier == "smart" and self.chat_fn is not None and not self._has_independent_smart_tier():
+            return self.chat_fn
+
         sched_model = resolve_scheduled_model("smart" if tier == "smart" else "resident")
         if sched_model:
             base_prof = (
@@ -253,6 +438,8 @@ class WagtailBrain:
                 self.smart_llm_profile = prof
                 self.smart_chat_fn = OpenAICompatClient(prof).chat
                 return self.smart_chat_fn
+            if self.chat_fn is not None:
+                return self.chat_fn
         prof = self.llm_profile or resolve_llm_profile("resident")
         if prof is not None:
             self.llm_profile = prof
@@ -321,9 +508,10 @@ class WagtailBrain:
             {
                 "role": "system",
                 "content": (
-                    "你是严格的事实复核官（Reviewer）。判断助手草稿是否存在“未真正执行写工具却声称已修改/已创建/已删除/已设置”的幻觉。\n"
+                    "你是严格的事实复核官（Reviewer）。判断助手草稿是否存在“未真正执行对应写工具却声称已修改/已创建/已删除/已设置”的幻觉。\n"
                     "只输出一行 JSON：{\"pass\": true/false, \"reason\": \"一句话原因\"}。\n"
-                    "若草稿声称完成了写操作，但工具轨迹里没有任何对应的成功写工具调用，必须输出 pass=false。"
+                    "硬性核验规则：必须核对工具轨迹里实际调用的具体工具名和参数是否与草稿声称完成的操作目标一致；"
+                    "若草稿声称修改了日历/日程但轨迹里只有无关写工具（如 plan_manage）或待审批提案（propose_*），必须输出 pass=false。"
                 ),
             },
             {
@@ -587,6 +775,8 @@ class WagtailBrain:
             model_calls += 1 if self._has_independent_smart_tier() else 0
             review_ok, review_reason = self._review_unverified_mutation(eff_text, tool_trace, final_text)
             if not review_ok:
+                # Immediately discard the rejected hallucinated draft so fail-open can never leak it
+                final_text = ""
                 eff_tier = "smart"
                 messages.append(
                     {
@@ -624,9 +814,25 @@ class WagtailBrain:
                             "tool",
                             {"tool_call_id": call["id"], "name": tname, "arguments": targs, "content": res},
                         )
-                if escalated_text:
-                    final_text = escalated_text
                 all_pending = [*mm_tools.pending_approvals, *worker_tools.pending_approvals]
+                esc_verified = False
+                if escalated_text:
+                    if not _claims_mutation(escalated_text):
+                        esc_verified = True
+                    elif _write_receipt_matches_target(eff_text, escalated_text, tool_trace):
+                        if self._has_independent_smart_tier():
+                            model_calls += 1
+                            recheck_ok, _ = self._review_unverified_mutation(eff_text, tool_trace, escalated_text)
+                            esc_verified = recheck_ok
+                        else:
+                            esc_verified = True
+                if esc_verified:
+                    final_text = escalated_text
+                else:
+                    final_text = (
+                        "⚠️ 本轮未能核验到与请求目标匹配的写工具成功回执（复核未通过），并未确认修改落盘；"
+                        "请核实参数后重试。"
+                    )
 
         if not final_text and tool_trace and not all_pending:
             # Force one clean text-only synthesis pass with NO tool_calls in history so findings are never discarded.
@@ -683,6 +889,14 @@ class WagtailBrain:
         if pending is not None:
             state["pending_approval"] = pending
             self.sessions.append_raw_event(sid, "approval.pending", {"approval": pending})
+        else:
+            # Preserve any background pending_approval written concurrently while LLM was running
+            try:
+                latest_state = self.sessions.load(sid)
+                if isinstance(latest_state, dict) and latest_state.get("pending_approval") and not state.get("pending_approval"):
+                    state["pending_approval"] = latest_state["pending_approval"]
+            except Exception:
+                pass
 
         state["recent_turns"].append({"role": "user", "content": user_text})
         state["recent_turns"].append({"role": "assistant", "content": final_text})

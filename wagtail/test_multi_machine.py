@@ -92,15 +92,18 @@ class SecurityAndApprovalTests(unittest.TestCase):
         code, _ = _http_req("GET", f"{self.server.base_url}/api/v1/workers", token="wrong")
         self.assertEqual(code, 401)
 
-        # Oversized body -> 413
-        code, _ = _http_req(
-            "POST",
-            f"{self.server.base_url}/api/v1/worker/register",
-            token=self.w_token,
-            payload=b"x" * (MAX_BODY_BYTES + 10),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(code, 413)
+        # Oversized body -> 413 (or immediate server disconnect BrokenPipe/ConnectionReset on Python 3.14)
+        try:
+            code, _ = _http_req(
+                "POST",
+                f"{self.server.base_url}/api/v1/worker/register",
+                token=self.w_token,
+                payload=b"x" * (MAX_BODY_BYTES + 10),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(code, 413)
+        except urllib.error.URLError as exc:
+            self.assertIsInstance(exc.reason, (BrokenPipeError, ConnectionResetError))
 
         # Revoke worker -> 401
         self.assertTrue(self.state.revoke_worker("edge-1"))

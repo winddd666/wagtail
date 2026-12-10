@@ -7,10 +7,12 @@ Type=simple
 WorkingDirectory=%h/projects/wagtail
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/python3 -m wagtail.worker_py \
-  --hub-url https://hub.example.com \
-  --machine-id my-workstation \
+  --server https://hub.example.com \
+  --worker-id my-workstation \
+  --tier tier1 \
   --token-file %h/.config/wagtail/worker.token \
-  --roots %h/projects
+  --ca-cert %h/.config/wagtail/ca.crt \
+  --config %h/.config/wagtail/worker-config.json
 Restart=always
 RestartSec=5
 

@@ -1489,6 +1489,7 @@ class PythonWorker:
         max_chars: int,
     ) -> dict:
         cwd = ""
+        was_reset = prev_offset > file_size
         eff_prev = prev_offset if 0 <= prev_offset <= file_size else 0
         is_cold_start = eff_prev == 0
         start_offset = eff_prev
@@ -1670,6 +1671,7 @@ class PythonWorker:
             "detected_repos": detected_repos,
             "prev_offset": eff_prev,
             "new_offset": batch_end_offset,
+            "reset": was_reset,
             "has_more": has_more,
             "file_mtime": round(file_mtime, 3),
             "user_turn_count": user_turns,

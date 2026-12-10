@@ -12,6 +12,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 PROTOCOL_VERSION = "v1"
 MAX_BODY_BYTES = 1024 * 1024
+MAX_TRANSCRIPT_CURSORS = 2000
 DEFAULT_RING_BYTES = 256 * 1024
 DEFAULT_POLL_TIMEOUT_S = 25
 APPROVAL_TTL_S = 1800
@@ -333,8 +334,8 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         cursors = clean.get("cursors", {})
         if cursors is None:
             cursors = {}
-        if not isinstance(cursors, dict) or len(cursors) > 250:
-            raise ValueError("transcript_scan cursors must be a JSON object with <= 250 entries")
+        if not isinstance(cursors, dict) or len(cursors) > MAX_TRANSCRIPT_CURSORS:
+            raise ValueError(f"transcript_scan cursors must be a JSON object with <= {MAX_TRANSCRIPT_CURSORS} entries")
         clean_cursors: dict[str, int] = {}
         for k, v in cursors.items():
             if not isinstance(k, str) or not k.strip() or len(k) > 200 or "\x00" in k:
