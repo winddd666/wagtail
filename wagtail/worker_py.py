@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
@@ -631,6 +632,9 @@ class PythonWorker:
         self._tmux_lock = threading.Lock()
         self._rings: dict[str, RingBuffer] = {}
         self._file_pos: dict[str, int] = {}
+        self._seen_tasks_lock = threading.Lock()
+        self._inflight_tasks: dict[str, threading.Event] = {}
+        self._completed_tasks: collections.OrderedDict[str, tuple[bool, object, str]] = collections.OrderedDict()
 
     @property
     def active_server_url(self) -> str:
@@ -1983,7 +1987,40 @@ class PythonWorker:
             raise RuntimeError(f"register failed status={status}: {data}")
 
     def _run_and_report(self, task: dict, *, client: PersistentHTTPClient | None = None) -> None:
-        ok, res, err = self.execute_task(task)
+        tid = str(task.get("task_id") or "")
+        cached: tuple[bool, object, str] | None = None
+        wait_ev: threading.Event | None = None
+        if tid:
+            with self._seen_tasks_lock:
+                if tid in self._completed_tasks:
+                    cached = self._completed_tasks[tid]
+                    self._completed_tasks.move_to_end(tid)
+                elif tid in self._inflight_tasks:
+                    wait_ev = self._inflight_tasks[tid]
+                else:
+                    self._inflight_tasks[tid] = threading.Event()
+        if wait_ev is not None:
+            wait_ev.wait(timeout=30.0)
+            with self._seen_tasks_lock:
+                cached = self._completed_tasks.get(tid)
+            if cached is None:
+                return
+        if cached is not None:
+            ok, res, err = cached
+        else:
+            ok, res, err = False, None, "unexpected task failure"
+            try:
+                ok, res, err = self.execute_task(task)
+            finally:
+                if tid:
+                    with self._seen_tasks_lock:
+                        self._completed_tasks[tid] = (ok, res, err)
+                        self._completed_tasks.move_to_end(tid)
+                        while len(self._completed_tasks) > 256:
+                            self._completed_tasks.popitem(last=False)
+                        ev = self._inflight_tasks.pop(tid, None)
+                        if ev is not None:
+                            ev.set()
         target_client = client or self._result_clients[self._hub_index]
         payload = {
             "task_id": task["task_id"],
@@ -1993,7 +2030,7 @@ class PythonWorker:
             "metrics": read_host_metrics(include_gpu=False),
         }
         last_exc: Exception | None = None
-        for delay_s in (0.0, 0.25, 0.75):
+        for delay_s in (0.0, 0.5, 1.5, 3.0, 5.0):
             if delay_s > 0:
                 time.sleep(delay_s)
             try:
@@ -2031,13 +2068,48 @@ class PythonWorker:
                 self._run_and_report(task, client=self.client)
         return len(tasks)
 
-    def run_forever(self, stop_event: threading.Event | None = None) -> None:
+    def _maybe_failback_to_primary(self) -> bool:
+        """When connected to a standby Hub (hub_index > 0), probe Hub 0 and fail back if healthy."""
+        if self._hub_index == 0 or len(self._clients) <= 1:
+            return False
+        primary_client = self._result_clients[0]
+        try:
+            payload = {
+                "tier": self.tier,
+                "policy_mode": self.policy_mode,
+                "role": self.role,
+                "capabilities": [],
+                "named_tasks": sorted(self.named_tasks),
+                "metrics": read_host_metrics(include_gpu=False),
+                "active_jobs": self._active_job_summaries(),
+            }
+            status, _ = primary_client.post_json("/api/v1/worker/register", payload, token=self.token)
+            if status == 200:
+                self._clients[self._hub_index].close()
+                self._hub_index = 0
+                return True
+        except Exception:
+            primary_client.close()
+        return False
+
+    def run_forever(self, stop_event: threading.Event | None = None, *, primary_probe_interval_s: float = 60.0) -> None:
         stop = stop_event or threading.Event()
         backoff = 0.5
         registered = False
         fail_streak = 0
+        last_primary_probe = time.monotonic()
         try:
             while not stop.is_set():
+                if (
+                    self._hub_index > 0
+                    and len(self._clients) > 1
+                    and (time.monotonic() - last_primary_probe) >= primary_probe_interval_s
+                ):
+                    last_primary_probe = time.monotonic()
+                    if self._maybe_failback_to_primary():
+                        registered = False
+                        backoff = 0.5
+                        fail_streak = 0
                 try:
                     if not registered:
                         self.register()
@@ -2052,6 +2124,8 @@ class PythonWorker:
                     fail_streak += 1
                     if len(self._clients) > 1:
                         self._rotate_hub()
+                        if self._hub_index > 0:
+                            last_primary_probe = time.monotonic()
                         if fail_streak < len(self._clients):
                             continue
                     if stop.wait(backoff):

@@ -397,8 +397,36 @@ fn main() {
     let mut registered = false;
     let mut fail_streak: usize = 0;
     let mut backoff_ms = 500u64;
+    let mut last_primary_probe = std::time::Instant::now();
+    let mut seen_tasks: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(256);
 
     loop {
+        if hub_idx > 0
+            && server_urls.len() > 1
+            && last_primary_probe.elapsed() >= Duration::from_secs(60)
+        {
+            last_primary_probe = std::time::Instant::now();
+            let probe_body = json!({
+                "worker_id": cli.worker_id,
+                "tier": "tier0",
+                "policy_mode": cfg.policy_mode,
+                "capabilities": caps,
+                "named_tasks": named_list,
+                "metrics": read_host_metrics(),
+                "active_jobs": store.active_summaries(),
+            });
+            if let Ok((200, _)) = post_json(
+                &agent,
+                &format!("{}/api/v1/worker/register", &server_urls[0]),
+                &token,
+                &probe_body,
+            ) {
+                hub_idx = 0;
+                registered = true;
+                fail_streak = 0;
+                backoff_ms = 500;
+            }
+        }
         let base_url = &server_urls[hub_idx];
         if !registered {
             let reg_body = json!({
@@ -447,6 +475,15 @@ fn main() {
                 if let Some(tasks) = val.get("tasks").and_then(|t| t.as_array()) {
                     for task in tasks {
                         let tid = task.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !tid.is_empty() && seen_tasks.iter().any(|s| s == tid) {
+                            continue;
+                        }
+                        if !tid.is_empty() {
+                            if seen_tasks.len() >= 256 {
+                                seen_tasks.pop_front();
+                            }
+                            seen_tasks.push_back(tid.to_string());
+                        }
                         let (ok, data, err) = execute_task(task, &cfg, &mut store);
                         let res_body = json!({
                             "task_id": tid,
@@ -455,7 +492,15 @@ fn main() {
                             "error": err,
                             "metrics": read_host_metrics(),
                         });
-                        let _ = post_json(&agent, &format!("{base_url}/api/v1/worker/result"), &token, &res_body);
+                        for delay_ms in [0u64, 500, 1500, 3000, 5000] {
+                            if delay_ms > 0 {
+                                thread::sleep(Duration::from_millis(delay_ms));
+                            }
+                            match post_json(&agent, &format!("{base_url}/api/v1/worker/result"), &token, &res_body) {
+                                Ok((200, _)) | Ok((404, _)) | Ok((401, _)) => break,
+                                _ => continue,
+                            }
+                        }
                     }
                 }
             }
@@ -468,6 +513,9 @@ fn main() {
                 fail_streak += 1;
                 if server_urls.len() > 1 {
                     hub_idx = (hub_idx + 1) % server_urls.len();
+                    if hub_idx > 0 {
+                        last_primary_probe = std::time::Instant::now();
+                    }
                     if fail_streak < server_urls.len() {
                         continue;
                     }

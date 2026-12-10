@@ -360,6 +360,25 @@ class CoreStateUnitTests(unittest.TestCase):
         self.assertEqual(reloaded_parent["title"], "主线开发")
         self.assertEqual(reloaded_parent["summary_md"], "Layer-2 当前代码进度")
 
+    def test_cross_connection_sql_optimistic_lock_prevents_silent_overwrite(self):
+        self.store.upsert_project("wagtail", name="Wagtail")
+        self.store.create_session(session_id="ls-race", project_slug="wagtail", title="并发锁测试")
+        # Open a second independent SQLite connection to the same DB file
+        store2 = WagtailCoreStore(self.tmp.name)
+        try:
+            s1 = self.store.get_session("ls-race")
+            s2 = store2.get_session("ls-race")
+            self.assertEqual(s1["version"], 1)
+            self.assertEqual(s2["version"], 1)
+
+            updated1 = self.store.update_session("ls-race", current_phase="conn1", expected_version=1)
+            self.assertEqual(updated1["version"], 2)
+            with self.assertRaises(ConflictError):
+                store2.update_session("ls-race", current_phase="conn2", expected_version=1)
+            self.assertEqual(store2.get_session("ls-race")["current_phase"], "conn1")
+        finally:
+            store2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

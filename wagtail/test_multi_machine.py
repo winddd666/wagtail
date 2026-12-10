@@ -709,6 +709,136 @@ class TlsAcceptIsolationTests(unittest.TestCase):
         )
         self.assertIsNone(_resolve_http_proxy("https", "198.51.100.10", proxy_url="socks5://127.0.0.1:7897"))
 
+    def test_approvals_persist_across_restart_and_requeue_dispatched(self):
+        with tempfile.TemporaryDirectory() as td:
+            cp1 = ControlPlaneState(state_dir=td)
+            tok = cp1.enroll_worker("edge-persist")
+            cp1.register_worker("edge-persist", {"tier": "tier1", "policy_mode": "named_tasks", "named_tasks": ["echo_ok"]})
+            code, resp = cp1.request_task("edge-persist", "job_start", {"task_name": "echo_ok"}, require_approval=True)
+            self.assertEqual(code, 202)
+            aid = resp["approval_id"]
+
+            # Simulate Hub restart from the same state_dir BEFORE approval
+            cp2 = ControlPlaneState(state_dir=td)
+            self.assertIn(aid, cp2.approvals)
+            code2, approved = cp2.approve(aid)
+            self.assertEqual(code2, 201)
+            tid = approved["task_id"]
+
+            # Simulate Hub restart AFTER approval but BEFORE worker polls -> task must recover into queue
+            cp3 = ControlPlaneState(state_dir=td)
+            recovered = cp3.get_task(tid)
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered["status"], "queued")
+
+            # Simulate HTTP handler poll path where headers flush OK (write #1) and body write fails (write #2 -> BrokenPipeError)
+            import io
+            from wagtail.control_plane import _ControlPlaneHandler
+
+            class _FailingBodyWfile:
+                def __init__(self):
+                    self.writes = 0
+                def write(self, data):
+                    self.writes += 1
+                    if self.writes >= 2:
+                        raise BrokenPipeError("peer disconnected before body")
+                    return len(data)
+                def flush(self):
+                    pass
+
+            class _FakeServer:
+                cp_state = cp3
+
+            h = _ControlPlaneHandler.__new__(_ControlPlaneHandler)
+            h.server = _FakeServer()
+            h.path = "/api/v1/worker/poll"
+            h.request_version = "HTTP/1.1"
+            h.requestline = "POST /api/v1/worker/poll HTTP/1.1"
+            h.command = "POST"
+            h.close_connection = False
+            h.wfile = _FailingBodyWfile()
+            h._headers_buffer = []
+            h.headers = {"Authorization": f"Bearer {tok}", "Content-Length": "2"}
+            h.rfile = io.BytesIO(b"{}")
+            h.send_response = lambda code, message=None: None
+            h.send_header = lambda k, v: None
+            h.end_headers = lambda: h.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
+            h.do_POST()
+            # Body BrokenPipeError must have triggered requeue_dispatched -> status back to queued & undispatched
+            self.assertEqual(cp3.tasks[tid]["status"], "queued")
+            self.assertIn(tid, cp3.worker_queues["edge-persist"])
+            self.assertFalse(cp3.approvals[aid]["dispatched"])
+
+            # Simulate Hub crash AFTER poll_worker dequeues task but BEFORE HTTP response is sent:
+            # dispatched must still be False on disk so restart recovers the task!
+            dequeued_before_crash = cp3.poll_worker("edge-persist", {}, timeout_s=0.1)
+            self.assertEqual([t["task_id"] for t in dequeued_before_crash], [tid])
+            self.assertFalse(cp3.approvals[aid]["dispatched"])
+            cp4 = ControlPlaneState(state_dir=td)
+            self.assertIsNotNone(cp4.get_task(tid))
+            self.assertIn(tid, cp4.worker_queues["edge-persist"])
+
+            # Now simulate a complete HTTP poll write -> mark_dispatched persists dispatched=True
+            h2 = _ControlPlaneHandler.__new__(_ControlPlaneHandler)
+            h2.server = type("_S", (), {"cp_state": cp4})()
+            h2.path = "/api/v1/worker/poll"
+            h2.request_version = "HTTP/1.1"
+            h2.requestline = "POST /api/v1/worker/poll HTTP/1.1"
+            h2.command = "POST"
+            h2.close_connection = False
+            h2.wfile = io.BytesIO()
+            h2._headers_buffer = []
+            h2.headers = {"Authorization": f"Bearer {tok}", "Content-Length": "2"}
+            h2.rfile = io.BytesIO(b"{}")
+            h2.send_response = lambda code, message=None: None
+            h2.send_header = lambda k, v: None
+            h2.end_headers = lambda: None
+            h2.do_POST()
+            self.assertTrue(cp4.approvals[aid]["dispatched"])
+
+            # Restarting again after successful HTTP response delivery must NOT re-enqueue
+            cp5 = ControlPlaneState(state_dir=td)
+            self.assertEqual(cp5.poll_worker("edge-persist", {}, timeout_s=0.05), [])
+
+            # Verify PythonWorker deduplicates redelivered task_id and reuses cached result
+            reported: list[dict] = []
+
+            class _StubClient:
+                def post_json(self, path, payload, token=""):
+                    reported.append(dict(payload))
+                    return 200, {"ok": True}
+                def close(self):
+                    pass
+
+            w = PythonWorker(
+                server_url="http://127.0.0.1:18780",
+                worker_id="edge-persist",
+                token=tok,
+                policy_mode="named_tasks",
+                named_tasks={"echo_ok": [sys.executable, "-c", "print('ok')"]},
+                workspace_dir=td,
+                allow_insecure_http=True,
+            )
+            try:
+                exec_count = 0
+                orig_exec = w.execute_task
+
+                def counting_exec(t):
+                    nonlocal exec_count
+                    exec_count += 1
+                    return orig_exec(t)
+
+                w.execute_task = counting_exec  # type: ignore[method-assign]
+                dup_task = {"task_id": tid, "type": "job_start", "params": {"task_name": "echo_ok"}}
+                stub = _StubClient()
+                w._run_and_report(dup_task, client=stub)
+                w._run_and_report(dup_task, client=stub)
+                self.assertEqual(exec_count, 1)
+                self.assertEqual(len(reported), 2)
+                self.assertEqual(reported[0]["data"]["job_id"], reported[1]["data"]["job_id"])
+            finally:
+                w.close()
+
 
 if __name__ == "__main__":
     unittest.main()
