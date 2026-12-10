@@ -140,9 +140,67 @@ class ControlPlaneState:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             self.audit_path = self.state_dir / "audit.jsonl"
             self._load_registry()
+            self._load_approvals()
 
     def _registry_path(self) -> pathlib.Path | None:
         return (self.state_dir / "workers.json") if self.state_dir else None
+
+    def _approvals_path(self) -> pathlib.Path | None:
+        return (self.state_dir / "approvals.json") if self.state_dir else None
+
+    def _load_approvals(self) -> None:
+        apr_path = self._approvals_path()
+        if apr_path is None or not apr_path.is_file():
+            return
+        try:
+            raw = json.loads(apr_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        now = time.time()
+        for aid, rec in raw.items():
+            if not isinstance(rec, dict) or not aid:
+                continue
+            # Keep active approvals and recent (<24h) consumed/expired records for idempotency
+            exp = float(rec.get("expires_at") or 0.0)
+            if rec.get("consumed") and exp > 0 and (now - exp) > 86400:
+                continue
+            self.approvals[str(aid)] = {
+                "approval_id": str(rec.get("approval_id") or aid),
+                "worker_id": str(rec.get("worker_id") or ""),
+                "type": str(rec.get("type") or ""),
+                "params": dict(rec.get("params") or {}),
+                "expires_at": exp,
+                "consumed": bool(rec.get("consumed")),
+                "rejected": bool(rec.get("rejected")),
+                "task_id": rec.get("task_id"),
+            }
+
+    def _save_approvals_locked(self) -> None:
+        apr_path = self._approvals_path()
+        if apr_path is None:
+            return
+        now = time.time()
+        serializable = {
+            aid: {
+                "approval_id": a["approval_id"],
+                "worker_id": a["worker_id"],
+                "type": a["type"],
+                "params": a["params"],
+                "expires_at": a["expires_at"],
+                "consumed": bool(a.get("consumed")),
+                "rejected": bool(a.get("rejected")),
+                "task_id": a.get("task_id"),
+            }
+            for aid, a in self.approvals.items()
+            if not (a.get("consumed") and float(a.get("expires_at") or 0.0) > 0 and (now - float(a["expires_at"])) > 86400)
+        }
+        tmp = apr_path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(serializable, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, apr_path)
 
     def _load_registry(self) -> None:
         reg_path = self._registry_path()
@@ -348,6 +406,28 @@ class ControlPlaneState:
                 })
             return dispatched
 
+    def requeue_dispatched(self, worker_id: str, task_ids: list[str]) -> int:
+        """Re-enqueue tasks that failed to transmit over the poll HTTP response socket."""
+        if not task_ids:
+            return 0
+        requeued = 0
+        with self._lock:
+            q = self.worker_queues.get(worker_id)
+            if q is None:
+                return 0
+            for tid in reversed(task_ids):
+                task = self.tasks.get(tid)
+                if task is not None and task["worker_id"] == worker_id and task["status"] == "dispatched":
+                    task["status"] = "queued"
+                    if tid not in q:
+                        q.insert(0, tid)
+                    requeued += 1
+            if requeued:
+                cond = self.worker_conditions.get(worker_id)
+                if cond is not None:
+                    cond.notify_all()
+        return requeued
+
     def submit_result(self, worker_id: str, body: dict) -> dict:
         task_id = body.get("task_id")
         if not isinstance(task_id, str) or not task_id:
@@ -448,6 +528,7 @@ class ControlPlaneState:
                     "rejected": False,
                 }
                 self.approvals[aid] = approval
+                self._save_approvals_locked()
                 self._emit_sse_locked("approval.requested", {"approval_id": aid, "worker_id": worker_id, "type": task_type})
                 pending_resp = {"status": "pending_approval", "approval_id": aid, "expires_at": approval["expires_at"]}
             else:
@@ -497,6 +578,7 @@ class ControlPlaneState:
             apr["consumed"] = True
             task = self._enqueue_task_locked(apr["worker_id"], apr["type"], apr["params"])
             apr["task_id"] = task["task_id"]
+            self._save_approvals_locked()
             view = self._task_view_locked(task)
         self.audit_log("approval.approved", approval_id=approval_id, task_id=view["task_id"], worker_id=view["worker_id"])
         return HTTPStatus.CREATED, view
@@ -510,6 +592,7 @@ class ControlPlaneState:
                 return HTTPStatus.CONFLICT, {"error": "approval already consumed"}
             apr["consumed"] = True
             apr["rejected"] = True
+            self._save_approvals_locked()
         self.audit_log("approval.rejected", approval_id=approval_id)
         return HTTPStatus.OK, {"approval_id": approval_id, "status": "rejected"}
 
@@ -721,7 +804,12 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "hub shutting down"})
                     return
-                self._send_json(HTTPStatus.OK, {"tasks": tasks})
+                try:
+                    self._send_json(HTTPStatus.OK, {"tasks": tasks})
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    if tasks:
+                        st.requeue_dispatched(wid, [t["task_id"] for t in tasks])
+                    self.close_connection = True
                 return
             if path == "/api/v1/worker/result":
                 try:

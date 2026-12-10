@@ -799,6 +799,8 @@ class WagtailCoreStore:
         sid = str(session_id).strip()
         now = utc_now()
         with self._tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
             if row is None:
                 raise KeyError(f"unknown logical session: {sid}")
@@ -860,14 +862,14 @@ class WagtailCoreStore:
                 eff_bindings = _normalize_bindings([*eff_bindings, *upsert_bindings])
             eff_client = (source_client if source_client is not None else row["source_client"]).strip()
 
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE logical_sessions
                 SET project_slug = ?, title = ?, status = ?, standing_context_md = ?, summary_md = ?, current_phase = ?,
                     next_actions_json = ?, open_questions_json = ?, decisions_json = ?,
                     linked_workers_json = ?, linked_jobs_json = ?, active_bindings_json = ?, source_client = ?,
                     version = ?, updated_at = ?
-                WHERE session_id = ?
+                WHERE session_id = ? AND version = ?
                 """,
                 (
                     eff_proj,
@@ -886,8 +888,13 @@ class WagtailCoreStore:
                     cur_ver + 1,
                     now,
                     sid,
+                    cur_ver,
                 ),
             )
+            if cur.rowcount != 1:
+                raise ConflictError(
+                    f"session {sid} concurrent version conflict at version {cur_ver}"
+                )
             updated = conn.execute("SELECT * FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
             self._sync_session_fts(conn, updated)
             self._append_event(

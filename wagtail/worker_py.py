@@ -1991,7 +1991,7 @@ class PythonWorker:
             "metrics": read_host_metrics(include_gpu=False),
         }
         last_exc: Exception | None = None
-        for delay_s in (0.0, 0.25, 0.75):
+        for delay_s in (0.0, 0.5, 1.5, 3.0, 5.0):
             if delay_s > 0:
                 time.sleep(delay_s)
             try:
@@ -2029,13 +2029,48 @@ class PythonWorker:
                 self._run_and_report(task, client=self.client)
         return len(tasks)
 
-    def run_forever(self, stop_event: threading.Event | None = None) -> None:
+    def _maybe_failback_to_primary(self) -> bool:
+        """When connected to a standby Hub (hub_index > 0), probe Hub 0 and fail back if healthy."""
+        if self._hub_index == 0 or len(self._clients) <= 1:
+            return False
+        primary_client = self._result_clients[0]
+        try:
+            payload = {
+                "tier": self.tier,
+                "policy_mode": self.policy_mode,
+                "role": self.role,
+                "capabilities": [],
+                "named_tasks": sorted(self.named_tasks),
+                "metrics": read_host_metrics(include_gpu=False),
+                "active_jobs": self._active_job_summaries(),
+            }
+            status, _ = primary_client.post_json("/api/v1/worker/register", payload, token=self.token)
+            if status == 200:
+                self._clients[self._hub_index].close()
+                self._hub_index = 0
+                return True
+        except Exception:
+            primary_client.close()
+        return False
+
+    def run_forever(self, stop_event: threading.Event | None = None, *, primary_probe_interval_s: float = 60.0) -> None:
         stop = stop_event or threading.Event()
         backoff = 0.5
         registered = False
         fail_streak = 0
+        last_primary_probe = time.monotonic()
         try:
             while not stop.is_set():
+                if (
+                    self._hub_index > 0
+                    and len(self._clients) > 1
+                    and (time.monotonic() - last_primary_probe) >= primary_probe_interval_s
+                ):
+                    last_primary_probe = time.monotonic()
+                    if self._maybe_failback_to_primary():
+                        registered = False
+                        backoff = 0.5
+                        fail_streak = 0
                 try:
                     if not registered:
                         self.register()
@@ -2050,6 +2085,8 @@ class PythonWorker:
                     fail_streak += 1
                     if len(self._clients) > 1:
                         self._rotate_hub()
+                        if self._hub_index > 0:
+                            last_primary_probe = time.monotonic()
                         if fail_streak < len(self._clients):
                             continue
                     if stop.wait(backoff):

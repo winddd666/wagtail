@@ -703,6 +703,31 @@ class TlsAcceptIsolationTests(unittest.TestCase):
         )
         self.assertIsNone(_resolve_http_proxy("https", "198.51.100.10", proxy_url="socks5://127.0.0.1:7897"))
 
+    def test_approvals_persist_across_restart_and_requeue_dispatched(self):
+        with tempfile.TemporaryDirectory() as td:
+            cp1 = ControlPlaneState(state_dir=td)
+            tok = cp1.enroll_worker("edge-persist")
+            cp1.register_worker("edge-persist", {"tier": "tier1", "policy_mode": "named_tasks", "named_tasks": ["echo_ok"]})
+            code, resp = cp1.request_task("edge-persist", "job_start", {"task_name": "echo_ok"}, require_approval=True)
+            self.assertEqual(code, 202)
+            aid = resp["approval_id"]
+
+            # Simulate Hub restart from the same state_dir
+            cp2 = ControlPlaneState(state_dir=td)
+            self.assertIn(aid, cp2.approvals)
+            code2, approved = cp2.approve(aid)
+            self.assertEqual(code2, 201)
+            tid = approved["task_id"]
+
+            # Simulate poll dequeue followed by socket write failure -> requeue_dispatched restores task
+            dispatched = cp2.poll_worker("edge-persist", {}, timeout_s=0.1)
+            self.assertEqual([t["task_id"] for t in dispatched], [tid])
+            self.assertEqual(cp2.tasks[tid]["status"], "dispatched")
+            self.assertEqual(cp2.requeue_dispatched("edge-persist", [tid]), 1)
+            self.assertEqual(cp2.tasks[tid]["status"], "queued")
+            dispatched2 = cp2.poll_worker("edge-persist", {}, timeout_s=0.1)
+            self.assertEqual([t["task_id"] for t in dispatched2], [tid])
+
 
 if __name__ == "__main__":
     unittest.main()
