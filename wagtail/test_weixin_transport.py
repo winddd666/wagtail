@@ -532,6 +532,17 @@ class TestWeixinProtocolMediaAndBridge(unittest.TestCase):
         self.assertEqual(q_data["failures"], 3)
         self.assertIn("perm-3", q_data["last_error"])
 
+        # 3) Disallowed recipient at head of outbox is quarantined immediately without blocking valid recipient behind it
+        f_old_user = state.enqueue_outbox("旧白名单用户通知", to_user_id="removed_old@im.wechat")
+        f_valid_user = state.enqueue_outbox("新白名单用户通知", to_user_id="owner_user@im.wechat")
+        self.server.send_queue.append((200, {"ret": 0, "msgid": "valid-ok"}))
+        self.assertEqual(transport.drain_outbox(now_ts=10_100.0), 1)
+        self.assertFalse(f_old_user.is_file())
+        self.assertFalse(f_valid_user.is_file())
+        q_old = self.state_dir / "outbox" / ".failed" / f_old_user.name
+        self.assertTrue(q_old.is_file())
+        self.assertEqual(json.loads(q_old.read_text(encoding="utf-8"))["last_error"], "recipient_not_allowed")
+
     def test_cdn_domain_validation_no_redirect_and_encrypted_file_roundtrip(self) -> None:
         # Strict domain & HTTPS validation
         ok_url = build_weixin_cdn_url({"encrypt_query_param": "abc"}, "download")

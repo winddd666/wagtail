@@ -46,6 +46,7 @@ _DIRECT_WRITE_TOOLS = frozenset({
     "calendar_create_event",
     "calendar_update_event",
     "calendar_delete_event",
+    "plan_manage",
     "propose_remote_action",
     "propose_tmux_action",
     "run_remote_task",
@@ -56,9 +57,8 @@ _DIRECT_WRITE_TOOLS = frozenset({
 })
 _ACTION_WRITE_TOOLS: dict[str, frozenset[str]] = {
     "memory_manage": frozenset({"remember", "forget", "upsert_project"}),
-    "plan_manage": frozenset({"update", "checkpoint", "add_action", "complete_action", "create"}),
     "session_manage": frozenset({"create", "fork", "pause", "close", "archive", "sync"}),
-    "watch_manage": frozenset({"add", "update", "remove", "pause", "resume"}),
+    "watch_manage": frozenset({"upsert", "enable", "disable", "delete"}),
 }
 
 
@@ -81,6 +81,8 @@ def _has_successful_write_tool(tool_trace: list[dict]) -> bool:
                 args = {}
             action = str(args.get("action") or "").strip().lower()
             if action in _ACTION_WRITE_TOOLS[name]:
+                return True
+            if name == "session_manage" and action == "resume" and str(args.get("status") or "").strip():
                 return True
     return False
 
@@ -224,6 +226,10 @@ class WagtailBrain:
         if tier != "smart" and self.chat_fn is not None:
             return self.chat_fn
 
+        # Respect injected resident chat_fn when no independent smart tier is explicitly configured
+        if tier == "smart" and self.chat_fn is not None and not self._has_independent_smart_tier():
+            return self.chat_fn
+
         sched_model = resolve_scheduled_model("smart" if tier == "smart" else "resident")
         if sched_model:
             base_prof = (
@@ -253,6 +259,8 @@ class WagtailBrain:
                 self.smart_llm_profile = prof
                 self.smart_chat_fn = OpenAICompatClient(prof).chat
                 return self.smart_chat_fn
+            if self.chat_fn is not None:
+                return self.chat_fn
         prof = self.llm_profile or resolve_llm_profile("resident")
         if prof is not None:
             self.llm_profile = prof
@@ -587,6 +595,8 @@ class WagtailBrain:
             model_calls += 1 if self._has_independent_smart_tier() else 0
             review_ok, review_reason = self._review_unverified_mutation(eff_text, tool_trace, final_text)
             if not review_ok:
+                # Immediately discard the rejected hallucinated draft so fail-open can never leak it
+                final_text = ""
                 eff_tier = "smart"
                 messages.append(
                     {
@@ -624,9 +634,18 @@ class WagtailBrain:
                             "tool",
                             {"tool_call_id": call["id"], "name": tname, "arguments": targs, "content": res},
                         )
-                if escalated_text:
-                    final_text = escalated_text
                 all_pending = [*mm_tools.pending_approvals, *worker_tools.pending_approvals]
+                if escalated_text and (
+                    not _claims_mutation(escalated_text)
+                    or _has_successful_write_tool(tool_trace)
+                    or bool(all_pending)
+                ):
+                    final_text = escalated_text
+                else:
+                    final_text = (
+                        "⚠️ 本轮未能实际完成写工具调用（复核未通过），并未修改任何日程、记忆或外部状态；"
+                        "请明确目标参数后重试。"
+                    )
 
         if not final_text and tool_trace and not all_pending:
             # Force one clean text-only synthesis pass with NO tool_calls in history so findings are never discarded.
@@ -683,6 +702,14 @@ class WagtailBrain:
         if pending is not None:
             state["pending_approval"] = pending
             self.sessions.append_raw_event(sid, "approval.pending", {"approval": pending})
+        else:
+            # Preserve any background pending_approval written concurrently while LLM was running
+            try:
+                latest_state = self.sessions.load(sid)
+                if isinstance(latest_state, dict) and latest_state.get("pending_approval") and not state.get("pending_approval"):
+                    state["pending_approval"] = latest_state["pending_approval"]
+            except Exception:
+                pass
 
         state["recent_turns"].append({"role": "user", "content": user_text})
         state["recent_turns"].append({"role": "assistant", "content": final_text})

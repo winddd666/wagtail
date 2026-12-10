@@ -10,10 +10,11 @@ Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/opt/wagtail/state/llm.env
 ExecStart=/usr/bin/python3 -m wagtail.telegram_bot \
   --bot-token-file /opt/wagtail/state/telegram.token \
-  --allow-users <OWNER_TG_USER_ID> \
-  --hub-url http://127.0.0.1:18780 \
+  --allowed-user-ids <OWNER_TG_USER_ID> \
+  --hub-urls https://127.0.0.1:18780 \
   --admin-token-file /opt/wagtail/cluster/admin.token \
-  --state-db /opt/wagtail/state/wagtail_core.db
+  --ca-cert /opt/wagtail/cluster/ca.crt \
+  --state-dir /opt/wagtail/state
 Restart=always
 RestartSec=5
 

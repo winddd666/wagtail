@@ -8,5 +8,5 @@ WorkingDirectory=/opt/wagtail
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/opt/wagtail/state/llm.env
 ExecStart=/usr/bin/python3 -m wagtail.consolidate \
-  --state-db /opt/wagtail/state/wagtail_core.db \
+  --state-dir /opt/wagtail/state \
   --export-dir /opt/wagtail/state/markdown-view

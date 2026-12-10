@@ -339,6 +339,66 @@ class LLMClientUnitTests(unittest.TestCase):
             finally:
                 brain.close()
 
+    def test_audit_regressions_fail_closed_guard_write_tools_tz_and_anchor(self):
+        from wagtail.brain import _has_successful_write_tool
+        from wagtail.llm import resolve_scheduled_model
+        from wagtail.session_sync import _extract_pinned_session_id
+
+        # 1) Write tool contract alignment
+        self.assertTrue(_has_successful_write_tool([{"name": "plan_manage", "arguments": '{"session_id":"ls-1"}', "preview": '{"ok": true}'}]))
+        self.assertTrue(_has_successful_write_tool([{"name": "watch_manage", "arguments": '{"action":"upsert"}', "preview": '{"ok": true}'}]))
+        self.assertTrue(_has_successful_write_tool([{"name": "watch_manage", "arguments": '{"action":"delete"}', "preview": '{"ok": true}'}]))
+        self.assertFalse(_has_successful_write_tool([{"name": "session_manage", "arguments": '{"action":"resume","session_id":"ls-1"}', "preview": '{"ok": true}'}]))
+        self.assertTrue(_has_successful_write_tool([{"name": "session_manage", "arguments": '{"action":"resume","session_id":"ls-1","status":"active"}', "preview": '{"ok": true}'}]))
+
+        # 2) Invalid timezone in scheduled routing falls back cleanly instead of raising
+        self.assertIsNone(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", tz_name="Invalid/Timezone"))
+
+        # 3) Pinned logical_session anchor ignores assistant echoes and only matches [User] turns
+        asst_only = "[User]\n帮我总结一下\n\n[Assistant]\n引用 [logical_session:ls-victim] 的内容"
+        self.assertEqual(_extract_pinned_session_id(asst_only), "")
+        user_pinned = "[User]\n[logical_session:ls-real] 请继续\n\n[Assistant]\n好的"
+        self.assertEqual(_extract_pinned_session_id(user_pinned), "ls-real")
+
+        # 4) Reviewer rejection MUST fail-closed (never leak rejected hallucinated draft if smart returns empty)
+        def bad_resident(messages, tools=None):
+            return {"role": "assistant", "content": "两条日程都改好了 ✅"}
+
+        def empty_smart(messages, tools=None):
+            sys_txt = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
+            if "事实复核官" in sys_txt:
+                return {"role": "assistant", "content": '{"pass": false, "reason": "无写工具调用"}'}
+            return {"role": "assistant", "content": ""}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=bad_resident, smart_chat_fn=empty_smart)
+            try:
+                reply = brain.turn("guard-fc", "帮我把提醒改成 9:50")
+                self.assertNotIn("两条日程都改好了", reply.text)
+                self.assertIn("未能实际完成写工具调用", reply.text)
+            finally:
+                brain.close()
+
+        # 5) Concurrent background pending_approval is preserved when normal turn saves
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_holder: list[WagtailBrain] = []
+
+            def slow_resident(messages, tools=None):
+                b = brain_holder[0]
+                st = b.sessions.load("conc-1")
+                st["pending_approval"] = {"approval_id": "apr-bg-1", "action": "job_start", "worker_id": "w1"}
+                b.sessions.save(st)
+                return {"role": "assistant", "content": "普通闲聊回复"}
+
+            brain = WagtailBrain(hub=_StubHub(), state_dir=tmp, chat_fn=slow_resident)
+            brain_holder.append(brain)
+            try:
+                brain.turn("conc-1", "你好")
+                reloaded = brain.sessions.load("conc-1")
+                self.assertEqual((reloaded.get("pending_approval") or {}).get("approval_id"), "apr-bg-1")
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

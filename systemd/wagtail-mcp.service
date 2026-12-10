@@ -11,9 +11,11 @@ ExecStart=/usr/bin/python3 -m wagtail.mcp_server \
   --host 127.0.0.1 \
   --port 18781 \
   --public-url https://mcp.example.com \
-  --hub-url http://127.0.0.1:18780 \
+  --hub-urls https://127.0.0.1:18780 \
   --admin-token-file /opt/wagtail/cluster/admin.token \
-  --state-db /opt/wagtail/state/wagtail_core.db
+  --ca-cert /opt/wagtail/cluster/ca.crt \
+  --state-dir /opt/wagtail/mcp-state \
+  --core-state-dir /opt/wagtail/state
 Restart=always
 RestartSec=3
 

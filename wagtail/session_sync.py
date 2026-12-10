@@ -52,8 +52,23 @@ def _is_generic_cwd(path: str) -> bool:
 
 
 def _extract_pinned_session_id(dialogue_md: str) -> str:
-    m = _PINNED_SESSION_RE.search(dialogue_md or "")
-    return m.group(1) if m else ""
+    """Extract ``[logical_session:<id>]`` strictly from ``[User]`` turns (never assistant echoes)."""
+    if not dialogue_md:
+        return ""
+    in_user = False
+    for line in dialogue_md.splitlines():
+        stripped = line.strip()
+        if stripped == "[User]":
+            in_user = True
+            continue
+        if stripped.startswith("[") and stripped.endswith("]") and stripped in ("[Assistant]", "[Tool]", "[System]"):
+            in_user = False
+            continue
+        if in_user:
+            m = _PINNED_SESSION_RE.search(line)
+            if m:
+                return m.group(1)
+    return ""
 _DISPOSITION_ALIASES = {
     "skip": "skip",
     "noop": "skip",
@@ -519,7 +534,7 @@ def sync_logical_sessions(
                 w_caps = w_info.get("capabilities") or []
                 existing_cursors = {
                     c["native_key"] if "native_key" in c else f"{c['agent_kind']}:{c['native_session_id']}": c["byte_offset"]
-                    for c in store.list_transcript_cursors(worker_id=wid, limit=250)
+                    for c in store.list_transcript_cursors(worker_id=wid, limit=10000)
                 }
                 scan_res = None
                 tmux_res = None
@@ -594,7 +609,7 @@ def sync_logical_sessions(
                     detected_repos = delta.get("detected_repos") or []
 
                     prior_cursor = store.get_transcript_cursor(store_ckey)
-                    if prior_cursor and prev_offset > 0 and int(prior_cursor["byte_offset"]) >= new_offset:
+                    if prior_cursor and new_offset > 0 and int(prior_cursor["byte_offset"]) >= new_offset:
                         skipped_deltas += 1
                         continue
 
