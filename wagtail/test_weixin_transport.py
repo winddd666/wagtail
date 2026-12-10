@@ -473,6 +473,65 @@ class TestWeixinProtocolMediaAndBridge(unittest.TestCase):
         self.assertTrue(f3.is_file())
         self.assertEqual(state.push_count_today(), 2)
 
+    def test_outbox_partial_bubble_resume_and_failed_quarantine(self) -> None:
+        state = WeixinStateStore(self.state_dir)
+        client = ILinkClient("tok-partial", base_url=self.server.base_url)
+        transport = WeixinTransport(
+            client,
+            state,
+            allow_from={"owner_user@im.wechat"},
+            max_msg_chars=200,
+            push_budget=10,
+            max_outbox_failures=3,
+            context_ttl_s=3600.0,
+            retry_backoff_s=0.01,
+        )
+        state.remember_context("owner_user@im.wechat", "fresh-ctx", ts=10_000.0)
+
+        # 1) Two-bubble message where Bubble 1 succeeds and Bubble 2 fails must NOT resend Bubble 1
+        long_text = ("第一段气泡内容 " * 18).strip() + "\n\n" + ("第二段气泡内容 " * 18).strip()
+        f_long = state.enqueue_outbox(long_text)
+        self.server.send_queue.append((200, {"ret": 0, "msgid": "b1-ok"}))
+        self.server.send_queue.append((200, {"ret": -5, "errmsg": "b2-temp-reject"}))
+        self.assertEqual(transport.drain_outbox(now_ts=10_100.0), 0)
+        self.assertTrue(f_long.is_file())
+        saved = json.loads(f_long.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["bubbles"]), 1)
+        self.assertEqual(saved["failures"], 1)
+
+        # Retry succeeds by sending ONLY the remaining 2nd bubble
+        self.server.send_queue.append((200, {"ret": 0, "msgid": "b2-ok"}))
+        self.assertEqual(transport.drain_outbox(now_ts=10_100.0), 1)
+        self.assertFalse(f_long.is_file())
+        send_texts = [
+            r["json"]["msg"]["item_list"][0]["text_item"]["text"]
+            for r in self.server.requests
+            if r["path"] == "/ilink/bot/sendmessage"
+        ]
+        # Total 3 send attempts: b1 (ok), b2 (failed), b2 (ok) — b1 was never duplicated
+        self.assertEqual(len(send_texts), 3)
+        self.assertEqual(send_texts[1], send_texts[2])
+        self.assertNotEqual(send_texts[0], send_texts[1])
+
+        # 2) Permanently failing head item is quarantined to outbox/.failed/ after 3 failures, unblocking next item
+        f_bad = state.enqueue_outbox("永久失败消息")
+        f_good = state.enqueue_outbox("后续正常消息")
+        self.server.send_queue.append((200, {"ret": -5, "errmsg": "perm-1"}))
+        self.assertEqual(transport.drain_outbox(now_ts=10_100.0), 0)
+        self.server.send_queue.append((200, {"ret": -5, "errmsg": "perm-2"}))
+        self.assertEqual(transport.drain_outbox(now_ts=10_100.0), 0)
+        # 3rd failure quarantines f_bad and immediately delivers f_good in the same drain
+        self.server.send_queue.append((200, {"ret": -5, "errmsg": "perm-3"}))
+        self.server.send_queue.append((200, {"ret": 0, "msgid": "good-ok"}))
+        self.assertEqual(transport.drain_outbox(now_ts=10_100.0), 1)
+        self.assertFalse(f_bad.is_file())
+        self.assertFalse(f_good.is_file())
+        quarantined = self.state_dir / "outbox" / ".failed" / f_bad.name
+        self.assertTrue(quarantined.is_file())
+        q_data = json.loads(quarantined.read_text(encoding="utf-8"))
+        self.assertEqual(q_data["failures"], 3)
+        self.assertIn("perm-3", q_data["last_error"])
+
     def test_cdn_domain_validation_no_redirect_and_encrypted_file_roundtrip(self) -> None:
         # Strict domain & HTTPS validation
         ok_url = build_weixin_cdn_url({"encrypt_query_param": "abc"}, "download")

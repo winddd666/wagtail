@@ -994,6 +994,7 @@ class WeixinTransport:
         push_budget: int = DEFAULT_PUSH_BUDGET,
         context_ttl_s: float = DEFAULT_CONTEXT_TTL_S,
         max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        max_outbox_failures: int = 3,
         retry_backoff_s: float = 1.5,
         require_allowlist: bool = True,
         relogin_fn: Callable[[], None] | None = None,
@@ -1009,6 +1010,7 @@ class WeixinTransport:
         self.max_msg_chars = max(200, int(max_msg_chars))
         self.push_budget = max(0, int(push_budget))
         self.context_ttl_s = float(context_ttl_s)
+        self.max_outbox_failures = max(1, int(max_outbox_failures))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.relogin_fn = relogin_fn
         self._outbox_lock = threading.Lock()
@@ -1129,7 +1131,12 @@ class WeixinTransport:
         return True
 
     def drain_outbox(self, *, now_ts: float | None = None) -> int:
-        """Deliver queued files under ``state_dir/outbox`` within ``push_budget``."""
+        """Deliver queued files under ``state_dir/outbox`` within ``push_budget``.
+
+        Tracks partially sent bubbles in-place so Bubble 1 is never resent if Bubble 2
+        fails, and quarantines items into ``outbox/.failed/`` once consecutive send
+        failures reach ``max_outbox_failures`` to prevent head-of-line blocking.
+        """
         with self._outbox_lock:
             outbox = self.state.dir / "outbox"
             if not outbox.is_dir():
@@ -1138,30 +1145,90 @@ class WeixinTransport:
             for p in sorted(outbox.iterdir()):
                 if not p.is_file() or p.name.startswith("."):
                     continue
+                obj: dict = {}
                 try:
                     if p.suffix.lower() == ".json":
-                        obj = json.loads(p.read_text(encoding="utf-8"))
+                        raw_obj = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(raw_obj, dict):
+                            obj = raw_obj
                         to_uid = str(obj.get("to") or "").strip() or None
                         body = str(obj.get("text") or "").strip()
+                        saved_bubbles = obj.get("bubbles")
                     else:
                         to_uid = None
                         body = p.read_text(encoding="utf-8", errors="replace").strip()
+                        saved_bubbles = None
                 except (OSError, json.JSONDecodeError):
                     continue
-                if not body:
+
+                if isinstance(saved_bubbles, list) and all(isinstance(b, str) and b.strip() for b in saved_bubbles):
+                    bubbles = list(saved_bubbles)
+                elif body:
+                    bubbles = split_weixin_bubbles(format_for_weixin(body), limit=self.max_msg_chars)
+                else:
                     p.unlink(missing_ok=True)
                     continue
+
+                target = (to_uid or self.default_to or "").strip()
+                if not target or not self.is_allowed(target):
+                    break
+                if self.state.push_count_today() >= self.push_budget:
+                    break
+                ctx_tok = self.state.get_context(target, max_age_s=self.context_ttl_s, now_ts=now_ts)
+                if not ctx_tok:
+                    break
+
+                sent_idx = 0
                 try:
-                    if self.push(body, to_user_id=to_uid, now_ts=now_ts):
-                        p.unlink(missing_ok=True)
-                        delivered += 1
-                    else:
-                        # Stop draining once budget is full or context_token is stale/missing
-                        break
+                    for idx, chunk in enumerate(bubbles):
+                        self._send_chunk_safe(target, ctx_tok, chunk)
+                        sent_idx = idx + 1
+                    self.state.bump_push_count()
+                    p.unlink(missing_ok=True)
+                    delivered += 1
                 except TokenExpired:
+                    if sent_idx > 0:
+                        rem = bubbles[sent_idx:]
+                        updated = {
+                            "to": to_uid or "",
+                            "text": "\n\n".join(rem),
+                            "bubbles": rem,
+                            "failures": int(obj.get("failures") or 0),
+                            "created_at": obj.get("created_at", time.time()),
+                        }
+                        if p.suffix.lower() == ".json":
+                            _atomic_write_json(p, updated, mode=0o600)
+                        else:
+                            _atomic_write_json(p.with_suffix(".json"), updated, mode=0o600)
+                            p.unlink(missing_ok=True)
                     raise
-                except ILinkError:
-                    # Preserve queued outbox file and daily quota when iLink rejects/fails a send
+                except ILinkError as exc:
+                    rem = bubbles[sent_idx:]
+                    failures = int(obj.get("failures") or 0) + 1
+                    updated = {
+                        "to": to_uid or "",
+                        "text": "\n\n".join(rem),
+                        "bubbles": rem,
+                        "failures": failures,
+                        "last_error": str(exc)[:200],
+                        "created_at": obj.get("created_at", time.time()),
+                    }
+                    if failures >= self.max_outbox_failures:
+                        failed_dir = outbox / ".failed"
+                        failed_dir.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.chmod(failed_dir, 0o700)
+                        except OSError:
+                            pass
+                        dest = failed_dir / (p.name if p.suffix.lower() == ".json" else f"{p.stem}.json")
+                        _atomic_write_json(dest, updated, mode=0o600)
+                        p.unlink(missing_ok=True)
+                        continue
+                    if p.suffix.lower() == ".json":
+                        _atomic_write_json(p, updated, mode=0o600)
+                    else:
+                        _atomic_write_json(p.with_suffix(".json"), updated, mode=0o600)
+                        p.unlink(missing_ok=True)
                     break
             return delivered
 
