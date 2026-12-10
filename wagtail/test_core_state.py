@@ -324,6 +324,42 @@ class CoreStateUnitTests(unittest.TestCase):
         self.assertTrue(res2["skipped"])
         self.assertEqual(llm_calls, 1)
 
+    def test_session_manage_fork_preserves_parent_and_clones_context(self):
+        self.store.upsert_project("wagtail", name="Wagtail")
+        parent = self.store.create_session(
+            session_id="ls-main-track",
+            project_slug="wagtail",
+            title="主线开发",
+            standing_context_md="Layer-1 长期约定",
+            summary_md="Layer-2 当前代码进度",
+            current_phase="开发收尾",
+            decisions=["保留 SQLite WAL"],
+            linked_workers=["laptop-arch"],
+        )
+        tools = {t.name: t for t in CoreStateTools(self.store, actor="test").tools()}
+        raw = tools["session_manage"].handler(
+            action="fork",
+            session_id=parent["session_id"],
+            title="并行写文档支线",
+            source_client="agyp",
+        )
+        res = json.loads(raw)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["forked_from"], "ls-main-track")
+        forked = res["session"]
+        self.assertNotEqual(forked["session_id"], "ls-main-track")
+        self.assertEqual(forked["project_slug"], "wagtail")
+        self.assertEqual(forked["title"], "并行写文档支线")
+        self.assertEqual(forked["standing_context_md"], "Layer-1 长期约定")
+        self.assertIn("[Forked from ls-main-track: 主线开发]", forked["summary_md"])
+        self.assertIn("Layer-2 当前代码进度", forked["summary_md"])
+        self.assertEqual(forked["decisions"], ["保留 SQLite WAL"])
+        self.assertEqual(forked["linked_workers"], ["laptop-arch"])
+        # Parent session remains untouched
+        reloaded_parent = self.store.get_session("ls-main-track")
+        self.assertEqual(reloaded_parent["title"], "主线开发")
+        self.assertEqual(reloaded_parent["summary_md"], "Layer-2 当前代码进度")
+
 
 if __name__ == "__main__":
     unittest.main()

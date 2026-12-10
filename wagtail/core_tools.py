@@ -230,6 +230,47 @@ class CoreStateTools:
                     "live_hub_probe": live_probe,
                 }
 
+            if act == "fork":
+                if not session_id:
+                    raise ValueError("session_id is required when action='fork'")
+                src = self.store.get_session(session_id)
+                if src is None:
+                    raise KeyError(f"unknown logical session: {session_id}")
+                fork_title = (title or "").strip() or f"{src['title']} (支线)"
+                fork_proj = (project_slug if project_slug is not None else src.get("project_slug")) or ""
+                src_standing = (src.get("standing_context_md") or "").strip()
+                fork_standing = (standing_context_md if standing_context_md is not None else src_standing) or ""
+                src_summary = (src.get("summary_md") or "").strip()
+                fork_header = f"[Forked from {src['session_id']}: {src['title']}]"
+                default_summary = f"{fork_header}\n\n{src_summary}".strip() if src_summary else fork_header
+                fork_summary = (summary_md if summary_md is not None else default_summary) or ""
+                src_phase = (src.get("current_phase") or "").strip()
+                default_phase = f"Fork自 {src['session_id']}: {src_phase}" if src_phase else f"Fork自 {src['session_id']}"
+                fork_phase = ((current_phase or "").strip() or default_phase)[:140]
+                fork_workers = linked_workers if linked_workers is not None else list(src.get("linked_workers") or [])
+                forked = self.store.create_session(
+                    project_slug=fork_proj,
+                    title=fork_title[:160],
+                    status=status or "active",
+                    standing_context_md=fork_standing,
+                    summary_md=fork_summary,
+                    current_phase=fork_phase,
+                    decisions=list(src.get("decisions") or []),
+                    linked_workers=fork_workers,
+                    linked_jobs=linked_jobs,
+                    source_client=source_client or src.get("source_client") or "",
+                    actor=self.actor,
+                )
+                self.store.record_event(
+                    self.actor,
+                    "session.forked",
+                    "logical_session",
+                    forked["session_id"],
+                    {"parent_session_id": src["session_id"], "project_slug": fork_proj},
+                )
+                self._maybe_export()
+                return {"ok": True, "forked_from": src["session_id"], "session": forked}
+
             if act == "expand":
                 if episode_id:
                     ep = self.store.get_episode(episode_id, include_dialogue=True)
@@ -274,7 +315,7 @@ class CoreStateTools:
                 return {"ok": True, "session": sess}
 
             raise ValueError(
-                f"unknown action {action!r}; expected one of list, create, resume, expand, sync, pause, close, archive"
+                f"unknown action {action!r}; expected one of list, create, resume, fork, expand, sync, pause, close, archive"
             )
 
         return self._run_json(_op)
@@ -435,13 +476,14 @@ class CoreStateTools:
             Tool(
                 name="session_manage",
                 description=(
-                    "Manage Logical Sessions across clients (action: list, create, resume, expand, sync, pause, close, archive). "
+                    "Manage Logical Sessions across clients (action: list, create, resume, fork, expand, sync, pause, close, archive). "
                     "'resume' loads Layer-1 standing consensus + Layer-2 recent context + Layer-3 collapsed episodes_toc "
-                    "(with silent framing) and a 2s bounded live Hub probe. 'expand' retrieves full denoised dialogue of a "
-                    "collapsed historical chapter by episode_id or query. 'sync' pulls fresh agyp/codexp deltas from online dev hosts."
+                    "(with silent framing) and a 2s bounded live Hub probe. 'fork' clones an existing session's Layer-1/2 context "
+                    "into a new parallel session under the same project without overwriting the parent track. 'expand' retrieves full "
+                    "denoised dialogue of a collapsed historical chapter by episode_id or query. 'sync' pulls fresh agyp/codexp deltas from online dev hosts."
                 ),
                 parameters={
-                    "action": Parameter("Action: list, create, resume, expand, sync, pause, close, archive.", required=True),
+                    "action": Parameter("Action: list, create, resume, fork, expand, sync, pause, close, archive.", required=True),
                     "session_id": Parameter("Logical session ID.", required=False),
                     "episode_id": Parameter("Historical episode ID for action='expand'.", required=False),
                     "project_slug": Parameter("Project slug (e.g. wagtail, qqbot).", required=False),

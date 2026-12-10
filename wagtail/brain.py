@@ -57,7 +57,7 @@ _DIRECT_WRITE_TOOLS = frozenset({
 _ACTION_WRITE_TOOLS: dict[str, frozenset[str]] = {
     "memory_manage": frozenset({"remember", "forget", "upsert_project"}),
     "plan_manage": frozenset({"update", "checkpoint", "add_action", "complete_action", "create"}),
-    "session_manage": frozenset({"create", "pause", "close", "archive", "sync"}),
+    "session_manage": frozenset({"create", "fork", "pause", "close", "archive", "sync"}),
     "watch_manage": frozenset({"add", "update", "remove", "pause", "resume"}),
 }
 

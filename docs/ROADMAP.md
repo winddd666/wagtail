@@ -69,17 +69,18 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
    - Ship concrete high-value sources first (`github_prs` comment/review tracking, `lore_list` for `lore.kernel.org`, `gitlab_mrs`/`gitlab_issues`, concrete course/webpage diff), plus the dual pluggable hooks (`script`/`webchanges` active pull + `POST /internal/watcher/ingest` passive webhook).
 3. **Terminal Awareness → Session Continuity (`tmux` first, then `/bind` & `session_match`)**
    - Add Tier-1 read-only `tmux` inspection first, then build automatic `logical_sessions` matching on top of git + `tmux` signals.
-4. **Multi-Channel Multimodal Ingestion (Telegram first, then WeChat Claw + Memos)**
-   - Start with Telegram image (VLM/OCR) + voice (ASR, optionally on `nju-beast` 16GB GPU), then share the pipeline with WeChat Claw, `mdview-pdf`, and Memos.
-5. **Memory Kernel v2** (hybrid retrieval, confidence decay, bidirectional Markdown sync, nightly `codex`/`agy` digestion).
-6. **Polish & UX** (brief card typography, quick `/snooze`/`/defer` buttons — iterate gradually from real daily usage).
+4. **Phase 2 Closure: Full Feature Audit & Legacy Bug Cleanup (Issue #5)**
+   - Run a comprehensive end-to-end feature & bug audit across all live Phase 2 modules, fix remaining P0/P1 items from Issue #5 and newly uncovered regressions, then cut a stable Phase 2 milestone baseline.
+5. **Polish & UX (Issue #8)** (brief card typography, message tone/copy, quick `/snooze`/`/defer` buttons — iterate gradually from real daily usage).
 
 ---
 
-## Phase 3 — Autonomous Task & Self-Driving Engine
+## Phase 3 — Autonomous Task Engine, WeChat Deep Integration & Memory v2
 
-Approved full specification: [docs/AUTONOMOUS-TASK-ENGINE.md](./AUTONOMOUS-TASK-ENGINE.md).
+Approved Autonomous Engine specification: [docs/AUTONOMOUS-TASK-ENGINE.md](./AUTONOMOUS-TASK-ENGINE.md).
 
 1. **PR-3A — Hot Runtime Config + Schedule & 0-LLM Poll Kernel**: SQLite `runtime_config` (`config_manage` with instant reload & 1-step rollback), `autonomous_tasks` / `autonomous_task_runs` with atomic leases & crash recovery, `schedule` (`once` / `cron` / `misfire` policies) + `poll` (built-in probes + `remote_cmd_probe`), creation-time Preflight `recipe_json`, code-enforced `granted_scopes`, `task_manage` tool, and Telegram `/tasks` control panel.
 2. **PR-3B — Unified `EventBus` & Trigger Engine**: Route `watcher.*`, `channel.*.attachment`, `worker.*`, and `webhook.*` events through 0-LLM filters, `dedup_key` idempotency, `cooldown_s`, and hourly circuit breakers.
 3. **PR-3C — `worker_agent` Headless CLI Delegation**: Let `WagtailBrain` delegate heavy multi-file engineering/research tasks to isolated `codexp` / `agyp` runs on primary dev hosts and auto-poll until completion.
+4. **WeChat Claw Deep Integration & Multimodal Pipeline**: Build on top of the merged Phase 2 WeChat transport (`PR #12`) to add outbound file replies, VLM/OCR/ASR multimodal ingestion (shared with Telegram / Memos on `nju-beast` GPU), and automated inbox workflows.
+5. **Memory Kernel v2 & Cold Archival (Issue #10)**: Hybrid retrieval (FTS5 + embeddings), confidence decay, bidirectional Markdown sync, and `.jsonl.gz` cold transcript archival via `rclone copy`.
