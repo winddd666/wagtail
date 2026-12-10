@@ -44,6 +44,15 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
    - Start with routine classes visible in the calendar and alerts for time-sensitive events such as exams, appointments, departures, or near-term schedule changes. Record a deadline separately from any time reserved to work on it. Use one reminder channel per event and adjust the defaults after the trial.
 3. **Interactive Telegram Approvals & Quick Actions**
    - Inline confirmation buttons for Tier-2 actions, session checkpoint approval, and quick `/snooze` or `/defer` controls.
+4. **Autonomous Task Engine: Scheduled, Polling & Triggered Tasks (Decoupled from Personal Calendar)**
+   - Keep system/agent follow-ups out of personal CalDAV calendars by giving `WagtailBrain` native SQLite-backed task primitives:
+     - **Scheduled tasks (one-shot / cron)**: run a bounded Brain turn or send a direct nudge at a specific timestamp or cron expression (e.g., model-promo expiry checks, nightly verification probes).
+     - **Polling tasks (stateful condition checks)**: periodically evaluate a condition (job completion, PR review arrival, metric threshold, discount/quota probe) with backoff, max-attempts, and auto-cancel once satisfied.
+     - **Trigger-driven tasks (event → action)**: react to inbound webhooks, watcher state transitions, worker online/offline events, or incoming channel files by waking `WagtailBrain` with a bounded goal instead of only emitting passive notifications.
+   - **Tiered Autonomy Policy (L0 / L1 / L2)**:
+     - **L0 (Auto & silent/logged)**: nudges, read-only diagnostics/tests, `pull_only` memory/session updates, draft generation.
+     - **L1 (Auto + reversible notice)**: low-risk reversible adjustments (e.g., model-schedule env switch, draft PR on an isolated branch for Dot/QBot blind review) with immediate notification and rollback info.
+     - **L2 (HITL required)**: merging PRs, production service mutations, destructive deletions, external messages, or spending/high-risk commands.
 
 ---
 
@@ -71,5 +80,7 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
    - Add Tier-1 read-only `tmux` inspection first, then build automatic `logical_sessions` matching on top of git + `tmux` signals.
 4. **Multi-Channel Multimodal Ingestion (Telegram first, then WeChat Claw + Memos)**
    - Start with Telegram image (VLM/OCR) + voice (ASR, optionally on `nju-beast` 16GB GPU), then share the pipeline with WeChat Claw, `mdview-pdf`, and Memos.
-5. **Memory Kernel v2** (hybrid retrieval, confidence decay, bidirectional Markdown sync, nightly `codex`/`agy` digestion).
-6. **Polish & UX** (brief card typography, quick `/snooze`/`/defer` buttons — iterate gradually from real daily usage).
+5. **Autonomous Task Engine (`schedule` / `poll` / `trigger` + Tiered Autonomy L0/L1/L2)**
+   - Give `WagtailBrain` native one-shot/cron schedules, stateful condition polling, and event-triggered wakeups so agent follow-ups stay out of personal calendars and progress multi-step goals safely within explicit autonomy boundaries.
+6. **Memory Kernel v2** (hybrid retrieval, confidence decay, bidirectional Markdown sync, nightly `codex`/`agy` digestion).
+7. **Polish & UX** (brief card typography, quick `/snooze`/`/defer` buttons — iterate gradually from real daily usage).
