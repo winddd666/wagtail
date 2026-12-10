@@ -53,8 +53,11 @@ def _http_req(
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        return exc.code, json.loads(raw) if raw else {}
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            return exc.code, json.loads(raw) if raw else {}
+        finally:
+            exc.close()
 
 
 class RingBufferTests(unittest.TestCase):

@@ -939,35 +939,48 @@ class UnifiedWatcher:
                 hdrs["If-None-Match"] = prev_etag
             status, body, resp_hdrs = self._fetch(url, hdrs, 15.0)
             if status == 304 and prev_state is not None:
-                return prev_state, []
-            if not (200 <= status < 300):
-                raise RuntimeError(f"GitHub PRs HTTP {status}: {body[:160]}")
-            if resp_hdrs.get("etag"):
-                new_etag = resp_hdrs["etag"]
-            raw_items = json.loads(body)
-            if not isinstance(raw_items, list):
-                raise RuntimeError("Unexpected GitHub PRs payload")
+                needs_sub_retry = False
+                if prev and (track_reviews or track_comments):
+                    for info in prev.values():
+                        upd = str(info.get("updated_at") or "")
+                        if track_reviews and str(info.get("reviews_synced_at") or upd) != upd:
+                            needs_sub_retry = True
+                            break
+                        if track_comments and str(info.get("comments_synced_at") or upd) != upd:
+                            needs_sub_retry = True
+                            break
+                if not needs_sub_retry:
+                    return prev_state, []
+                current = {k: dict(v) for k, v in (prev or {}).items()}
+            else:
+                if not (200 <= status < 300):
+                    raise RuntimeError(f"GitHub PRs HTTP {status}: {body[:160]}")
+                if resp_hdrs.get("etag"):
+                    new_etag = resp_hdrs["etag"]
+                raw_items = json.loads(body)
+                if not isinstance(raw_items, list):
+                    raise RuntimeError("Unexpected GitHub PRs payload")
 
-            for pr in raw_items:
-                author_login = str((pr.get("user") or {}).get("login") or "")
-                if watch_author and author_login.lower() != watch_author:
-                    continue
-                num = str(pr["number"])
-                current[num] = {
-                    "title": str(pr.get("title") or ""),
-                    "author": author_login,
-                    "state": "merged" if pr.get("merged_at") else str(pr.get("state") or "open"),
-                    "draft": bool(pr.get("draft")),
-                    "head_sha": str((pr.get("head") or {}).get("sha") or "")[:10],
-                    "updated_at": str(pr.get("updated_at") or ""),
-                    "url": str(pr.get("html_url") or ""),
-                }
+                for pr in raw_items:
+                    author_login = str((pr.get("user") or {}).get("login") or "")
+                    if watch_author and author_login.lower() != watch_author:
+                        continue
+                    num = str(pr["number"])
+                    current[num] = {
+                        "title": str(pr.get("title") or ""),
+                        "author": author_login,
+                        "state": "merged" if pr.get("merged_at") else str(pr.get("state") or "open"),
+                        "draft": bool(pr.get("draft")),
+                        "head_sha": str((pr.get("head") or {}).get("sha") or "")[:10],
+                        "updated_at": str(pr.get("updated_at") or ""),
+                        "url": str(pr.get("html_url") or ""),
+                    }
 
-            if prev is None:
-                for info in current.values():
-                    info["reviews_synced_at"] = info["updated_at"]
-                    info["comments_synced_at"] = info["updated_at"]
-                return {"prs": current, "etag": new_etag}, []
+                if prev is None:
+                    for info in current.values():
+                        info["reviews_synced_at"] = info["updated_at"]
+                        info["comments_synced_at"] = info["updated_at"]
+                    return {"prs": current, "etag": new_etag}, []
 
         events: list[dict[str, Any]] = []
         # Detect open PRs that disappeared from list mode -> check whether merged or closed
@@ -979,8 +992,13 @@ class UnifiedWatcher:
                 if 200 <= st_p < 300:
                     try:
                         pr_detail = json.loads(body_p)
+                        detail_state = str(pr_detail.get("state") or "").strip().lower()
                         merged = bool(pr_detail.get("merged") or pr_detail.get("merged_at"))
-                        st_label = "已合并 (merged)" if merged else f"已关闭 ({pr_detail.get('state', 'closed')})"
+                        if not merged and detail_state != "closed":
+                            # Pagination drop guard: PR is still open beyond page 1, keep it tracked
+                            current[old_num] = dict(old_info)
+                            continue
+                        st_label = "已合并 (merged)" if merged else f"已关闭 ({detail_state or 'closed'})"
                         ev_type = "pr_merged" if merged else "pr_closed"
                         events.append(
                             {
