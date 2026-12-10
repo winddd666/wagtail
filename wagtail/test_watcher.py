@@ -1418,6 +1418,83 @@ class TestUnifiedWatcher(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_github_prs_304_idle_and_pending_comment_retry(self) -> None:
+        daytime = dt.datetime(2026, 12, 10, 14, 0, tzinfo=SH_TZ)
+        pr_state = {
+            "mode": "200",
+            "updated_at": "2026-12-10T01:00:00Z",
+            "fail_comments": False,
+            "comments": [],
+            "reviews": [],
+        }
+        calls: list[str] = []
+
+        def fake_fetch(url: str, headers=None, timeout=15.0):
+            calls.append(url)
+            if "/pulls?" in url:
+                if pr_state["mode"] == "304":
+                    return 304, "", {"etag": '"etag-v1"'}
+                return 200, json.dumps([{
+                    "number": 15, "title": "Group C", "draft": False,
+                    "user": {"login": "winddd666"}, "head": {"sha": "e10526aaaa"},
+                    "updated_at": pr_state["updated_at"],
+                    "html_url": "https://github.com/winddd666/wagtail/pull/15",
+                }]), {"etag": '"etag-v1"'}
+            if "/pulls/15/reviews" in url:
+                return 200, json.dumps(pr_state["reviews"]), {}
+            if "/issues/15/comments" in url:
+                if pr_state["fail_comments"]:
+                    return 503, "Service Unavailable", {}
+                return 200, json.dumps(pr_state["comments"]), {}
+            raise AssertionError(url)
+
+        def fake_get(url: str, headers=None, timeout=15.0):
+            status, body, _ = fake_fetch(url, headers, timeout)
+            return status, body
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            w = UnifiedWatcher(st, http_get=fake_get)
+            w._http_get_ex = fake_fetch
+            try:
+                st.upsert_rule(
+                    rule_id="gh-pr-304", kind="github_prs", name="PR 304",
+                    config={"repo": "winddd666/wagtail", "track_reviews": True},
+                    interval_s=60, cooldown_s=0, priority="normal",
+                )
+                # 1) 200 init
+                r1 = w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+                self.assertTrue(r1["results"][0]["ok"])
+
+                # 2) 304 idle (no sub-endpoint debt) -> must NOT raise NameError and must not call sub-endpoints
+                pr_state["mode"] = "304"
+                calls.clear()
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                self.assertTrue(r2["results"][0]["ok"])
+                self.assertEqual(r2["immediate"], [])
+                self.assertEqual(len(calls), 1)
+
+                # 3) 200 with updated_at advance, comments endpoint 503 -> creates comment sync debt
+                pr_state["mode"] = "200"
+                pr_state["updated_at"] = "2026-12-10T02:00:00Z"
+                pr_state["fail_comments"] = True
+                r3 = w.poll_due(force=True, now_ts=1200.0, now_dt=daytime)
+                self.assertTrue(r3["results"][0]["ok"])
+
+                # 4) Next poll returns 304 on PR list, comments endpoint recovers -> must retry & emit comment
+                pr_state["mode"] = "304"
+                pr_state["fail_comments"] = False
+                pr_state["comments"] = [{
+                    "id": 99901, "created_at": "2026-12-10T02:00:00Z",
+                    "user": {"login": "winddd666"}, "body": "/review",
+                    "html_url": "https://github.com/winddd666/wagtail/pull/15#issuecomment-99901",
+                }]
+                r4 = w.poll_due(force=True, now_ts=1300.0, now_dt=daytime)
+                self.assertTrue(r4["results"][0]["ok"])
+                self.assertTrue(any("/review" in e["summary"] for e in r4["immediate"]))
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

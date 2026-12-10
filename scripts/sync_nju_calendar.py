@@ -67,7 +67,9 @@ def parse_events(feed):
             if not isinstance(value, dt.datetime) or value.utcoffset() is None:
                 raise ValueError("Expected scheduled date and time with a timezone")
             field.value = value.astimezone(ical_utc)
-            field.params.pop("TZID", None)
+            for param_key in list(field.params.keys()):
+                if param_key.upper() in ("TZID", "X-VOBJ-ORIGINAL-TZID"):
+                    field.params.pop(param_key, None)
         if event.dtend.value <= event.dtstart.value:
             raise ValueError("Expected course end after start")
         description = event.contents.get("description", [])
@@ -130,33 +132,30 @@ class Calendar:
 
 
 def _merge_existing_valarms(payload, existing_bytes):
-    try:
-        old_cals = list(vobject.readComponents(existing_bytes.decode("utf-8", errors="replace"), transform=False))
-        if not old_cals:
-            return payload
-        old_vevents = old_cals[0].contents.get("vevent", [])
-        if not old_vevents:
-            return payload
-        old_alarms = old_vevents[0].contents.get("valarm", [])
-        if not old_alarms:
-            return payload
-        new_cals = list(vobject.readComponents(payload.decode("utf-8"), transform=False))
-        if not new_cals or not new_cals[0].contents.get("vevent"):
-            return payload
-        new_ev = new_cals[0].contents["vevent"][0]
-        if not new_ev.contents.get("valarm"):
-            for alarm in old_alarms:
-                new_ev.add(alarm)
-        return new_cals[0].serialize().encode("utf-8")
-    except Exception:
+    old_cals = list(vobject.readComponents(existing_bytes.decode("utf-8", errors="replace"), transform=False))
+    if not old_cals:
         return payload
+    old_vevents = old_cals[0].contents.get("vevent", [])
+    if not old_vevents:
+        return payload
+    old_alarms = old_vevents[0].contents.get("valarm", [])
+    if not old_alarms:
+        return payload
+    new_cals = list(vobject.readComponents(payload.decode("utf-8"), transform=False))
+    if not new_cals or not new_cals[0].contents.get("vevent"):
+        return payload
+    new_ev = new_cals[0].contents["vevent"][0]
+    if not new_ev.contents.get("valarm"):
+        for alarm in old_alarms:
+            new_ev.add(alarm)
+    return new_cals[0].serialize().encode("utf-8")
 
 
 def sync(calendar, events, state_file):
     previous = json.loads(state_file.read_text()) if state_file.exists() else {}
     listed = calendar.list_events()
     state = {}
-    updated = removed = 0
+    updated = removed = skipped = 0
     for name, (payload, start) in events.items():
         fingerprint = hashlib.sha256(payload).hexdigest()
         etag = listed.get(name)
@@ -167,18 +166,25 @@ def sync(calendar, events, state_file):
             continue
         if etag is None or prev_entry.get("hash") != fingerprint:
             put_payload = payload
+            put_etag = etag
             if etag is not None:
                 try:
-                    _, _, existing_bytes = calendar.request("GET", name, allowed=(200,))
+                    _, get_headers, existing_bytes = calendar.request("GET", name, allowed=(200,))
                     put_payload = _merge_existing_valarms(payload, existing_bytes)
-                except Exception:
-                    put_payload = payload
-            condition = {"If-Match": etag} if etag else {"If-None-Match": "*"}
+                    put_etag = get_headers.get("ETag") or etag
+                except Exception as exc:
+                    # Never silently overwrite an existing event when we cannot read/preserve its VALARMs
+                    print(f"Warning: skipped {name} because existing event could not be read for VALARM preservation: {exc}")
+                    if prev_entry:
+                        state[name] = prev_entry
+                    skipped += 1
+                    continue
+            condition = {"If-Match": put_etag} if put_etag else {"If-None-Match": "*"}
             _, headers, _ = calendar.request(
                 "PUT", name, put_payload, allowed=(201, 204), **condition,
                 **{"Content-Type": "text/calendar; charset=utf-8"},
             )
-            etag = headers.get("ETag")
+            etag = headers.get("ETag") or put_etag
             updated += 1
         state[name] = {"hash": fingerprint, "start": start, "etag": etag}
     now = dt.datetime.now(UTC)
@@ -189,7 +195,7 @@ def sync(calendar, events, state_file):
     temporary = state_file.with_suffix(".tmp")
     temporary.write_text(json.dumps(state) + "\n")
     os.replace(temporary, state_file)
-    print(f"Feed events: {len(events)}. Upserted: {updated}. Removed upcoming: {removed}.")
+    print(f"Feed events: {len(events)}. Upserted: {updated}. Skipped: {skipped}. Removed upcoming: {removed}.")
 
 
 def main():

@@ -890,6 +890,7 @@ class UnifiedWatcher:
         watch_numbers = [int(n) for n in (cfg.get("numbers") or []) if str(n).strip().isdigit()]
         watch_author = str(cfg.get("author") or "").strip().lower()
         track_reviews = bool(cfg.get("track_reviews", True))
+        track_comments = bool(cfg.get("track_comments", track_reviews))
 
         prev_state = rule.get("state") if isinstance(rule.get("state"), dict) else None
         prev = prev_state.get("prs") if isinstance(prev_state, dict) else None
@@ -1118,7 +1119,7 @@ class UnifiedWatcher:
                                     )
                         new_rev_sync = info["updated_at"]
 
-            if track_reviews and prev_cmt_sync != info["updated_at"]:
+            if track_comments and prev_cmt_sync != info["updated_at"]:
                 st_c, body_c = self._http_get(
                     f"https://api.github.com/repos/{repo}/issues/{num}/comments?per_page=100",
                     gh_headers,

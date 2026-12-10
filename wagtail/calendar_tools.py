@@ -153,6 +153,22 @@ class CalendarTools:
         except (urllib.error.HTTPError, urllib.error.URLError, OSError):
             return None
 
+    def _fetch_event_with_etag(self, url: str) -> tuple[str | None, str | None]:
+        """Fetch an event's current ICS body and ETag from a single GET response."""
+        req = urllib.request.Request(url, None, {"Authorization": self._auth_header()}, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        try:
+            with opener.open(req, timeout=8) as response:
+                if response.status != 200:
+                    return None, None
+                etag = response.headers.get("ETag")
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise ValueError("日程数据过大，已中止更新")
+                return (etag.strip() if etag else None), body.decode("utf-8", errors="replace")
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+            return None, None
+
     def _find_event_by_uid(self, cal_url: str, uid: str) -> tuple[str, str | None, str]:
         body = QUERY_BY_UID.format(uid=xml_escape(uid)).encode("utf-8")
         reply = self._request("REPORT", cal_url, "1", body)
@@ -462,9 +478,11 @@ class CalendarTools:
         cal_url, resolved_name = self._resolve_writable_calendar(calendar)
         event_url, etag, ics_text = self._find_event_by_uid(cal_url, clean_uid)
         if not etag:
-            etag = self._fetch_etag(event_url)
-        if not etag:
-            raise ValueError("无法获取原日程 ETag，已拒绝无条件更新以防覆盖最新修改，请刷新后重试")
+            fetched_etag, fetched_ics = self._fetch_event_with_etag(event_url)
+            if not fetched_etag or not fetched_ics:
+                raise ValueError("无法获取原日程配对快照与 ETag，已拒绝无条件更新以防覆盖最新修改，请刷新后重试")
+            etag = fetched_etag
+            ics_text = fetched_ics
 
         cal = icalendar.Calendar.from_ical(ics_text)
         vevent = next((c for c in cal.walk("VEVENT") if str(c.get("UID", "")) == clean_uid), None)
