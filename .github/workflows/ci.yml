@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-test:
+    name: Python tests (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Validate pyproject.toml
+        run: python3 -c "import tomllib; tomllib.load(open('pyproject.toml', 'rb'))"
+      - name: Run full unit test suite
+        env:
+          PYTHONPATH: .
+        run: python3 -m unittest discover -s wagtail -t . -p 'test_*.py' -v
+
+  python-lint:
+    name: Ruff lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python3 -m pip install --no-cache-dir "ruff>=0.8"
+      - name: Run ruff check
+        run: ruff check .
+
+  rust-worker:
+    name: Rust edge_worker test & musl build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain & musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Run cargo test
+        run: cargo test --manifest-path edge_worker/Cargo.toml
+      - name: Run cargo clippy
+        run: cargo clippy --manifest-path edge_worker/Cargo.toml --all-targets
+      - name: Build static musl binary
+        run: cargo build --manifest-path edge_worker/Cargo.toml --release --target x86_64-unknown-linux-musl
+      - name: Verify static musl binary
+        run: |
+          BIN="edge_worker/target/x86_64-unknown-linux-musl/release/wagtail-edge-worker"
+          test -x "$BIN"
+          file "$BIN"
+          if readelf -l "$BIN" | grep -q "INTERP"; then
+            echo "ERROR: $BIN is dynamically linked (PT_INTERP present)" >&2
+            exit 1
+          fi
+          ls -lh "$BIN"

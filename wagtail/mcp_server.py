@@ -1008,7 +1008,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
         return morsel.value if morsel is not None else ""
 
     def _has_owner_session(self) -> bool:
-        token = self._cookie_value(OWNER_COOKIE_NAME) or self._cookie_value("jarvis_owner_session")
+        token = self._cookie_value(OWNER_COOKIE_NAME)
         return self.server.gateway_state.oauth.verify_owner_session(token)
 
     def _build_owner_cookie_header(self, token: str) -> str:
@@ -1740,8 +1740,8 @@ def main(argv: list[str] | None = None) -> int:
     passphrase = None
     if args.passphrase_file:
         passphrase = load_token_file(args.passphrase_file)
-    elif os.environ.get("WAGTAIL_MCP_PASSPHRASE") or os.environ.get("JARVIS_MCP_PASSPHRASE"):
-        passphrase = (os.environ.get("WAGTAIL_MCP_PASSPHRASE") or os.environ.get("JARVIS_MCP_PASSPHRASE") or "").strip()
+    elif os.environ.get("WAGTAIL_MCP_PASSPHRASE"):
+        passphrase = (os.environ.get("WAGTAIL_MCP_PASSPHRASE") or "").strip()
 
     srv = MCPGatewayServer(
         hub,

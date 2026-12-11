@@ -56,7 +56,7 @@ class HubClient:
         ca = base / "ca.crt"
         resolved_urls: list[str] | tuple[str, ...] | None = hub_urls
         if not resolved_urls:
-            env_urls = os.environ.get("WAGTAIL_HUB_URLS") or os.environ.get("JARVIS_HUB_URLS", "")
+            env_urls = os.environ.get("WAGTAIL_HUB_URLS", "")
             parsed_env = [u.strip() for u in env_urls.split(",") if u.strip()]
             if parsed_env:
                 resolved_urls = parsed_env

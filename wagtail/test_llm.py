@@ -41,7 +41,7 @@ class LLMClientUnitTests(unittest.TestCase):
                 ]),
                 encoding="utf-8",
             )
-            saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(("WAGTAIL_LLM_", "WAGTAIL_SMART_LLM_", "JARVIS_LLM_", "JARVIS_SMART_LLM_"))}
+            saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(("WAGTAIL_LLM_", "WAGTAIL_SMART_LLM_"))}
             try:
                 res = resolve_llm_profile("resident", env_files=[env_file], probe_local_magpie=False)
                 smart = resolve_llm_profile("smart", env_files=[env_file], probe_local_magpie=False)

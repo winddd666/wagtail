@@ -1,0 +1,17 @@
+[Unit]
+Description=Wagtail Rust Tier-0 Edge Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/wagtail-edge-worker \
+  --server https://hub.example.com \
+  --worker-id vps-node \
+  --token-file /etc/wagtail/worker.token \
+  --ca-cert /etc/wagtail/ca.crt
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

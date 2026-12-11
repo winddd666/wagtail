@@ -7,8 +7,6 @@ Supports two complementary layers:
 
 Webhook credentials are loaded from:
   ~/.config/wagtail-workers/<worker>-webhook.json
-with fallback to:
-  ~/.config/jarvis-workers/<worker>-webhook.json
 """
 
 from __future__ import annotations
@@ -22,7 +20,6 @@ import re
 import smtplib
 import ssl
 import subprocess
-import sys
 import urllib.error
 import urllib.request
 import uuid
@@ -31,7 +28,6 @@ from typing import Any
 
 CONFIG_DIRS = [
     Path("~/.config/wagtail-workers").expanduser(),
-    Path("~/.config/jarvis-workers").expanduser(),
 ]
 
 DEFAULT_DISPATCH_REPO = os.environ.get("WAGTAIL_DISPATCH_REPO", "").strip()

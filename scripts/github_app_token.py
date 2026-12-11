@@ -65,7 +65,7 @@ def gh_request(
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": API_VERSION,
-        "User-Agent": "jarvis-github-app-token",
+        "User-Agent": "wagtail-github-app-token",
     }
     if body is not None:
         data = json.dumps(body).encode("utf-8")

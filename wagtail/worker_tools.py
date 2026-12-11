@@ -77,7 +77,6 @@ class ExternalWorkerTools:
         self.config_dirs = config_dirs or [
             self.state_dir / "workers",
             Path("~/.config/wagtail-workers").expanduser(),
-            Path("~/.config/jarvis-workers").expanduser(),
         ]
         self.github_token_file = (
             Path(github_token_file)

@@ -33,7 +33,6 @@ from .core_state import (
     MAX_STANDING_CONTEXT_CHARS,
     VALID_MEMORY_KINDS,
     WagtailCoreStore,
-    utc_now,
 )
 from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
 from .protocol import MAX_TRANSCRIPT_CURSORS, sanitize_git_remote_url as _sanitize_git_remote_url
@@ -597,7 +596,6 @@ def sync_logical_sessions(
                     native_id = str(delta.get("native_session_id") or "").strip()
                     raw_ckey = str(delta.get("cursor_key") or f"{agent_kind}:{native_id}").strip()
                     store_ckey = f"{wid}:{raw_ckey}"
-                    prev_offset = int(delta.get("prev_offset") or 0)
                     new_offset = int(delta.get("new_offset") or 0)
                     has_more = bool(delta.get("has_more"))
                     file_mtime = float(delta.get("file_mtime") or 0.0)

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import shutil
 import ssl
@@ -24,7 +23,7 @@ from wagtail.protocol import MAX_BODY_BYTES, validate_server_url, write_token_fi
 from wagtail.ring_buffer import RingBuffer
 from wagtail.worker_py import PythonWorker
 
-RUST_BIN = ROOT / "edge_worker" / "target" / "release" / "nano-edge-worker"
+RUST_BIN = ROOT / "edge_worker" / "target" / "release" / "wagtail-edge-worker"
 
 
 def _http_req(
