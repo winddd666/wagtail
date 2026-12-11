@@ -287,7 +287,6 @@ restore_code_snapshot() {
       cp -a "$pyf" "$opt_dir/"
     fi
   done
-  rm -rf "$backup_dir"
 }
 
 rewrite_env_file_forward() {
@@ -460,6 +459,9 @@ migrate_control_plane_rollback() {
   if [[ -d "$NEW_OPT_DIR" && ! -e "$OLD_OPT_DIR" ]]; then
     log "moving $NEW_OPT_DIR -> $OLD_OPT_DIR"
     run_cmd mv "$NEW_OPT_DIR" "$OLD_OPT_DIR"
+  fi
+  if [[ "$DRY_RUN" != "1" && -d "$OLD_OPT_DIR/.pre-wagtail-code-backup" ]]; then
+    rm -rf "$OLD_OPT_DIR/.pre-wagtail-code-backup"
   fi
 
   if [[ -d "$NEW_WORKERS_DIR" && ! -e "$OLD_WORKERS_DIR" ]]; then
