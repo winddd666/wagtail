@@ -1,0 +1,21 @@
+[Unit]
+Description=Wagtail Core Daemon (Brain + State + Unified Watcher + Channel Bridge)
+After=network-online.target wagtail-hub.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wagtail
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/wagtail/state/llm.env
+ExecStart=/usr/bin/python3 -m wagtail.core_daemon \
+  --state-dir /opt/wagtail/state \
+  --hub-urls http://127.0.0.1:18780 \
+  --admin-token-file /opt/wagtail/cluster/admin.token \
+  --listen 127.0.0.1:18782 \
+  --bridge-token-file /opt/wagtail/state/channel_bridge.token
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

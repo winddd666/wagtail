@@ -23,8 +23,10 @@ dev = [
 ]
 
 [project.scripts]
+wagtail-core = "wagtail.core_daemon:main"
 wagtail-hub = "wagtail.control_plane:main"
 wagtail-mcp = "wagtail.mcp_server:main"
+wagtail-tg-adapter = "wagtail.tg_adapter:main"
 wagtail-tg-bot = "wagtail.telegram_bot:main"
 wagtail-worker = "wagtail.worker_py:main"
 wagtail-consolidate = "wagtail.consolidate:main"
@@ -32,7 +34,12 @@ wagtail-weixin = "wagtail.weixin_daemon:main"
 wagtail-repl = "wagtail.repl:main"
 
 [tool.setuptools]
-packages = ["wagtail"]
+packages = [
+    "wagtail",
+    "wagtail.brain",
+    "wagtail.watchers",
+    "wagtail.worker",
+]
 py-modules = [
     "context",
     "control",
