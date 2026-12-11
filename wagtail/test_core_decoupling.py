@@ -332,6 +332,152 @@ class CoreDecouplingTests(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_core_daemon_retries_transient_auto_dispatch_failure_on_next_tick(self):
+        bridge_token = "test-bridge-secret-token"
+        attempts: list[dict] = []
+
+        class _FlakyWorkerTools:
+            def execute_dispatch(self, payload: dict) -> dict:
+                attempts.append(dict(payload))
+                if len(attempts) == 1:
+                    return {"ok": False, "status": 503, "error": "transient 503"}
+                return {"ok": True, "task_id": "t-retry-ok"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(
+                hub=_FakeHub(),
+                state_dir=tmp,
+                chat_fn=lambda msgs, tools=None: {"role": "assistant", "content": "ok"},
+                worker_tools_factory=_FlakyWorkerTools,
+            )
+            brain.watch_store.upsert_rule(
+                rule_id="pr-watch",
+                kind="github_prs",
+                name="PR Watch",
+                interval_s=60,
+                priority="normal",
+                config={
+                    "repo": "winddd666/wagtail",
+                    "auto_dispatch": {
+                        "enabled": True,
+                        "mode": "auto",
+                        "workers": ["qbot"],
+                        "max_daily": 4,
+                    },
+                },
+            )
+            brain.watch_store.record_event(
+                rule_id="pr-watch",
+                dedup_key="pr:55:open",
+                priority="normal",
+                title="PR #55 ready",
+                summary="PR #55 opened",
+                url="https://github.com/winddd666/wagtail/pull/55",
+                payload={"event_type": "pr_open", "repo": "winddd666/wagtail", "pr_number": 55, "head_sha": "deadbeef"},
+                delivery_status="pending_immediate",
+            )
+            brain.watcher._http_get_ex = lambda url, headers=None, timeout_s=15.0: (200, "[]", {})
+
+            daemon = WagtailCoreDaemon(
+                brain,
+                bridge_token=bridge_token,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                enable_watcher=False,
+                polish_notifications=False,
+            )
+            daemon.start()
+            try:
+                t1 = dt.datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+                daemon.tick_watcher_once(now_dt=t1)
+                self.assertEqual(len(attempts), 1)
+
+                # Next tick with empty scan must retry failed worker while source event is still pending
+                t2 = dt.datetime(2026, 12, 11, 10, 2, tzinfo=ZoneInfo("Asia/Shanghai"))
+                daemon.tick_watcher_once(now_dt=t2)
+                self.assertEqual(len(attempts), 2)
+
+                # Third tick must NOT duplicate once succeeded
+                t3 = dt.datetime(2026, 12, 11, 10, 4, tzinfo=ZoneInfo("Asia/Shanghai"))
+                daemon.tick_watcher_once(now_dt=t3)
+                self.assertEqual(len(attempts), 2)
+            finally:
+                daemon.close()
+
+    def test_core_daemon_confirm_mode_stages_actionable_pending_approval(self):
+        bridge_token = "test-bridge-secret-token"
+        dispatched: list[dict] = []
+
+        class _StubWorkerTools:
+            def execute_dispatch(self, payload: dict) -> dict:
+                dispatched.append(dict(payload))
+                return {"ok": True, "task_id": "t-confirmed-1"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(
+                hub=_FakeHub(),
+                state_dir=tmp,
+                chat_fn=lambda msgs, tools=None: {"role": "assistant", "content": "ok"},
+                worker_tools_factory=_StubWorkerTools,
+            )
+            brain.watch_store.upsert_rule(
+                rule_id="pr-watch",
+                kind="github_prs",
+                name="PR Watch",
+                interval_s=60,
+                priority="normal",
+                config={
+                    "repo": "winddd666/wagtail",
+                    "auto_dispatch": {
+                        "enabled": True,
+                        "mode": "confirm",
+                        "workers": ["qbot"],
+                        "max_daily": 4,
+                    },
+                },
+            )
+            brain.watch_store.record_event(
+                rule_id="pr-watch",
+                dedup_key="pr:77:open",
+                priority="normal",
+                title="PR #77 ready",
+                summary="PR #77 opened",
+                url="https://github.com/winddd666/wagtail/pull/77",
+                payload={"event_type": "pr_open", "repo": "winddd666/wagtail", "pr_number": 77, "head_sha": "feedface"},
+                delivery_status="pending_immediate",
+            )
+            brain.watcher._http_get_ex = lambda url, headers=None, timeout_s=15.0: (200, "[]", {})
+
+            daemon = WagtailCoreDaemon(
+                brain,
+                bridge_token=bridge_token,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                enable_watcher=False,
+                polish_notifications=False,
+                owner_session_ids=["tg-1001"],
+            )
+            daemon.start()
+            try:
+                t1 = dt.datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+                res = daemon.tick_watcher_once(now_dt=t1)
+                self.assertEqual(res["dispatched"], 1)
+                self.assertEqual(dispatched, [])
+
+                # Owner replies "ok" via thin Telegram adapter -> triggers resolve_approval -> executes dispatch
+                api = _FakeTelegramAPI()
+                client = CoreBridgeClient(daemon.base_url, bridge_token)
+                adapter = WagtailTelegramAdapter(api, client, allowed_user_ids={1001})
+                self.assertTrue(
+                    adapter.handle_update(
+                        {"update_id": 10, "message": {"from": {"id": 1001}, "chat": {"id": 1001}, "text": "ok"}}
+                    )
+                )
+                self.assertEqual(len(dispatched), 1)
+                self.assertEqual(dispatched[0]["pr_number"], 77)
+            finally:
+                daemon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

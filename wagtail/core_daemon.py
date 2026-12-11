@@ -13,6 +13,7 @@ import pathlib
 import sys
 import threading
 import time
+import uuid
 from typing import Any
 
 from .brain import WagtailBrain
@@ -42,11 +43,17 @@ class WagtailCoreDaemon:
         enable_watcher: bool = True,
         watcher_tick_s: float = 60.0,
         polish_notifications: bool = True,
+        owner_session_ids: list[str] | None = None,
     ):
         self.brain = brain
         self.enable_watcher = bool(enable_watcher)
         self.watcher_tick_s = max(1.0, float(watcher_tick_s))
         self.polish_notifications = bool(polish_notifications)
+        if owner_session_ids is not None:
+            self.owner_session_ids = [s.strip() for s in owner_session_ids if s.strip()]
+        else:
+            raw_uids = os.environ.get("WAGTAIL_TG_ALLOWED_USER_IDS", "")
+            self.owner_session_ids = [f"tg-{u.strip()}" for u in raw_uids.split(",") if u.strip()]
         self._tick_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._watcher_thread: threading.Thread | None = None
@@ -207,25 +214,71 @@ class WagtailCoreDaemon:
                     }
                 )
             else:
-                self.brain.watch_store.record_event(
-                    rule_id=f"autodisp:{rid}",
-                    dedup_key=f"autodisp-confirm:{rid}:{dedup_scope}",
-                    priority="normal",
-                    title=f"待确认审查派单：{repo} PR #{pr_num}",
-                    summary=f"检测到 {plan['trigger_desc']}，待派发 workers={','.join(workers)}（{pr_url}）",
-                    url=pr_url,
-                    payload={"mode": "confirm", "workers": workers, "pr_number": pr_num},
-                    delivery_status="pending_immediate",
-                )
-                executed.append(
-                    {
-                        "mode": "confirm",
-                        "rule_id": rid,
-                        "repo": repo,
-                        "pr_number": pr_num,
-                        "workers": workers,
-                    }
-                )
+                # Stage actionable pending_approval in owner session(s) so replying "ok" executes dispatch
+                staged_sessions: list[str] = []
+                targets = self.owner_session_ids or ["tg-owner"]
+                aid = "wdisp-" + uuid.uuid4().hex[:12]
+                staged_ok = False
+                for sid in targets:
+                    try:
+                        st = self.brain.sessions.load(sid)
+                        if st.get("pending_approval"):
+                            continue
+                        st["pending_approval"] = {
+                            "approval_id": aid,
+                            "kind": "worker_dispatch",
+                            "params": {
+                                "worker": workers[0] if len(workers) == 1 else ",".join(workers),
+                                "workers": workers,
+                                "dispatch_repo": repo,
+                                "target_repo": repo,
+                                "pr_number": pr_num,
+                                "task_type": "review",
+                                "review_round": plan.get("review_round"),
+                                "head_sha": plan.get("head_sha"),
+                                "trigger_comment_id": plan.get("trigger_comment_id"),
+                                "message": plan["message"],
+                                "reason": f"Watcher confirm-mode dispatch ({plan['trigger_desc']})",
+                            },
+                        }
+                        self.brain.sessions.save(st)
+                        staged_sessions.append(sid)
+                        staged_ok = True
+                    except Exception:
+                        continue
+                if staged_ok:
+                    for w in workers:
+                        watcher.store.set_meta(f"auto_disp:{rid}:{dedup_scope}:{w}", f"confirm:{aid}")
+                    self.brain.watch_store.record_event(
+                        rule_id=f"autodisp:{rid}",
+                        dedup_key=f"autodisp-confirm:{rid}:{dedup_scope}",
+                        priority="normal",
+                        title=f"待确认审查派单：{repo} PR #{pr_num}",
+                        summary=(
+                            f"检测到 {plan['trigger_desc']}，待派发 workers={','.join(workers)}（{pr_url}）。\n"
+                            f"approval_id={aid}，回复 ok 批准执行，或回复 取消 放弃。"
+                        ),
+                        url=pr_url,
+                        payload={
+                            "mode": "confirm",
+                            "approval_id": aid,
+                            "workers": workers,
+                            "pr_number": pr_num,
+                            "sessions": staged_sessions,
+                        },
+                        delivery_status="pending_immediate",
+                    )
+                    executed.append(
+                        {
+                            "mode": "confirm",
+                            "approval_id": aid,
+                            "rule_id": rid,
+                            "repo": repo,
+                            "pr_number": pr_num,
+                            "workers": workers,
+                            "sessions": staged_sessions,
+                        }
+                    )
         return executed
 
     def tick_watcher_once(self, *, now_dt=None) -> dict[str, Any]:
@@ -233,7 +286,13 @@ class WagtailCoreDaemon:
         with self._tick_lock:
             poll_res = self.brain.watcher.poll_due(now_dt=now_dt)
             new_events = list(poll_res.get("immediate") or []) + list(poll_res.get("queued") or [])
-            dispatches = self._run_auto_dispatches(new_events, now_dt=now_dt)
+            seen_ids = {str(ev.get("id") or "") for ev in new_events if ev.get("id")}
+            pending_events = [
+                ev
+                for ev in self.brain.watch_store.list_pending_immediate(limit=50)
+                if str(ev.get("id") or "") not in seen_ids
+            ]
+            dispatches = self._run_auto_dispatches([*new_events, *pending_events], now_dt=now_dt)
             brief_slots: list[str] = []
             for slot, date_str in self.brain.watcher.due_brief_slots(now_dt=now_dt):
                 brief_text, digest_event_ids = self.brain.watcher.build_brief(slot=slot, now_dt=now_dt)
