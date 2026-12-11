@@ -233,8 +233,9 @@ migrate_sqlite_db_pair() {
 backup_code_snapshot() {
   local opt_dir="$1"
   local backup_dir="$opt_dir/.pre-wagtail-code-backup"
+  local tmp_dir="$opt_dir/.pre-wagtail-code-backup.tmp.$$"
   [[ -d "$opt_dir" ]] || return 0
-  if [[ -d "$backup_dir" ]]; then
+  if [[ -f "$backup_dir/.complete" ]]; then
     return 0
   fi
   if [[ ! -d "$opt_dir/wagtail" ]] && ! compgen -G "$opt_dir/*.py" >/dev/null; then
@@ -244,21 +245,35 @@ backup_code_snapshot() {
   if [[ "$DRY_RUN" == "1" ]]; then
     return 0
   fi
-  mkdir -p "$backup_dir"
+  rm -rf "$backup_dir" "$tmp_dir"
+  mkdir -p "$tmp_dir"
   if [[ -d "$opt_dir/wagtail" ]]; then
-    cp -a "$opt_dir/wagtail" "$backup_dir/wagtail"
+    cp -a "$opt_dir/wagtail" "$tmp_dir/wagtail"
   fi
   for pyf in "$opt_dir"/*.py; do
     if [[ -f "$pyf" ]]; then
-      cp -a "$pyf" "$backup_dir/"
+      cp -a "$pyf" "$tmp_dir/"
     fi
   done
+  printf 'complete\n' > "$tmp_dir/.complete"
+  mv "$tmp_dir" "$backup_dir"
+}
+
+verify_code_snapshot_for_rollback() {
+  local opt_dir="$1"
+  local backup_dir="$opt_dir/.pre-wagtail-code-backup"
+  [[ -d "$opt_dir" ]] || return 0
+  if [[ -d "$opt_dir/wagtail" ]] || compgen -G "$opt_dir/*.py" >/dev/null; then
+    if [[ ! -f "$backup_dir/.complete" ]]; then
+      die "missing or incomplete pre-migration code snapshot ($backup_dir/.complete); refusing to roll back DB without matching code"
+    fi
+  fi
 }
 
 restore_code_snapshot() {
   local opt_dir="$1"
   local backup_dir="$opt_dir/.pre-wagtail-code-backup"
-  [[ -d "$backup_dir" ]] || return 0
+  [[ -f "$backup_dir/.complete" ]] || return 0
   log "restoring pre-migration code snapshot from $backup_dir"
   if [[ "$DRY_RUN" == "1" ]]; then
     return 0
@@ -414,7 +429,10 @@ migrate_control_plane_forward() {
 migrate_control_plane_rollback() {
   log "starting rollback ($NEW_OPT_DIR -> $OLD_OPT_DIR)"
 
-  # 1. Stop & verify ALL current state writers before mutating state
+  # 1. Verify code snapshot integrity BEFORE mutating any units or SQLite state
+  verify_code_snapshot_for_rollback "$NEW_OPT_DIR"
+
+  # 2. Stop & verify ALL current state writers before mutating state
   stop_sys_unit_checked "wagtail-consolidate.timer" 1
   stop_sys_unit_checked "wagtail-consolidate.service" 0
   stop_sys_unit_checked "wagtail-hub.service" 1

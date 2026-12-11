@@ -287,6 +287,45 @@ class MigrationScriptTests(unittest.TestCase):
                 "# legacy v2.0.0 code\n",
             )
 
+    def test_incomplete_code_snapshot_recovered_on_retry_and_missing_snapshot_blocks_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            old_opt = root / "opt" / "nano-jarvis"
+            new_opt = root / "opt" / "wagtail"
+            sysd = root / "etc" / "systemd" / "system"
+            (new_opt / "state").mkdir(parents=True)
+            (new_opt / "wagtail").mkdir(parents=True)
+            sysd.mkdir(parents=True)
+
+            (new_opt / "wagtail" / "core_state.py").write_text("# legacy v2.0.0 code\n", encoding="utf-8")
+            (new_opt / "state" / "jarvis_core.db").write_bytes(b"legacy-db")
+            # Simulate an interrupted prior backup that left an empty backup dir without .complete
+            (new_opt / ".pre-wagtail-code-backup").mkdir()
+
+            env = {
+                "MIGRATE_OLD_OPT_DIR": str(old_opt),
+                "MIGRATE_NEW_OPT_DIR": str(new_opt),
+                "MIGRATE_SYSTEMD_DIR": str(sysd),
+            }
+            # Forward retry must overwrite the incomplete snapshot and publish .complete
+            self._run_migrate(env, "--role", "control-plane")
+            self.assertTrue((new_opt / ".pre-wagtail-code-backup" / ".complete").is_file())
+
+            # Removing .complete must make rollback refuse BEFORE touching wagtail_core.db
+            (new_opt / ".pre-wagtail-code-backup" / ".complete").unlink()
+            full_env = os.environ.copy()
+            full_env["MIGRATE_SKIP_SYSTEMCTL"] = "1"
+            full_env.update(env)
+            res = subprocess.run(
+                ["bash", str(MIGRATE_SCRIPT), "--role", "control-plane", "--rollback"],
+                env=full_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue((new_opt / "state" / "wagtail_core.db").is_file())
+            self.assertFalse((new_opt / "state" / "jarvis_core.db").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
