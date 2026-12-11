@@ -107,7 +107,6 @@ def resolve_scheduled_model(
 DEFAULT_ENV_FILES = (
     pathlib.Path.home() / ".config" / "wagtail" / "llm.env",
     pathlib.Path("/opt/wagtail/state/llm.env"),
-    pathlib.Path("/opt/nano-jarvis/state/llm.env"),
 )
 
 
@@ -145,7 +144,7 @@ def _merged_env(env_files: tuple[pathlib.Path, ...] | list[str | pathlib.Path] |
     for fp in reversed(files):
         merged.update(_parse_env_file(fp))
     for k, v in os.environ.items():
-        if k.startswith(("WAGTAIL_LLM_", "WAGTAIL_SMART_LLM_", "JARVIS_LLM_", "JARVIS_SMART_LLM_", "DEEPSEEK_")):
+        if k.startswith(("WAGTAIL_LLM_", "WAGTAIL_SMART_LLM_", "DEEPSEEK_")):
             merged[k] = v
     return merged
 
@@ -213,16 +212,16 @@ def resolve_llm_profile(
         return ""
 
     if role == "smart":
-        base_url = _env_first("WAGTAIL_SMART_LLM_BASE_URL", "WAGTAIL_LLM_BASE_URL", "JARVIS_SMART_LLM_BASE_URL", "JARVIS_LLM_BASE_URL")
-        model = _env_first("WAGTAIL_SMART_LLM_MODEL", "JARVIS_SMART_LLM_MODEL")
-        api_key = _env_first("WAGTAIL_SMART_LLM_API_KEY", "WAGTAIL_LLM_API_KEY", "JARVIS_SMART_LLM_API_KEY", "JARVIS_LLM_API_KEY")
-        timeout_raw = _env_first("WAGTAIL_SMART_LLM_TIMEOUT_S", "WAGTAIL_LLM_TIMEOUT_S", "JARVIS_SMART_LLM_TIMEOUT_S", "JARVIS_LLM_TIMEOUT_S")
+        base_url = _env_first("WAGTAIL_SMART_LLM_BASE_URL", "WAGTAIL_LLM_BASE_URL")
+        model = _env_first("WAGTAIL_SMART_LLM_MODEL")
+        api_key = _env_first("WAGTAIL_SMART_LLM_API_KEY", "WAGTAIL_LLM_API_KEY")
+        timeout_raw = _env_first("WAGTAIL_SMART_LLM_TIMEOUT_S", "WAGTAIL_LLM_TIMEOUT_S")
         default_model = DEFAULT_SMART_MODEL
     else:
-        base_url = _env_first("WAGTAIL_LLM_BASE_URL", "JARVIS_LLM_BASE_URL")
-        model = _env_first("WAGTAIL_LLM_MODEL", "JARVIS_LLM_MODEL")
-        api_key = _env_first("WAGTAIL_LLM_API_KEY", "JARVIS_LLM_API_KEY")
-        timeout_raw = _env_first("WAGTAIL_LLM_TIMEOUT_S", "JARVIS_LLM_TIMEOUT_S")
+        base_url = _env_first("WAGTAIL_LLM_BASE_URL")
+        model = _env_first("WAGTAIL_LLM_MODEL")
+        api_key = _env_first("WAGTAIL_LLM_API_KEY")
+        timeout_raw = _env_first("WAGTAIL_LLM_TIMEOUT_S")
         default_model = DEFAULT_RESIDENT_MODEL
 
     timeout_s = 90.0

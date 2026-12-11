@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
 from wagtail.protocol import write_token_file
 
-RUST_BIN = ROOT / "edge_worker" / "target" / "release" / "nano-edge-worker"
+RUST_BIN = ROOT / "edge_worker" / "target" / "release" / "wagtail-edge-worker"
 
 
 def _req(method: str, url: str, token: str, payload: dict | None = None) -> dict:
@@ -147,7 +147,7 @@ def main() -> int:
             print(f"Rust Tier-0 binary size: {bin_mb:.2f} MiB ({RUST_BIN})")
             print("| Worker | Idle RSS | Peak RSS (2 MiB flood) | Post RSS | Median RTT | Ring Dropped |")
             print("|---|---:|---:|---:|---:|---:|")
-            for name, wid in (("Tier-0 Rust (`nano-edge-worker`)", "bench-rs"), ("Tier-1 Python (`worker_py`)", "bench-py")):
+            for name, wid in (("Tier-0 Rust (`wagtail-edge-worker`)", "bench-rs"), ("Tier-1 Python (`worker_py`)", "bench-py")):
                 r = results[wid]
                 print(
                     f"| {name} | {r['idle_kb']/1024:.2f} MiB ({r['idle_kb']} KiB) | "

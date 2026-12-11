@@ -1432,7 +1432,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bot-token-file", help="Path to file containing Telegram Bot token (0600)")
     parser.add_argument(
         "--allowed-user-ids",
-        default=os.environ.get("WAGTAIL_TG_ALLOWED_USER_IDS") or os.environ.get("JARVIS_TG_ALLOWED_USER_IDS", ""),
+        default=os.environ.get("WAGTAIL_TG_ALLOWED_USER_IDS", ""),
         help="Comma-separated Telegram owner numeric user IDs",
     )
     parser.add_argument("--state-dir", default=str(pathlib.Path.home() / ".local" / "state" / "wagtail-tg"))
@@ -1483,7 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
     token = (
         load_token_file(args.bot_token_file)
         if args.bot_token_file
-        else (os.environ.get("WAGTAIL_TG_BOT_TOKEN") or os.environ.get("JARVIS_TG_BOT_TOKEN", "")).strip()
+        else os.environ.get("WAGTAIL_TG_BOT_TOKEN", "").strip()
     )
     if not token:
         raise ValueError("Provide --bot-token-file or WAGTAIL_TG_BOT_TOKEN")

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Deploy a git ref (default: main) of winddd666/wagtail cleanly to dmit-hk:/opt/nano-jarvis.
+# Deploy a git ref (default: main) of winddd666/wagtail cleanly to dmit-hk:/opt/wagtail.
 # Uses `git archive` so untracked files never leak, and never touches state/, mcp-state/, or tls/.
 set -euo pipefail
 
 REF="${1:-main}"
 DRY_RUN="${DRY_RUN:-0}"
 HOST="${WAGTAIL_DEPLOY_HOST:-dmit-hk}"
-REMOTE_DIR="${WAGTAIL_REMOTE_DIR:-/opt/nano-jarvis}"
+REMOTE_DIR="${WAGTAIL_REMOTE_DIR:-/opt/wagtail}"
 SSH_CFG="${WAGTAIL_SSH_CONFIG:-$HOME/.ssh/config}"
 
 REPO_ROOT="$(git -C "$(dirname "$0")/.." rev-parse --show-toplevel)"
@@ -50,8 +50,8 @@ git -C "$REPO_ROOT" archive --format=tar "$FULL_COMMIT" "${CORE_FILES[@]}" \
         cp -f \"\$tmp/scripts/github_app_token.py\" \"$REMOTE_DIR/wagtail/github_app_token.py\"
       fi
       printf '%s %s %s\n' '$FULL_COMMIT' '$REF' \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > \"$REMOTE_DIR/.deployed_commit\"
-      systemctl restart nano-jarvis-hub.service wagtail-tg-bot.service nano-jarvis-mcp.service
+      systemctl restart wagtail-hub.service wagtail-tg-bot.service wagtail-mcp.service
       sleep 2
-      systemctl is-active nano-jarvis-hub.service wagtail-tg-bot.service nano-jarvis-mcp.service
+      systemctl is-active wagtail-hub.service wagtail-tg-bot.service wagtail-mcp.service
       cat \"$REMOTE_DIR/.deployed_commit\"
     "

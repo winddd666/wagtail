@@ -115,7 +115,7 @@ class _InProcessHubBridge:
 class LogicalSessionLCMTests(unittest.TestCase):
     def test_legacy_db_schema_migration_and_three_layer_lcm_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
-            legacy_db = pathlib.Path(tmp) / "jarvis_core.db"
+            legacy_db = pathlib.Path(tmp) / "wagtail_core.db"
             conn = sqlite3.connect(str(legacy_db))
             conn.executescript(
                 """

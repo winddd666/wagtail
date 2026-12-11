@@ -1,4 +1,4 @@
-"""SEP-3415 MCP Events (webhook delivery) support for Wagtail / Nano Jarvis MCP Server.
+"""SEP-3415 MCP Events (webhook delivery) support for Wagtail MCP Server.
 
 Zero external dependencies (Python stdlib only). Implements:
 - events/list

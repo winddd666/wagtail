@@ -71,7 +71,6 @@ def resolve_deepseek_key() -> str | None:
 
     for dmit_env in (
         pathlib.Path("/opt/wagtail/state/deepseek.env"),
-        pathlib.Path("/opt/nano-jarvis/state/deepseek.env"),
     ):
         if dmit_env.is_file():
             try:
@@ -230,9 +229,7 @@ class WagtailCoreStore:
                 os.chmod(self.state_dir, 0o700)
             except OSError:
                 pass
-            preferred_db = self.state_dir / "wagtail_core.db"
-            legacy_db = self.state_dir / "jarvis_core.db"
-            self.db_path = preferred_db if (preferred_db.exists() or not legacy_db.exists()) else legacy_db
+            self.db_path = self.state_dir / "wagtail_core.db"
             is_new = not self.db_path.exists()
             self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
             if is_new:
@@ -1967,7 +1964,7 @@ def _build_cli() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Wagtail Core State CLI")
     parser.add_argument(
         "--state-dir",
-        default=os.environ.get("WAGTAIL_CORE_STATE_DIR") or os.environ.get("JARVIS_CORE_STATE_DIR") or "/opt/wagtail/state",
+        default=os.environ.get("WAGTAIL_CORE_STATE_DIR") or "/opt/wagtail/state",
         help="Directory holding wagtail_core.db (default: $WAGTAIL_CORE_STATE_DIR or /opt/wagtail/state)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)

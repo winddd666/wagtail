@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Wagtail Core Nightly Consolidator")
     parser.add_argument(
         "--state-dir",
-        default=os.environ.get("WAGTAIL_CORE_STATE_DIR") or os.environ.get("JARVIS_CORE_STATE_DIR") or "/opt/wagtail/state",
+        default=os.environ.get("WAGTAIL_CORE_STATE_DIR") or "/opt/wagtail/state",
     )
     parser.add_argument("--export-dir", default=None)
     parser.add_argument("--force", action="store_true")
