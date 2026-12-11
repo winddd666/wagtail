@@ -134,13 +134,42 @@ class WagtailCoreDaemon:
             self.brain.watch_store.mark_events_sent(all_ids)
         return 200, {"ok": True, "acked": len(ids)}
 
+    _RETRY_META_KEY = "core_daemon:auto_dispatch_retry"
+
+    def _load_retry_events(self) -> list[dict[str, Any]]:
+        raw = self.brain.watch_store.get_meta(self._RETRY_META_KEY, "")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_retry_events(self, events: list[dict[str, Any]]) -> None:
+        self.brain.watch_store.set_meta(
+            self._RETRY_META_KEY,
+            json.dumps(events[-50:], ensure_ascii=False, separators=(",", ":")),
+        )
+
     def _run_auto_dispatches(self, events: list[dict[str, Any]], *, now_dt=None) -> list[dict[str, Any]]:
         """Execute or enqueue confirmation notices for watcher events matching auto_dispatch."""
         watcher = self.brain.watcher
         plans = watcher.plan_auto_dispatches(events, now_dt=now_dt)
         if not plans:
+            # Clear retry entries that no longer produce any eligible plans (e.g. already dispatched)
+            if self._load_retry_events():
+                self._save_retry_events([])
             return []
+        # Map (rule_id, pr_number) -> source event so transient failures can persist independently of outbox ACK
+        ev_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        for ev in events:
+            p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            if p.get("pr_number") is not None:
+                ev_by_key[(str(ev.get("rule_id") or ""), int(p["pr_number"]))] = ev
+
         executed: list[dict[str, Any]] = []
+        next_retry: dict[str, dict[str, Any]] = {}
         wt = self.brain._worker_tools_factory()
         for plan in plans:
             rid = plan["rule_id"]
@@ -178,6 +207,10 @@ class WagtailCoreDaemon:
                     else:
                         err = str(dres.get("error") or dres.get("body") or f"HTTP {dres.get('status')}")[:180]
                         failed.append((w, err))
+                if failed:
+                    src_ev = ev_by_key.get((rid, pr_num))
+                    if src_ev is not None:
+                        next_retry[f"{rid}:{dedup_scope}"] = src_ev
                 if dispatched:
                     try:
                         cur_cnt = int(watcher.store.get_meta(day_key, "0") or "0")
@@ -195,7 +228,7 @@ class WagtailCoreDaemon:
                     lines.append("- 唤醒失败：" + "；".join(f"{w} ({err})" for w, err in failed))
                 self.brain.watch_store.record_event(
                     rule_id=f"autodisp:{rid}",
-                    dedup_key=f"autodisp:{rid}:{dedup_scope}",
+                    dedup_key=f"autodisp:{rid}:{dedup_scope}:{'ok' if not failed else 'partial'}",
                     priority="normal",
                     title=f"Auto-dispatch {repo} PR #{pr_num}",
                     summary="\n".join(lines),
@@ -214,12 +247,18 @@ class WagtailCoreDaemon:
                     }
                 )
             else:
-                # Stage actionable pending_approval in owner session(s) so replying "ok" executes dispatch
+                # Require explicit owner_session_ids (shared with channel adapter); never stage into a phantom fallback session
+                if not self.owner_session_ids:
+                    print(
+                        f"[wagtail-core] skipping confirm-mode auto_dispatch for {repo} PR #{pr_num}: "
+                        "no owner_session_ids configured (--allowed-user-ids / WAGTAIL_TG_ALLOWED_USER_IDS)",
+                        file=sys.stderr,
+                    )
+                    continue
                 staged_sessions: list[str] = []
-                targets = self.owner_session_ids or ["tg-owner"]
                 aid = "wdisp-" + uuid.uuid4().hex[:12]
                 staged_ok = False
-                for sid in targets:
+                for sid in self.owner_session_ids:
                     try:
                         st = self.brain.sessions.load(sid)
                         if st.get("pending_approval"):
@@ -279,6 +318,7 @@ class WagtailCoreDaemon:
                             "sessions": staged_sessions,
                         }
                     )
+        self._save_retry_events(list(next_retry.values()))
         return executed
 
     def tick_watcher_once(self, *, now_dt=None) -> dict[str, Any]:
@@ -287,12 +327,20 @@ class WagtailCoreDaemon:
             poll_res = self.brain.watcher.poll_due(now_dt=now_dt)
             new_events = list(poll_res.get("immediate") or []) + list(poll_res.get("queued") or [])
             seen_ids = {str(ev.get("id") or "") for ev in new_events if ev.get("id")}
+            retry_events = [
+                ev
+                for ev in self._load_retry_events()
+                if str(ev.get("id") or "") not in seen_ids
+            ]
+            for ev in retry_events:
+                if ev.get("id"):
+                    seen_ids.add(str(ev["id"]))
             pending_events = [
                 ev
                 for ev in self.brain.watch_store.list_pending_immediate(limit=50)
                 if str(ev.get("id") or "") not in seen_ids
             ]
-            dispatches = self._run_auto_dispatches([*new_events, *pending_events], now_dt=now_dt)
+            dispatches = self._run_auto_dispatches([*new_events, *retry_events, *pending_events], now_dt=now_dt)
             brief_slots: list[str] = []
             for slot, date_str in self.brain.watcher.due_brief_slots(now_dt=now_dt):
                 brief_text, digest_event_ids = self.brain.watcher.build_brief(slot=slot, now_dt=now_dt)
@@ -368,6 +416,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hub-urls", default=os.environ.get("WAGTAIL_HUB_URLS", ""))
     parser.add_argument("--admin-token-file", default=None)
     parser.add_argument("--ca-cert", default=None)
+    parser.add_argument(
+        "--allowed-user-ids",
+        default=os.environ.get("WAGTAIL_TG_ALLOWED_USER_IDS", ""),
+        help="Comma-separated owner numeric Telegram user IDs for confirm-mode approval routing",
+    )
     parser.add_argument("--listen", default=os.environ.get("WAGTAIL_CORE_LISTEN", "127.0.0.1:18782"))
     parser.add_argument(
         "--bridge-token-file",
@@ -414,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
         llm_profile=llm_profile,
         max_calls=args.max_calls,
     )
+    owner_sessions = [f"tg-{u.strip()}" for u in args.allowed_user_ids.split(",") if u.strip()]
     daemon = WagtailCoreDaemon(
         brain,
         bridge_token=bridge_token,
@@ -424,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_watcher=not args.disable_watcher,
         watcher_tick_s=args.watcher_tick_s,
         polish_notifications=not args.no_llm_polish,
+        owner_session_ids=owner_sessions,
     )
     daemon.serve_forever()
     return 0

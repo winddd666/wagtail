@@ -392,7 +392,13 @@ class CoreDecouplingTests(unittest.TestCase):
                 daemon.tick_watcher_once(now_dt=t1)
                 self.assertEqual(len(attempts), 1)
 
-                # Next tick with empty scan must retry failed worker while source event is still pending
+                # Even if the Telegram adapter ACKs all pending alerts before the next tick,
+                # persisted retry state must still retry the failed worker on recovery.
+                api = _FakeTelegramAPI()
+                adapter = WagtailTelegramAdapter(api, CoreBridgeClient(daemon.base_url, bridge_token), {1001})
+                adapter.poll_outbox_once()
+                self.assertEqual(brain.watch_store.list_pending_immediate(limit=50), [])
+
                 t2 = dt.datetime(2026, 12, 11, 10, 2, tzinfo=ZoneInfo("Asia/Shanghai"))
                 daemon.tick_watcher_once(now_dt=t2)
                 self.assertEqual(len(attempts), 2)
