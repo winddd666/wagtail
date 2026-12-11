@@ -36,6 +36,13 @@ from .guards import (  # noqa: E402
     _write_receipt_matches_target,
 )
 from .ops import BrainOpsMixin  # noqa: E402
+from .tool_packs import (  # noqa: E402
+    filter_schemas_for_packs,
+    format_tool_pack_catalog_hint,
+    make_tool_pack_loader_tool,
+    packs_for_skill,
+    route_initial_tool_packs,
+)
 from .types import BrainReply  # noqa: E402
 
 DEFAULT_SKILLS_DIR = pathlib.Path(__file__).resolve().parent.parent / "skills"
@@ -57,6 +64,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         extra_system_prompt: str = "",
         allow_direct_named_tasks: bool = False,
         expose_legacy_memory_tools: bool = False,
+        progressive_tools: bool = True,
         max_calls: int = 16,
         tool_output_chars: int = DEFAULT_TOOL_OUTPUT_CHARS,
         worker_tools_factory=None,
@@ -77,6 +85,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         self.extra_system_prompt = (extra_system_prompt or "").strip()
         self.allow_direct_named_tasks = bool(allow_direct_named_tasks)
         self.expose_legacy_memory_tools = bool(expose_legacy_memory_tools)
+        self.progressive_tools = bool(progressive_tools)
         self.chat_fn = chat_fn
         self.smart_chat_fn = smart_chat_fn
         self._scheduled_client_cache: dict[tuple[str, str, str], OpenAICompatClient] = {}
@@ -117,9 +126,12 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         *,
         bound_tmux: dict | None = None,
         on_demand_context: str = "",
+        tool_pack_hint: str = "",
     ) -> str:
         approval_section = _APPROVAL_PROMPT_DIRECT if self.allow_direct_named_tasks else _APPROVAL_PROMPT_STRICT
         parts = [_BASE_SYSTEM_PROMPT.format(approval_section=approval_section)]
+        if tool_pack_hint:
+            parts.append(tool_pack_hint)
         if self.extra_system_prompt:
             parts.append("\n## 渠道与格式要求\n" + self.extra_system_prompt)
         always_rules = self.core.load_always_rules_block()
@@ -144,6 +156,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         *,
         readonly_ops: bool = False,
         allow_calendar: bool = True,
+        active_packs: set[str] | None = None,
     ) -> tuple[ToolRegistry, MultiMachineTools, ExternalWorkerTools]:
         mm_tools = MultiMachineTools(
             self.hub,
@@ -162,7 +175,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         )
         watch_tools = WatchTools(self.watcher)
         calendar_tools = configured_calendar_tools() if allow_calendar else []
-        return ToolRegistry([
+        all_tools = [
             *mm_tools.tools(),
             *core_tools.tools(),
             *watch_tools.tools(),
@@ -171,7 +184,11 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
             *self.skills.tools(),
             *(self.memory.tools() if self.expose_legacy_memory_tools else ()),
             ctx.result_tool(),
-        ]), mm_tools, worker_tools
+        ]
+        if self.progressive_tools and active_packs is not None:
+            available_names = {t.name for t in all_tools}
+            all_tools.append(make_tool_pack_loader_tool(active_packs, available_names))
+        return ToolRegistry(all_tools), mm_tools, worker_tools
 
     def turn(
         self,
@@ -196,13 +213,23 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
         ctx = RequestContext(self.tool_output_chars)
-        registry, mm_tools, worker_tools = self._build_registry(
-            ctx, readonly_ops=readonly_ops, allow_calendar=allow_calendar
+        use_progressive = self.progressive_tools and not readonly_ops
+        active_packs: set[str] = (
+            route_initial_tool_packs(eff_text, bound_tmux=state.get("bound_tmux"))
+            if use_progressive
+            else set()
         )
-        schemas = registry.schemas()
+        registry, mm_tools, worker_tools = self._build_registry(
+            ctx,
+            readonly_ops=readonly_ops,
+            allow_calendar=allow_calendar,
+            active_packs=active_packs if use_progressive else None,
+        )
+        all_schemas = registry.schemas()
         events = EventSink()
 
         on_demand_ctx = self._load_on_demand_routine_context(eff_text)
+        tool_pack_hint = format_tool_pack_catalog_hint(active_packs) if use_progressive else ""
         messages: list[dict] = [
             {
                 "role": "system",
@@ -210,6 +237,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
                     state.get("summary") or "",
                     bound_tmux=state.get("bound_tmux"),
                     on_demand_context=on_demand_ctx,
+                    tool_pack_hint=tool_pack_hint,
                 ),
             },
             *list(state.get("recent_turns") or []),
@@ -226,7 +254,8 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         for step in range(eff_max_calls):
             is_final_step = step == eff_max_calls - 1
             has_pending = bool(mm_tools.pending_approvals or worker_tools.pending_approvals)
-            use_schemas = None if (has_pending or is_final_step) else schemas
+            current_schemas = filter_schemas_for_packs(all_schemas, active_packs) if use_progressive else all_schemas
+            use_schemas = None if (has_pending or is_final_step) else current_schemas
             model_calls += 1
             request_msgs = ctx.build(messages)
             if is_final_step and tool_trace and not has_pending:
@@ -272,6 +301,13 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
                     "tool",
                     {"tool_call_id": call["id"], "name": tname, "arguments": targs, "content": res},
                 )
+                if use_progressive and tname == "skill_load" and not res.startswith("错误："):
+                    try:
+                        sargs = json.loads(targs) if isinstance(targs, str) and targs.strip() else {}
+                    except Exception:
+                        sargs = {}
+                    for auto_pack in packs_for_skill(str(sargs.get("name") or "")):
+                        active_packs.add(auto_pack)
                 if "worker_busy" in res or res.strip() in ("错误：queued", "错误：dispatched"):
                     batch_had_busy = True
                 if res.startswith("错误："):
@@ -324,7 +360,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
                 for esc_step in range(4):
                     esc_final = esc_step == 3
                     esc_pending = bool(mm_tools.pending_approvals or worker_tools.pending_approvals)
-                    esc_schemas = None if (esc_pending or esc_final) else schemas
+                    esc_schemas = None if (esc_pending or esc_final) else all_schemas
                     model_calls += 1
                     esc_msg = self._call_model(ctx.build(messages), esc_schemas, tier="smart")
                     messages.append(esc_msg)
