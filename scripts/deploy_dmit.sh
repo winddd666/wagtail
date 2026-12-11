@@ -42,6 +42,9 @@ git -C "$REPO_ROOT" archive --format=tar "$FULL_COMMIT" "${CORE_FILES[@]}" \
       tar -xf - -C \"\$tmp\"
       cp -f \"\$tmp\"/*.py \"$REMOTE_DIR/\"
       mkdir -p \"$REMOTE_DIR/wagtail\"
+      if [[ -d \"\$tmp/wagtail/brain\" && -f \"$REMOTE_DIR/wagtail/brain.py\" ]]; then
+        rm -f \"$REMOTE_DIR/wagtail/brain.py\"
+      fi
       cp -rf \"\$tmp/wagtail/.\" \"$REMOTE_DIR/wagtail/\"
       if [[ -f \"\$tmp/scripts/dispatch_worker.py\" ]]; then
         cp -f \"\$tmp/scripts/dispatch_worker.py\" \"$REMOTE_DIR/wagtail/dispatch_worker.py\"

@@ -1,0 +1,19 @@
+[Unit]
+Description=Wagtail Thin Telegram Adapter (Channel Bridge Client)
+After=network-online.target wagtail-core.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wagtail
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m wagtail.tg_adapter \
+  --bot-token-file /opt/wagtail/state/telegram.token \
+  --allowed-user-ids <OWNER_TG_USER_ID> \
+  --core-url http://127.0.0.1:18782 \
+  --bridge-token-file /opt/wagtail/state/channel_bridge.token
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

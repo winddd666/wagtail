@@ -155,8 +155,12 @@ class ChannelBridgeServer:
         port: int = 0,
         tls_cert: str | None = None,
         tls_key: str | None = None,
+        extra_get_handlers: dict[str, Callable[[str | None], tuple[int, dict]]] | None = None,
+        extra_post_handlers: dict[str, Callable[[str | None, bytes], tuple[int, dict]]] | None = None,
     ):
         self.bridge = handler
+        self._extra_get = dict(extra_get_handlers or {})
+        self._extra_post = dict(extra_post_handlers or {})
         outer = self
 
         class _RequestHandler(http.server.BaseHTTPRequestHandler):
@@ -175,10 +179,16 @@ class ChannelBridgeServer:
                 if self.path == "/healthz":
                     self._write_json(200, {"ok": True, "service": "wagtail-channel-bridge"})
                     return
+                extra = outer._extra_get.get(self.path.split("?", 1)[0])
+                if extra is not None:
+                    code, resp = extra(self.headers.get("Authorization"))
+                    self._write_json(code, resp)
+                    return
                 self._write_json(404, {"ok": False, "error": "not_found"})
 
             def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/api/v1/channel/turn":
+                clean_path = self.path.split("?", 1)[0]
+                if clean_path != "/api/v1/channel/turn" and clean_path not in outer._extra_post:
                     self._write_json(404, {"ok": False, "error": "not_found"})
                     return
                 try:
@@ -190,7 +200,10 @@ class ChannelBridgeServer:
                     self._write_json(413, {"ok": False, "error": "payload too large"})
                     return
                 body = self.rfile.read(length) if length > 0 else b""
-                code, resp = outer.bridge.handle_http_turn(self.headers.get("Authorization"), body)
+                if clean_path == "/api/v1/channel/turn":
+                    code, resp = outer.bridge.handle_http_turn(self.headers.get("Authorization"), body)
+                else:
+                    code, resp = outer._extra_post[clean_path](self.headers.get("Authorization"), body)
                 self._write_json(code, resp)
 
         ssl_ctx: ssl.SSLContext | None = None
