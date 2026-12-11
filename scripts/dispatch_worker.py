@@ -20,7 +20,6 @@ import re
 import smtplib
 import ssl
 import subprocess
-import sys
 import urllib.error
 import urllib.request
 import uuid

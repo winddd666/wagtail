@@ -69,4 +69,8 @@ jobs:
           BIN="edge_worker/target/x86_64-unknown-linux-musl/release/wagtail-edge-worker"
           test -x "$BIN"
           file "$BIN"
+          if readelf -l "$BIN" | grep -q "INTERP"; then
+            echo "ERROR: $BIN is dynamically linked (PT_INTERP present)" >&2
+            exit 1
+          fi
           ls -lh "$BIN"

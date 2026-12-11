@@ -4,10 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import argparse
 import json
-import os
 import pathlib
 import re
 import sys
+from typing import Any
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:

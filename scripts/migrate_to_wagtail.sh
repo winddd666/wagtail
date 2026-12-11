@@ -74,6 +74,11 @@ log() {
   echo "[migrate:$ROLE] $*"
 }
 
+die() {
+  echo "[migrate:$ROLE] ERROR: $*" >&2
+  exit 1
+}
+
 run_cmd() {
   if [[ "$DRY_RUN" == "1" ]]; then
     log "DRY-RUN: $*"
@@ -104,6 +109,170 @@ ctl_user() {
     return 0
   fi
   systemctl --user "$@"
+}
+
+stop_sys_unit_checked() {
+  local u="$1"
+  local disable_unit="${2:-0}"
+  [[ -f "$SYSTEMD_DIR/$u" ]] || return 0
+  log "stopping system unit $u"
+  if [[ "$SKIP_SYSTEMCTL" == "1" || "$DRY_RUN" == "1" ]]; then
+    ctl_sys stop "$u"
+    if [[ "$disable_unit" == "1" ]]; then
+      ctl_sys disable "$u"
+    fi
+    return 0
+  fi
+  if ! systemctl stop "$u"; then
+    die "failed to stop active writer unit $u; aborting before mutating state"
+  fi
+  if systemctl is-active --quiet "$u"; then
+    die "unit $u is still active after stop; aborting before mutating state"
+  fi
+  if [[ "$disable_unit" == "1" ]]; then
+    systemctl disable "$u" || true
+  fi
+}
+
+stop_user_unit_checked() {
+  local u="$1"
+  local disable_unit="${2:-0}"
+  [[ -f "$USER_SYSTEMD_DIR/$u" ]] || return 0
+  log "stopping user unit $u"
+  if [[ "$SKIP_SYSTEMCTL" == "1" || "$DRY_RUN" == "1" ]]; then
+    ctl_user stop "$u"
+    if [[ "$disable_unit" == "1" ]]; then
+      ctl_user disable "$u"
+    fi
+    return 0
+  fi
+  if ! systemctl --user stop "$u"; then
+    die "failed to stop user unit $u; aborting before mutating state"
+  fi
+  if systemctl --user is-active --quiet "$u"; then
+    die "user unit $u is still active after stop; aborting before mutating state"
+  fi
+  if [[ "$disable_unit" == "1" ]]; then
+    systemctl --user disable "$u" || true
+  fi
+}
+
+checkpoint_sqlite_db() {
+  local db_path="$1"
+  [[ -f "$db_path" ]] || return 0
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "DRY-RUN: checkpoint SQLite WAL for $db_path"
+    return 0
+  fi
+  python3 - "$db_path" <<'PY'
+import pathlib, sqlite3, sys
+p = pathlib.Path(sys.argv[1])
+head = p.read_bytes()[:16]
+if not head.startswith(b"SQLite format 3"):
+    sys.exit(0)
+conn = sqlite3.connect(str(p), timeout=15.0)
+try:
+    row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if row and row[0] != 0:
+        raise RuntimeError(f"SQLite WAL checkpoint busy/blocked: {row}")
+finally:
+    conn.close()
+PY
+}
+
+migrate_sqlite_db_pair() {
+  local state_dir="$1"
+  local src_name="$2"
+  local dst_name="$3"
+  local src_db="$state_dir/$src_name"
+  local dst_db="$state_dir/$dst_name"
+
+  # Case A: Previous retry moved main DB but left orphaned WAL/SHM sidecars behind
+  if [[ ! -f "$src_db" && -f "$dst_db" ]]; then
+    if [[ -f "${src_db}-wal" ]]; then
+      if [[ -f "${dst_db}-wal" ]]; then
+        die "conflicting WAL files exist (${src_db}-wal and ${dst_db}-wal); refusing to proceed"
+      fi
+      log "recovering orphaned WAL sidecar ${src_db}-wal -> ${dst_db}-wal"
+      run_cmd mv "${src_db}-wal" "${dst_db}-wal"
+      if [[ -f "${src_db}-shm" && ! -f "${dst_db}-shm" ]]; then
+        run_cmd mv "${src_db}-shm" "${dst_db}-shm"
+      fi
+      checkpoint_sqlite_db "$dst_db"
+    elif [[ -f "${src_db}-shm" ]]; then
+      run_cmd rm -f "${src_db}-shm"
+    else
+      log "$dst_name already present; skipping DB rename"
+    fi
+    return 0
+  fi
+
+  # Case B: Both source and destination DB files exist -> refuse to guess
+  if [[ -f "$src_db" && -f "$dst_db" ]]; then
+    die "both $src_db and $dst_db exist; resolve manually before migrating"
+  fi
+
+  # Case C: Normal rename with pre-rename WAL checkpoint + sidecar move
+  if [[ -f "$src_db" ]]; then
+    checkpoint_sqlite_db "$src_db"
+    log "renaming $src_db -> $dst_db"
+    run_cmd mv "$src_db" "$dst_db"
+    for suffix in -wal -shm; do
+      if [[ -f "${src_db}${suffix}" ]]; then
+        run_cmd mv "${src_db}${suffix}" "${dst_db}${suffix}"
+      fi
+    done
+    # Verify no unmatched WAL remains under the old name
+    if [[ "$DRY_RUN" != "1" && -f "${src_db}-wal" ]]; then
+      die "unmatched WAL file ${src_db}-wal remained after rename"
+    fi
+    checkpoint_sqlite_db "$dst_db"
+  fi
+}
+
+backup_code_snapshot() {
+  local opt_dir="$1"
+  local backup_dir="$opt_dir/.pre-wagtail-code-backup"
+  [[ -d "$opt_dir" ]] || return 0
+  if [[ -d "$backup_dir" ]]; then
+    return 0
+  fi
+  if [[ ! -d "$opt_dir/wagtail" ]] && ! compgen -G "$opt_dir/*.py" >/dev/null; then
+    return 0
+  fi
+  log "backing up pre-migration code snapshot to $backup_dir"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    return 0
+  fi
+  mkdir -p "$backup_dir"
+  if [[ -d "$opt_dir/wagtail" ]]; then
+    cp -a "$opt_dir/wagtail" "$backup_dir/wagtail"
+  fi
+  for pyf in "$opt_dir"/*.py; do
+    if [[ -f "$pyf" ]]; then
+      cp -a "$pyf" "$backup_dir/"
+    fi
+  done
+}
+
+restore_code_snapshot() {
+  local opt_dir="$1"
+  local backup_dir="$opt_dir/.pre-wagtail-code-backup"
+  [[ -d "$backup_dir" ]] || return 0
+  log "restoring pre-migration code snapshot from $backup_dir"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    return 0
+  fi
+  if [[ -d "$backup_dir/wagtail" ]]; then
+    rm -rf "$opt_dir/wagtail"
+    cp -a "$backup_dir/wagtail" "$opt_dir/wagtail"
+  fi
+  for pyf in "$backup_dir"/*.py; do
+    if [[ -f "$pyf" ]]; then
+      cp -a "$pyf" "$opt_dir/"
+    fi
+  done
+  rm -rf "$backup_dir"
 }
 
 rewrite_env_file_forward() {
@@ -188,17 +357,14 @@ restore_unit_rollback() {
 migrate_control_plane_forward() {
   log "starting forward migration ($OLD_OPT_DIR -> $NEW_OPT_DIR)"
 
-  # 1. Stop legacy services before touching SQLite / directories
-  for u in nano-jarvis-hub.service nano-jarvis-mcp.service wagtail-tg-bot.service jarvis-consolidate.timer; do
-    if [[ -f "$SYSTEMD_DIR/$u" ]]; then
-      ctl_sys stop "$u" || true
-      if [[ "$u" != "wagtail-tg-bot.service" ]]; then
-        ctl_sys disable "$u" || true
-      fi
-    fi
-  done
+  # 1. Stop & verify ALL state writers (including running consolidate service) before touching SQLite/dirs
+  stop_sys_unit_checked "jarvis-consolidate.timer" 1
+  stop_sys_unit_checked "jarvis-consolidate.service" 0
+  stop_sys_unit_checked "nano-jarvis-hub.service" 1
+  stop_sys_unit_checked "nano-jarvis-mcp.service" 1
+  stop_sys_unit_checked "wagtail-tg-bot.service" 0
 
-  # 2. Move /opt/nano-jarvis -> /opt/wagtail (idempotent)
+  # 2. Move /opt/nano-jarvis -> /opt/wagtail (idempotent) + snapshot pre-migration code for safe rollback
   if [[ -d "$OLD_OPT_DIR" && ! -e "$NEW_OPT_DIR" ]]; then
     log "moving $OLD_OPT_DIR -> $NEW_OPT_DIR"
     run_cmd mv "$OLD_OPT_DIR" "$NEW_OPT_DIR"
@@ -207,20 +373,11 @@ migrate_control_plane_forward() {
   else
     log "neither $OLD_OPT_DIR nor $NEW_OPT_DIR exists; skipping directory move"
   fi
+  backup_code_snapshot "$NEW_OPT_DIR"
 
-  # 3. Rename SQLite jarvis_core.db -> wagtail_core.db (with -wal/-shm)
+  # 3. Checkpoint & rename SQLite jarvis_core.db -> wagtail_core.db (with WAL recovery guard)
   local state_dir="$NEW_OPT_DIR/state"
-  if [[ -f "$state_dir/jarvis_core.db" && ! -f "$state_dir/wagtail_core.db" ]]; then
-    log "renaming $state_dir/jarvis_core.db -> wagtail_core.db"
-    run_cmd mv "$state_dir/jarvis_core.db" "$state_dir/wagtail_core.db"
-    for suffix in -wal -shm; do
-      if [[ -f "$state_dir/jarvis_core.db${suffix}" ]]; then
-        run_cmd mv "$state_dir/jarvis_core.db${suffix}" "$state_dir/wagtail_core.db${suffix}"
-      fi
-    done
-  elif [[ -f "$state_dir/wagtail_core.db" ]]; then
-    log "wagtail_core.db already present; skipping DB rename"
-  fi
+  migrate_sqlite_db_pair "$state_dir" "jarvis_core.db" "wagtail_core.db"
 
   # 4. Rewrite legacy env vars in state/*.env
   for envf in "$state_dir/llm.env" "$state_dir/deepseek.env"; do
@@ -257,15 +414,14 @@ migrate_control_plane_forward() {
 migrate_control_plane_rollback() {
   log "starting rollback ($NEW_OPT_DIR -> $OLD_OPT_DIR)"
 
-  for u in wagtail-hub.service wagtail-mcp.service wagtail-tg-bot.service wagtail-consolidate.timer; do
-    if [[ -f "$SYSTEMD_DIR/$u" ]]; then
-      ctl_sys stop "$u" || true
-      if [[ "$u" != "wagtail-tg-bot.service" ]]; then
-        ctl_sys disable "$u" || true
-      fi
-    fi
-  done
+  # 1. Stop & verify ALL current state writers before mutating state
+  stop_sys_unit_checked "wagtail-consolidate.timer" 1
+  stop_sys_unit_checked "wagtail-consolidate.service" 0
+  stop_sys_unit_checked "wagtail-hub.service" 1
+  stop_sys_unit_checked "wagtail-mcp.service" 1
+  stop_sys_unit_checked "wagtail-tg-bot.service" 0
 
+  # 2. Restore legacy units & env files
   restore_unit_rollback "$SYSTEMD_DIR/nano-jarvis-hub.service" "$SYSTEMD_DIR/wagtail-hub.service"
   restore_unit_rollback "$SYSTEMD_DIR/nano-jarvis-mcp.service" "$SYSTEMD_DIR/wagtail-mcp.service"
   restore_unit_rollback "$SYSTEMD_DIR/jarvis-consolidate.service" "$SYSTEMD_DIR/wagtail-consolidate.service"
@@ -277,15 +433,11 @@ migrate_control_plane_rollback() {
     restore_env_file_rollback "$envf"
   done
 
-  if [[ -f "$state_dir/wagtail_core.db" && ! -f "$state_dir/jarvis_core.db" ]]; then
-    log "restoring $state_dir/wagtail_core.db -> jarvis_core.db"
-    run_cmd mv "$state_dir/wagtail_core.db" "$state_dir/jarvis_core.db"
-    for suffix in -wal -shm; do
-      if [[ -f "$state_dir/wagtail_core.db${suffix}" ]]; then
-        run_cmd mv "$state_dir/wagtail_core.db${suffix}" "$state_dir/jarvis_core.db${suffix}"
-      fi
-    done
-  fi
+  # 3. Checkpoint & restore SQLite wagtail_core.db -> jarvis_core.db
+  migrate_sqlite_db_pair "$state_dir" "wagtail_core.db" "jarvis_core.db"
+
+  # 4. Restore matching pre-migration code snapshot so legacy jarvis_core.db is opened by matching code
+  restore_code_snapshot "$NEW_OPT_DIR"
 
   if [[ -d "$NEW_OPT_DIR" && ! -e "$OLD_OPT_DIR" ]]; then
     log "moving $NEW_OPT_DIR -> $OLD_OPT_DIR"
@@ -318,12 +470,12 @@ migrate_worker_py_forward() {
   fi
 
   if [[ -f "$USER_SYSTEMD_DIR/nano-jarvis-worker.service" ]]; then
-    ctl_user stop nano-jarvis-worker.service || true
-    ctl_user disable nano-jarvis-worker.service || true
+    stop_user_unit_checked "nano-jarvis-worker.service" 1
     rewrite_unit_content_forward \
       "$USER_SYSTEMD_DIR/nano-jarvis-worker.service" \
       "$USER_SYSTEMD_DIR/wagtail-worker.service"
   elif [[ -f "$USER_SYSTEMD_DIR/wagtail-worker.service" ]]; then
+    stop_user_unit_checked "wagtail-worker.service" 0
     rewrite_unit_content_forward \
       "$USER_SYSTEMD_DIR/wagtail-worker.service" \
       "$USER_SYSTEMD_DIR/wagtail-worker.service"
@@ -338,10 +490,7 @@ migrate_worker_py_forward() {
 
 migrate_worker_py_rollback() {
   log "starting worker-py rollback"
-  if [[ -f "$USER_SYSTEMD_DIR/wagtail-worker.service" ]]; then
-    ctl_user stop wagtail-worker.service || true
-    ctl_user disable wagtail-worker.service || true
-  fi
+  stop_user_unit_checked "wagtail-worker.service" 1
   restore_unit_rollback \
     "$USER_SYSTEMD_DIR/nano-jarvis-worker.service" \
     "$USER_SYSTEMD_DIR/wagtail-worker.service"
@@ -366,15 +515,11 @@ migrate_worker_py_rollback() {
 
 migrate_worker_rs_forward() {
   log "starting worker-rs forward migration"
-  if [[ -f "$SYSTEMD_DIR/nano-edge-worker.service" ]]; then
-    ctl_sys stop nano-edge-worker.service || true
-    ctl_sys disable nano-edge-worker.service || true
-  fi
+  stop_sys_unit_checked "nano-edge-worker.service" 1
 
   if [[ -n "$RUST_BIN" ]]; then
     if [[ ! -f "$RUST_BIN" ]]; then
-      echo "[migrate:worker-rs] --rust-bin not found: $RUST_BIN" >&2
-      exit 1
+      die "--rust-bin not found: $RUST_BIN"
     fi
     log "installing $RUST_BIN -> $BIN_DIR/wagtail-edge-worker"
     if [[ "$DRY_RUN" != "1" ]]; then
@@ -405,10 +550,7 @@ migrate_worker_rs_forward() {
 
 migrate_worker_rs_rollback() {
   log "starting worker-rs rollback"
-  if [[ -f "$SYSTEMD_DIR/wagtail-edge-worker.service" ]]; then
-    ctl_sys stop wagtail-edge-worker.service || true
-    ctl_sys disable wagtail-edge-worker.service || true
-  fi
+  stop_sys_unit_checked "wagtail-edge-worker.service" 1
 
   restore_unit_rollback \
     "$SYSTEMD_DIR/nano-edge-worker.service" \

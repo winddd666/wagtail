@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import pathlib
+import sqlite3
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -165,6 +167,125 @@ class MigrationScriptTests(unittest.TestCase):
             self.assertTrue((old_wk / "qbot-webhook.json").is_file())
             self.assertTrue((user_sysd / "nano-jarvis-worker.service").is_file())
             self.assertFalse((user_sysd / "wagtail-worker.service").exists())
+
+    def test_abort_on_failed_stop_and_stops_consolidate_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            old_opt = root / "opt" / "nano-jarvis"
+            new_opt = root / "opt" / "wagtail"
+            sysd = root / "etc" / "systemd" / "system"
+            stub_bin = root / "stub-bin"
+            log_file = root / "systemctl.log"
+            (old_opt / "state").mkdir(parents=True)
+            sysd.mkdir(parents=True)
+            stub_bin.mkdir(parents=True)
+
+            (sysd / "nano-jarvis-hub.service").write_text("[Service]\n", encoding="utf-8")
+            (sysd / "jarvis-consolidate.timer").write_text("[Timer]\n", encoding="utf-8")
+            (sysd / "jarvis-consolidate.service").write_text("[Service]\n", encoding="utf-8")
+
+            # Stub systemctl that fails when stopping nano-jarvis-hub.service
+            stub = stub_bin / "systemctl"
+            stub.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> \"{log_file}\"\n"
+                f"if [[ \"$1\" == \"stop\" && \"$2\" == \"nano-jarvis-hub.service\" ]]; then exit 1; fi\n"
+                f"if [[ \"$1\" == \"is-active\" ]]; then exit 3; fi\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+            env["MIGRATE_SKIP_SYSTEMCTL"] = "0"
+            env["MIGRATE_OLD_OPT_DIR"] = str(old_opt)
+            env["MIGRATE_NEW_OPT_DIR"] = str(new_opt)
+            env["MIGRATE_SYSTEMD_DIR"] = str(sysd)
+
+            res = subprocess.run(
+                ["bash", str(MIGRATE_SCRIPT), "--role", "control-plane"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue(old_opt.exists())
+            self.assertFalse(new_opt.exists())
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertIn("stop jarvis-consolidate.service", calls)
+
+    def test_real_sqlite_wal_checkpoint_and_unmatched_wal_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            old_opt = root / "opt" / "nano-jarvis"
+            new_opt = root / "opt" / "wagtail"
+            sysd = root / "etc" / "systemd" / "system"
+            (old_opt / "state").mkdir(parents=True)
+            sysd.mkdir(parents=True)
+
+            # Create a real SQLite DB in WAL mode with an uncheckpointed committed row
+            db_path = old_opt / "state" / "jarvis_core.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE items (k TEXT PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT INTO items VALUES ('a', 'committed-in-wal')")
+            conn.commit()
+            conn.close()
+
+            # Simulate an interrupted prior run where main DB was moved but jarvis_core.db-wal was stranded
+            (new_opt / "state").mkdir(parents=True)
+            (old_opt / "state" / "jarvis_core.db").rename(new_opt / "state" / "wagtail_core.db")
+            if (old_opt / "state" / "jarvis_core.db-wal").exists():
+                (old_opt / "state" / "jarvis_core.db-wal").rename(new_opt / "state" / "jarvis_core.db-wal")
+            if (old_opt / "state" / "jarvis_core.db-shm").exists():
+                (old_opt / "state" / "jarvis_core.db-shm").rename(new_opt / "state" / "jarvis_core.db-shm")
+
+            env = {
+                "MIGRATE_OLD_OPT_DIR": str(old_opt),
+                "MIGRATE_NEW_OPT_DIR": str(new_opt),
+                "MIGRATE_SYSTEMD_DIR": str(sysd),
+            }
+            self._run_migrate(env, "--role", "control-plane")
+
+            check = sqlite3.connect(str(new_opt / "state" / "wagtail_core.db"))
+            try:
+                row = check.execute("SELECT v FROM items WHERE k='a'").fetchone()
+            finally:
+                check.close()
+            self.assertEqual(row, ("committed-in-wal",))
+            self.assertFalse((new_opt / "state" / "jarvis_core.db-wal").exists())
+
+    def test_rollback_restores_matching_code_snapshot_and_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            old_opt = root / "opt" / "nano-jarvis"
+            new_opt = root / "opt" / "wagtail"
+            sysd = root / "etc" / "systemd" / "system"
+            (old_opt / "state").mkdir(parents=True)
+            (old_opt / "wagtail").mkdir(parents=True)
+            sysd.mkdir(parents=True)
+
+            (old_opt / "wagtail" / "core_state.py").write_text("# legacy v2.0.0 code\n", encoding="utf-8")
+            (old_opt / "state" / "jarvis_core.db").write_bytes(b"legacy-db-bytes")
+
+            env = {
+                "MIGRATE_OLD_OPT_DIR": str(old_opt),
+                "MIGRATE_NEW_OPT_DIR": str(new_opt),
+                "MIGRATE_SYSTEMD_DIR": str(sysd),
+            }
+            self._run_migrate(env, "--role", "control-plane")
+            # Simulate deploying new v3 code after forward migration
+            (new_opt / "wagtail" / "core_state.py").write_text("# new v3.0 code\n", encoding="utf-8")
+
+            # Rollback must restore BOTH jarvis_core.db AND legacy v2.0.0 code snapshot
+            self._run_migrate(env, "--role", "control-plane", "--rollback")
+            self.assertTrue((old_opt / "state" / "jarvis_core.db").is_file())
+            self.assertEqual(
+                (old_opt / "wagtail" / "core_state.py").read_text(encoding="utf-8"),
+                "# legacy v2.0.0 code\n",
+            )
 
 
 if __name__ == "__main__":
