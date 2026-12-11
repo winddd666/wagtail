@@ -1,7 +1,6 @@
 """Safe file reading, directory listing, ripgrep search, and sandboxed shell execution mixin."""
 from __future__ import annotations
 
-import json
 import os
 import pathlib
 import re

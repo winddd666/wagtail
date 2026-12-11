@@ -5,7 +5,6 @@ import datetime as dt
 import gzip
 import hashlib
 from html.parser import HTMLParser
-import os
 import re
 import time
 import urllib.error

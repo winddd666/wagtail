@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
-import re
 import sys
 import threading
 import time
@@ -29,7 +28,7 @@ from .llm import LLMProfile, resolve_llm_profile
 from .protocol import TMUX_INTERRUPT_KEYS, TMUX_TARGET_RE, load_token_file
 from .session_sync import format_sync_report, sync_logical_sessions
 
-from .tg_api import TG_API_BASE, TelegramAPI  # noqa: F401
+from .tg_api import DEFAULT_BOT_COMMANDS, TG_API_BASE, TelegramAPI  # noqa: F401
 from .tg_format import (
     TG_EXTRA_SYSTEM_PROMPT,
     TG_MAX_TEXT_LEN,  # noqa: F401

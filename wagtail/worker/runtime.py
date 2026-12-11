@@ -5,7 +5,6 @@ import argparse
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import pathlib
 import shutil
 import sys

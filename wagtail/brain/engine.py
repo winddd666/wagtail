@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
-import re
 import sys
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
