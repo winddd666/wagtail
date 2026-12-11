@@ -1,14 +1,19 @@
 """Integration tests verifying wagtail-core <-> wagtail-tg-adapter decoupling."""
 from __future__ import annotations
 
+import datetime as dt
+import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 import urllib.request
+from zoneinfo import ZoneInfo
 
 from wagtail.brain import WagtailBrain
 from wagtail.core_daemon import WagtailCoreDaemon
 from wagtail.tg_adapter import CoreBridgeClient, WagtailTelegramAdapter
+from wagtail.tg_api import TelegramAPI
 
 
 class _FakeHub:
@@ -123,6 +128,207 @@ class CoreDecouplingTests(unittest.TestCase):
 
                 # Second poll returns 0 because event was acked
                 self.assertEqual(adapter2.poll_outbox_once(), 0)
+            finally:
+                daemon.close()
+
+    def test_tg_adapter_run_forever_calls_real_telegram_api_get_updates(self):
+        bridge_token = "test-bridge-secret-token"
+
+        def fake_chat(messages, tools=None):
+            return {"role": "assistant", "content": "poll-ok"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(hub=_FakeHub(), state_dir=tmp, chat_fn=fake_chat)
+            daemon = WagtailCoreDaemon(
+                brain,
+                bridge_token=bridge_token,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                enable_watcher=False,
+                polish_notifications=False,
+            )
+            daemon.start()
+            try:
+                api = TelegramAPI("123:fake-token")
+                core = CoreBridgeClient(daemon.base_url, bridge_token)
+                adapter = WagtailTelegramAdapter(api, core, allowed_user_ids={1001}, outbox_poll_s=60.0)
+                tg_calls: list[tuple[str, dict]] = []
+
+                real_urlopen = urllib.request.urlopen
+
+                def fake_urlopen(req, *args, **kwargs):
+                    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+                    if "api.telegram.org" in url:
+                        method = url.rsplit("/", 1)[-1]
+                        body = json.loads(req.data.decode("utf-8")) if req.data else {}
+                        tg_calls.append((method, body))
+                        if method == "getUpdates":
+                            adapter.stop()
+                            payload = {
+                                "ok": True,
+                                "result": [
+                                    {
+                                        "update_id": 7,
+                                        "message": {
+                                            "from": {"id": 1001},
+                                            "chat": {"id": 1001},
+                                            "text": "ping-via-poll",
+                                        },
+                                    }
+                                ],
+                            }
+                        else:
+                            payload = {"ok": True, "result": {"message_id": 1}}
+                        resp = io.BytesIO(json.dumps(payload).encode("utf-8"))
+                        resp.status = 200
+                        return resp
+                    return real_urlopen(req, *args, **kwargs)
+
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    adapter.run_forever(poll_timeout_s=12)
+
+                methods = [m for m, _ in tg_calls]
+                self.assertIn("getUpdates", methods)
+                self.assertIn("sendMessage", methods)
+                get_upd_body = next(b for m, b in tg_calls if m == "getUpdates")
+                self.assertEqual(get_upd_body.get("timeout"), 12)
+            finally:
+                daemon.close()
+
+    def test_core_daemon_enqueues_due_brief_and_consumes_digest_events_on_ack(self):
+        bridge_token = "test-bridge-secret-token"
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(
+                hub=_FakeHub(),
+                state_dir=tmp,
+                chat_fn=lambda msgs, tools=None: {"role": "assistant", "content": "ok"},
+            )
+            daemon = WagtailCoreDaemon(
+                brain,
+                bridge_token=bridge_token,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                enable_watcher=False,
+                polish_notifications=False,
+            )
+            daemon.start()
+            try:
+                digest_ev = brain.watch_store.record_event(
+                    rule_id="rss-news",
+                    dedup_key="item-1",
+                    priority="normal",
+                    title="Morning Digest Item",
+                    summary="Some news",
+                    url=None,
+                    payload={},
+                    delivery_status="queued_digest",
+                )
+                self.assertIsNotNone(digest_ev)
+                morning_dt = dt.datetime(2026, 12, 11, 9, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+                res = daemon.tick_watcher_once(now_dt=morning_dt)
+                self.assertIn("morning", res["brief_slots"])
+
+                api = _FakeTelegramAPI()
+                client = CoreBridgeClient(daemon.base_url, bridge_token)
+                adapter = WagtailTelegramAdapter(api, client, allowed_user_ids={1001})
+                delivered = adapter.poll_outbox_once()
+                self.assertEqual(delivered, 1)
+                self.assertIn("Morning Digest Item", api.sent[0][1])
+
+                # Digest event bundled in the morning brief must now be marked sent
+                remaining_digest = brain.watch_store.list_events(status="queued_digest", limit=20)
+                self.assertEqual(remaining_digest, [])
+            finally:
+                daemon.close()
+
+    def test_core_daemon_executes_configured_auto_dispatch_on_tick(self):
+        bridge_token = "test-bridge-secret-token"
+        dispatched_payloads: list[dict] = []
+
+        class _StubWorkerTools:
+            def execute_dispatch(self, payload: dict) -> dict:
+                dispatched_payloads.append(dict(payload))
+                return {"ok": True, "task_id": "t-auto-1"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(
+                hub=_FakeHub(),
+                state_dir=tmp,
+                chat_fn=lambda msgs, tools=None: {"role": "assistant", "content": "ok"},
+                worker_tools_factory=_StubWorkerTools,
+            )
+            # Configure a github_prs rule with auto_dispatch enabled and stub HTTP fetch
+            brain.watch_store.upsert_rule(
+                rule_id="pr-watch",
+                kind="github_prs",
+                name="PR Watch",
+                interval_s=60,
+                priority="normal",
+                config={
+                    "repo": "winddd666/wagtail",
+                    "auto_dispatch": {
+                        "enabled": True,
+                        "mode": "auto",
+                        "workers": ["qbot"],
+                        "max_daily": 4,
+                    },
+                },
+            )
+            pr_responses = [
+                # First poll establishes baseline (empty)
+                (200, json.dumps([]), {}),
+                # Second poll introduces PR #42 ready for review
+                (
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "number": 42,
+                                "title": "Add core daemon",
+                                "draft": False,
+                                "html_url": "https://github.com/winddd666/wagtail/pull/42",
+                                "user": {"login": "winddd666"},
+                                "head": {"sha": "abc1234"},
+                                "updated_at": "2026-12-11T09:00:00Z",
+                            }
+                        ]
+                    ),
+                    {},
+                ),
+            ]
+            idx = {"i": 0}
+
+            def fake_http_ex(url, headers=None, timeout_s=15.0):
+                if "/issues/42/comments" in url or "/pulls/42/reviews" in url:
+                    return 200, "[]", {}
+                cur = min(idx["i"], len(pr_responses) - 1)
+                idx["i"] += 1
+                return pr_responses[cur]
+
+            brain.watcher._http_get_ex = fake_http_ex
+
+            daemon = WagtailCoreDaemon(
+                brain,
+                bridge_token=bridge_token,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                enable_watcher=False,
+                polish_notifications=False,
+            )
+            daemon.start()
+            try:
+                t1 = dt.datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+                daemon.tick_watcher_once(now_dt=t1)
+                self.assertEqual(dispatched_payloads, [])
+
+                t2 = dt.datetime(2026, 12, 11, 10, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+                # Force rule due by resetting last_checked_at
+                brain.watch_store.update_rule_scan("pr-watch", state=brain.watch_store.get_rule("pr-watch")["state"], checked_at=0.0)
+                res = daemon.tick_watcher_once(now_dt=t2)
+                self.assertEqual(res["dispatched"], 1)
+                self.assertEqual(len(dispatched_payloads), 1)
+                self.assertEqual(dispatched_payloads[0]["worker"], "qbot")
+                self.assertEqual(dispatched_payloads[0]["pr_number"], 42)
             finally:
                 daemon.close()
 

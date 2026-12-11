@@ -188,7 +188,7 @@ class WagtailTelegramAdapter:
         try:
             while not self._stop_event.is_set():
                 try:
-                    updates = self.api.get_updates(offset=self._offset, timeout_s=poll_timeout_s)
+                    updates = self.api.get_updates(offset=self._offset, timeout=poll_timeout_s)
                     for upd in updates:
                         uid = int(upd.get("update_id") or 0)
                         if uid >= self._offset:

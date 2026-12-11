@@ -111,16 +111,132 @@ class WagtailCoreDaemon:
             return 400, {"ok": False, "error": "event_ids must be a list"}
         ids = [str(x).strip() for x in payload["event_ids"] if str(x).strip()]
         if ids:
-            self.brain.watch_store.mark_events_sent(ids)
+            # Also consume any underlying queued_digest event IDs bundled inside brief outbox entries
+            extra_ids: list[str] = []
+            id_set = set(ids)
+            for pending_ev in self.brain.watch_store.list_pending_immediate(limit=200):
+                ev_id = str(pending_ev.get("id") or pending_ev.get("event_id") or "")
+                if ev_id in id_set:
+                    ev_payload = pending_ev.get("payload")
+                    if isinstance(ev_payload, dict):
+                        for did in ev_payload.get("digest_event_ids") or []:
+                            did_s = str(did).strip()
+                            if did_s:
+                                extra_ids.append(did_s)
+            all_ids = list(dict.fromkeys([*ids, *extra_ids]))
+            self.brain.watch_store.mark_events_sent(all_ids)
         return 200, {"ok": True, "acked": len(ids)}
 
-    def tick_watcher_once(self) -> dict[str, Any]:
-        """Run one synchronous UnifiedWatcher poll_due + due brief slot check."""
+    def _run_auto_dispatches(self, events: list[dict[str, Any]], *, now_dt=None) -> list[dict[str, Any]]:
+        """Execute or enqueue confirmation notices for watcher events matching auto_dispatch."""
+        watcher = self.brain.watcher
+        plans = watcher.plan_auto_dispatches(events, now_dt=now_dt)
+        if not plans:
+            return []
+        executed: list[dict[str, Any]] = []
+        wt = self.brain._worker_tools_factory()
+        for plan in plans:
+            rid = plan["rule_id"]
+            dedup_scope = plan["dedup_scope"]
+            day_key = plan["day_meta_key"]
+            repo = plan["repo"]
+            pr_num = int(plan["pr_number"])
+            pr_url = f"https://github.com/{repo}/pull/{pr_num}"
+            workers = list(plan["workers"])
+
+            if plan["mode"] == "auto":
+                dispatched: list[tuple[str, str]] = []
+                failed: list[tuple[str, str]] = []
+                for w in workers:
+                    try:
+                        dres = wt.execute_dispatch(
+                            {
+                                "worker": w,
+                                "dispatch_repo": repo,
+                                "target_repo": repo,
+                                "pr_number": pr_num,
+                                "task_type": "review",
+                                "review_round": plan.get("review_round"),
+                                "head_sha": plan.get("head_sha"),
+                                "trigger_comment_id": plan.get("trigger_comment_id"),
+                                "message": plan["message"],
+                            }
+                        )
+                    except Exception as exc:
+                        dres = {"ok": False, "error": str(exc)}
+                    if dres.get("ok"):
+                        tid = str(dres.get("task_id") or "1")
+                        watcher.store.set_meta(f"auto_disp:{rid}:{dedup_scope}:{w}", tid)
+                        dispatched.append((w, tid))
+                    else:
+                        err = str(dres.get("error") or dres.get("body") or f"HTTP {dres.get('status')}")[:180]
+                        failed.append((w, err))
+                if dispatched:
+                    try:
+                        cur_cnt = int(watcher.store.get_meta(day_key, "0") or "0")
+                    except ValueError:
+                        cur_cnt = 0
+                    watcher.store.set_meta(day_key, str(cur_cnt + 1))
+                lines = [
+                    f"🤖 Wagtail 自动派发审查（{plan['trigger_desc']}）",
+                    f"- 对象：{repo} PR #{pr_num}",
+                    f"- 链接：{pr_url}",
+                ]
+                if dispatched:
+                    lines.append("- 已唤醒：" + "；".join(f"{w} ({tid})" for w, tid in dispatched))
+                if failed:
+                    lines.append("- 唤醒失败：" + "；".join(f"{w} ({err})" for w, err in failed))
+                self.brain.watch_store.record_event(
+                    rule_id=f"autodisp:{rid}",
+                    dedup_key=f"autodisp:{rid}:{dedup_scope}",
+                    priority="normal",
+                    title=f"Auto-dispatch {repo} PR #{pr_num}",
+                    summary="\n".join(lines),
+                    url=pr_url,
+                    payload={"mode": "auto", "dispatched": dispatched, "failed": failed},
+                    delivery_status="pending_immediate",
+                )
+                executed.append(
+                    {
+                        "mode": "auto",
+                        "rule_id": rid,
+                        "repo": repo,
+                        "pr_number": pr_num,
+                        "dispatched": dispatched,
+                        "failed": failed,
+                    }
+                )
+            else:
+                self.brain.watch_store.record_event(
+                    rule_id=f"autodisp:{rid}",
+                    dedup_key=f"autodisp-confirm:{rid}:{dedup_scope}",
+                    priority="normal",
+                    title=f"待确认审查派单：{repo} PR #{pr_num}",
+                    summary=f"检测到 {plan['trigger_desc']}，待派发 workers={','.join(workers)}（{pr_url}）",
+                    url=pr_url,
+                    payload={"mode": "confirm", "workers": workers, "pr_number": pr_num},
+                    delivery_status="pending_immediate",
+                )
+                executed.append(
+                    {
+                        "mode": "confirm",
+                        "rule_id": rid,
+                        "repo": repo,
+                        "pr_number": pr_num,
+                        "workers": workers,
+                    }
+                )
+        return executed
+
+    def tick_watcher_once(self, *, now_dt=None) -> dict[str, Any]:
+        """Run one synchronous UnifiedWatcher poll_due + auto_dispatch + due brief slot check."""
         with self._tick_lock:
-            poll_res = self.brain.watcher.poll_due()
+            poll_res = self.brain.watcher.poll_due(now_dt=now_dt)
+            new_events = list(poll_res.get("immediate") or []) + list(poll_res.get("queued") or [])
+            dispatches = self._run_auto_dispatches(new_events, now_dt=now_dt)
             brief_slots: list[str] = []
-            for slot, date_str in self.brain.watcher.due_brief_slots():
-                brief_text = self.brain.watcher.build_brief(slot=slot)
+            for slot, date_str in self.brain.watcher.due_brief_slots(now_dt=now_dt):
+                brief_text, digest_event_ids = self.brain.watcher.build_brief(slot=slot, now_dt=now_dt)
                 if brief_text:
                     self.brain.watch_store.record_event(
                         rule_id=f"brief:{slot}",
@@ -129,14 +245,19 @@ class WagtailCoreDaemon:
                         title=f"{slot} brief ({date_str})",
                         summary=brief_text,
                         url=None,
-                        payload={"slot": slot, "date": date_str},
+                        payload={
+                            "slot": slot,
+                            "date": date_str,
+                            "digest_event_ids": list(digest_event_ids),
+                        },
                         delivery_status="pending_immediate",
                     )
                     self.brain.watcher.mark_brief_sent(slot, date_str)
                     brief_slots.append(slot)
             return {
-                "scanned": len(poll_res.get("scanned", [])),
-                "immediate_queued": len(poll_res.get("immediate", [])),
+                "checked": int(poll_res.get("checked") or 0),
+                "immediate_queued": len(poll_res.get("immediate") or []),
+                "dispatched": len(dispatches),
                 "brief_slots": brief_slots,
             }
 
