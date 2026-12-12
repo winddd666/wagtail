@@ -13,10 +13,6 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-import vobject
-from vobject.icalendar import registerTzid, utc as ical_utc
-
-
 UTC = dt.timezone.utc
 DAV = {"d": "DAV:"}
 DISCOVER = b'<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>'
@@ -51,6 +47,9 @@ def read_feed(source):
 
 
 def parse_events(feed):
+    import vobject
+    from vobject.icalendar import registerTzid, utc as ical_utc
+
     calendars = list(vobject.readComponents(feed.decode("utf-8-sig"), transform=False))
     if len(calendars) != 1 or calendars[0].name != "VCALENDAR":
         raise ValueError("Expected one iCalendar feed")
@@ -94,6 +93,12 @@ def parse_events(feed):
     return events
 
 
+class CalDAVStatusError(ValueError):
+    def __init__(self, method, status):
+        super().__init__(f"CalDAV {method} returned HTTP {status}")
+        self.status = status
+
+
 class Calendar:
     def __init__(self, base, credential_file):
         self.base = base.rstrip("/") + "/"
@@ -113,7 +118,7 @@ class Calendar:
             response = error
         with response:
             if response.status not in allowed:
-                raise ValueError(f"CalDAV {method} returned HTTP {response.status}")
+                raise CalDAVStatusError(method, response.status)
             return response.status, response.headers, response.read()
 
     def list_events(self):
@@ -132,6 +137,8 @@ class Calendar:
 
 
 def _merge_existing_valarms(payload, existing_bytes):
+    import vobject
+
     old_cals = list(vobject.readComponents(existing_bytes.decode("utf-8", errors="replace"), transform=False))
     if not old_cals:
         return payload
@@ -151,51 +158,79 @@ def _merge_existing_valarms(payload, existing_bytes):
     return new_cals[0].serialize().encode("utf-8")
 
 
+def _save_state(state_file, state):
+    temporary = state_file.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state) + "\n")
+    os.replace(temporary, state_file)
+
+
 def sync(calendar, events, state_file):
     previous = json.loads(state_file.read_text()) if state_file.exists() else {}
     listed = calendar.list_events()
-    state = {}
+    # Keep the prior record until an event is confirmed or intentionally retired.
+    state = dict(previous)
     updated = removed = skipped = 0
+
+    def write_event(method, name, *args, **kwargs):
+        try:
+            return calendar.request(method, name, *args, **kwargs)
+        except CalDAVStatusError as exc:
+            if exc.status in (409, 412):
+                # A fresh listing next run can retry; never discard the conditional write.
+                print(f"Warning: deferred {method} for {name} (HTTP {exc.status}).")
+                return None
+            _save_state(state_file, state)
+            raise
+        except OSError:
+            _save_state(state_file, state)
+            raise
+
     for name, (payload, start) in events.items():
         fingerprint = hashlib.sha256(payload).hexdigest()
         etag = listed.get(name)
         prev_entry = previous.get(name) or {}
         if etag is not None and prev_entry.get("hash") == fingerprint:
-            # Feed payload unchanged: preserve user edits (e.g. VALARM reminders) and accept latest ETag
+            # Preserve server-side edits when the feed payload is unchanged.
             state[name] = {"hash": fingerprint, "start": start, "etag": etag}
             continue
-        if etag is None or prev_entry.get("hash") != fingerprint:
-            put_payload = payload
-            put_etag = etag
-            if etag is not None:
-                try:
-                    _, get_headers, existing_bytes = calendar.request("GET", name, allowed=(200,))
-                    put_payload = _merge_existing_valarms(payload, existing_bytes)
-                    put_etag = get_headers.get("ETag") or etag
-                except Exception as exc:
-                    # Never silently overwrite an existing event when we cannot read/preserve its VALARMs
-                    print(f"Warning: skipped {name} because existing event could not be read for VALARM preservation: {exc}")
-                    if prev_entry:
-                        state[name] = prev_entry
-                    skipped += 1
-                    continue
-            condition = {"If-Match": put_etag} if put_etag else {"If-None-Match": "*"}
-            _, headers, _ = calendar.request(
-                "PUT", name, put_payload, allowed=(201, 204), **condition,
-                **{"Content-Type": "text/calendar; charset=utf-8"},
-            )
-            etag = headers.get("ETag") or put_etag
-            updated += 1
-        state[name] = {"hash": fingerprint, "start": start, "etag": etag}
+        put_payload = payload
+        put_etag = etag
+        if etag is not None:
+            try:
+                _, get_headers, existing_bytes = calendar.request("GET", name, allowed=(200,))
+                put_payload = _merge_existing_valarms(payload, existing_bytes)
+                put_etag = get_headers.get("ETag") or etag
+            except Exception as exc:
+                # Never replace an event if we cannot read and preserve its reminders.
+                print(f"Warning: deferred {name}; existing reminders could not be read ({type(exc).__name__}).")
+                skipped += 1
+                continue
+        condition = {"If-Match": put_etag} if put_etag else {"If-None-Match": "*"}
+        result = write_event(
+            "PUT", name, put_payload, allowed=(201, 204), **condition,
+            **{"Content-Type": "text/calendar; charset=utf-8"},
+        )
+        if result is None:
+            skipped += 1
+            continue
+        _, headers, _ = result
+        state[name] = {"hash": fingerprint, "start": start, "etag": headers.get("ETag") or put_etag}
+        updated += 1
+
     now = dt.datetime.now(UTC)
-    for name in previous.keys() - events.keys():
+    for name in sorted(previous.keys() - events.keys()):
         if name in listed and dt.datetime.fromisoformat(previous[name]["start"]) > now:
-            calendar.request("DELETE", name, allowed=(200, 204, 404), **{"If-Match": listed[name]})
-            removed += 1
-    temporary = state_file.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state) + "\n")
-    os.replace(temporary, state_file)
+            result = write_event("DELETE", name, allowed=(200, 204, 404), **{"If-Match": listed[name]})
+            if result is None:
+                skipped += 1
+                continue
+            if result[0] != 404:
+                removed += 1
+        state.pop(name, None)
+
+    _save_state(state_file, state)
     print(f"Feed events: {len(events)}. Upserted: {updated}. Skipped: {skipped}. Removed upcoming: {removed}.")
+    return skipped
 
 
 def main():
@@ -207,13 +242,16 @@ def main():
     parser.add_argument("--netrc", required=True)
     parser.add_argument("--state", type=Path, required=True)
     args = parser.parse_args()
+    import vobject
+
     try:
         feed = args.ics_file.read_bytes() if args.ics_file else read_feed(args.subscription_file)
         try:
             events = parse_events(feed)
         except (ValueError, AttributeError, TypeError, vobject.base.VObjectError):
             parser.exit(1, "Failed to parse a complete list of scheduled events. Existing classes were preserved.\n")
-        sync(Calendar(args.calendar, args.netrc), events, args.state)
+        if sync(Calendar(args.calendar, args.netrc), events, args.state):
+            parser.exit(1, "Sync incomplete: deferred events will be retried on the next run.\n")
     except (OSError, ValueError, ET.ParseError) as error:
         parser.exit(1, f"Sync failed: {error}\n")
 
