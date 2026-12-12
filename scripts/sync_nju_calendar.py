@@ -2,11 +2,13 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
 import netrc
 import os
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -158,14 +160,67 @@ def _merge_existing_valarms(payload, existing_bytes):
     return new_cals[0].serialize().encode("utf-8")
 
 
+@contextmanager
+def _state_lock(state_file):
+    import fcntl
+
+    state_file = state_file.resolve()
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    # Keep the sidecar: removing it would allow another process to lock a new inode.
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another sync is already using this state file.") from None
+        yield state_file
+    finally:
+        os.close(fd)
+
+
+def _load_state(state_file):
+    try:
+        previous = json.loads(state_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, {}
+    except ValueError:
+        raise ValueError("Invalid sync state; calendar was not changed.") from None
+    if not isinstance(previous, dict):
+        raise ValueError("Invalid sync state; calendar was not changed.")
+    starts = {}
+    try:
+        for name, entry in previous.items():
+            start = dt.datetime.fromisoformat(entry["start"])
+            if start.utcoffset() is None:
+                raise ValueError("Expected timezone-aware checkpoint date")
+            starts[name] = start
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Invalid sync state; calendar was not changed.") from None
+    return previous, starts
+
+
 def _save_state(state_file, state):
-    temporary = state_file.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state) + "\n")
-    os.replace(temporary, state_file)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=state_file.parent,
+            prefix="." + state_file.name + ".", suffix=".tmp", delete=False,
+        ) as staging:
+            temp = Path(staging.name)
+            staging.write(json.dumps(state) + "\n")
+        os.replace(temp, state_file)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def sync(calendar, events, state_file):
-    previous = json.loads(state_file.read_text()) if state_file.exists() else {}
+    with _state_lock(state_file) as resolved:
+        return _sync_locked(calendar, events, resolved)
+
+
+def _sync_locked(calendar, events, state_file):
+    previous, starts = _load_state(state_file)
     listed = calendar.list_events()
     # Keep the prior record until an event is confirmed or intentionally retired.
     state = dict(previous)
@@ -219,7 +274,7 @@ def sync(calendar, events, state_file):
 
     now = dt.datetime.now(UTC)
     for name in sorted(previous.keys() - events.keys()):
-        if name in listed and dt.datetime.fromisoformat(previous[name]["start"]) > now:
+        if name in listed and starts[name] > now:
             result = write_event("DELETE", name, allowed=(200, 204, 404), **{"If-Match": listed[name]})
             if result is None:
                 skipped += 1
@@ -245,13 +300,15 @@ def main():
     import vobject
 
     try:
-        feed = args.ics_file.read_bytes() if args.ics_file else read_feed(args.subscription_file)
-        try:
-            events = parse_events(feed)
-        except (ValueError, AttributeError, TypeError, vobject.base.VObjectError):
-            parser.exit(1, "Failed to parse a complete list of scheduled events. Existing classes were preserved.\n")
-        if sync(Calendar(args.calendar, args.netrc), events, args.state):
-            parser.exit(1, "Sync incomplete: deferred events will be retried on the next run.\n")
+        # Lock before fetching so an overlapping invocation cannot use an older feed snapshot.
+        with _state_lock(args.state) as state_file:
+            feed = args.ics_file.read_bytes() if args.ics_file else read_feed(args.subscription_file)
+            try:
+                events = parse_events(feed)
+            except (ValueError, AttributeError, TypeError, vobject.base.VObjectError):
+                parser.exit(1, "Failed to parse a complete list of scheduled events. Existing classes were preserved.\n")
+            if _sync_locked(Calendar(args.calendar, args.netrc), events, state_file):
+                parser.exit(1, "Sync incomplete: deferred events will be retried on the next run.\n")
     except (OSError, ValueError, ET.ParseError) as error:
         parser.exit(1, f"Sync failed: {error}\n")
 

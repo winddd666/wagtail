@@ -135,3 +135,67 @@ class CalendarRecoveryTests(unittest.TestCase):
         self.assertEqual(raised.exception.status, 401)
         self.assertEqual(self.calendar.request.call_count, 2)
         self.assertEqual(self.read_state(), {"first.ics": row(b"first", '"first"')})
+
+    def test_overlapping_sync_is_rejected_before_network(self):
+        overlapping = Mock()
+
+        def list_events():
+            with self.assertRaisesRegex(ValueError, "Another sync"):
+                importer.sync(overlapping, {}, self.state.parent / "." / self.state.name)
+            return {}
+
+        self.calendar.list_events.side_effect = list_events
+        self.assertEqual(importer.sync(self.calendar, {}, self.state), 0)
+        overlapping.list_events.assert_not_called()
+        overlapping.request.assert_not_called()
+
+    def test_malformed_checkpoint_stops_before_any_server_call(self):
+        old = {"previous.ics": {"hash": "old", "start": "2099-01-01T00:00:00"}}
+        self.set_previous(old)
+        self.calendar.list_events.return_value = {"previous.ics": '"old"'}
+        self.calendar.request.return_value = (201, {"ETag": '"new"'}, b"")
+        with self.assertRaisesRegex(ValueError, "Invalid sync state"):
+            importer.sync(self.calendar, {"new.ics": (b"new", FUTURE)}, self.state)
+        self.calendar.list_events.assert_not_called()
+        self.calendar.request.assert_not_called()
+        self.assertEqual(self.read_state(), old)
+
+    def test_checkpoints_with_same_stem_do_not_share_staging_file(self):
+        second = self.state.with_suffix(".backup")
+        original_replace = importer.os.replace
+
+        def interleave(src, dst):
+            if dst == self.state:
+                importer._save_state(second, {"second": True})
+            return original_replace(src, dst)
+
+        with patch.object(importer.os, "replace", side_effect=interleave):
+            importer._save_state(self.state, {"first": True})
+        self.assertEqual(self.read_state(), {"first": True})
+        self.assertEqual(json.loads(second.read_text()), {"second": True})
+
+    def test_failed_replace_keeps_prior_state_and_cleans_staging(self):
+        old = {"previous.ics": row(b"old", '"old"')}
+        self.set_previous(old)
+        with patch.object(importer.os, "replace", side_effect=OSError("replace failed")):
+            with self.assertRaises(OSError):
+                importer._save_state(self.state, {})
+        self.assertEqual(self.read_state(), old)
+        self.assertEqual(list(self.state.parent.iterdir()), [self.state])
+
+    def test_cli_locks_before_fetching_subscription(self):
+        args = [
+            "sync_nju_calendar.py", "--subscription-file", "unused",
+            "--calendar", "https://example.invalid/cal/", "--netrc", "unused",
+            "--state", str(self.state),
+        ]
+        with (
+            importer._state_lock(self.state),
+            patch("sys.argv", args),
+            patch.dict("sys.modules", {"vobject": Mock()}),
+            patch.object(importer, "read_feed") as read_feed,
+            self.assertRaises(SystemExit) as exit_,
+        ):
+            importer.main()
+        self.assertEqual(exit_.exception.code, 1)
+        read_feed.assert_not_called()
