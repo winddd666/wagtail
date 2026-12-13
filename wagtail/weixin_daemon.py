@@ -96,6 +96,8 @@ class WeixinDaemon:
 
         self.stop_event = threading.Event()
         self._stats_lock = threading.Lock()
+        self._health_lock = threading.Lock()
+        self._health_status = "running"
         self._started_at = time.time()
         self._last_poll_ok_at: float | None = None
         self._last_inbound_at: float | None = None
@@ -144,10 +146,19 @@ class WeixinDaemon:
             }
 
     def _write_health(self, status: str = "running") -> None:
-        try:
-            _atomic_write_json(self.transport.state.dir / "health.json", self._health_snapshot(status), mode=0o600)
-        except OSError:
-            pass
+        # Poll, reply and outbox workers can publish concurrently. Serialize
+        # snapshot and replacement so in-flight work cannot undo terminal health.
+        with self._health_lock:
+            if status == "token_expired" or self._health_status == "running":
+                self._health_status = status
+            try:
+                _atomic_write_json(
+                    self.transport.state.dir / "health.json",
+                    self._health_snapshot(self._health_status),
+                    mode=0o600,
+                )
+            except OSError:
+                pass
 
     def _mark_token_expired(self, reason: str) -> None:
         should_write = False

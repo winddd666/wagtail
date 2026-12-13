@@ -17,6 +17,8 @@ import threading
 import time
 import unittest
 import urllib.request
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from wagtail.test_weixin_transport import _MockWeixinServer
 from wagtail.weixin_channel_api import (
@@ -44,6 +46,49 @@ from wagtail.weixin_transport import (
     WeixinTransport,
     aes128_ecb_pkcs7,
 )
+
+
+class TestWeixinDaemonHealth(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = WeixinStateStore(tmp.name)
+        self.transport = SimpleNamespace(
+            state=self.state,
+            media=SimpleNamespace(inbox_dir=self.state.dir / "inbox"),
+            allow_from={"local-test"},
+            push_budget=3,
+            poll_once=Mock(),
+            drain_outbox=Mock(return_value=0),
+        )
+        self.daemon = WeixinDaemon(
+            self.transport, EchoDebugBackend(), log_fn=lambda _msg: None,
+        )
+
+    def _status(self) -> str:
+        return json.loads((self.state.dir / "health.json").read_text())["status"]
+
+    def test_poll_finishing_after_expiry_keeps_terminal_health(self) -> None:
+        def finish_poll(**_kwargs):
+            # A reply worker has already persisted expiry while this poll was in flight.
+            self.daemon._mark_token_expired("offline synthetic expiry")
+            self.assertEqual(self._status(), "token_expired")
+            return [object()]
+
+        self.transport.poll_once.side_effect = finish_poll
+        self.daemon.dispatch_inbound = Mock()
+        self.assertEqual(self.daemon.run(), EXIT_TOKEN_EXPIRED)
+        self.transport.drain_outbox.assert_called_once_with()
+        self.assertTrue((self.state.dir / "token_expired.json").is_file())
+        self.assertEqual(self._status(), "token_expired")
+
+    def test_late_outbox_health_does_not_overwrite_clean_stop(self) -> None:
+        self.daemon._write_health("running")
+        self.daemon._write_health("stopped")
+        self.daemon._write_health("running")
+        self.assertEqual(self._status(), "stopped")
+        self.daemon._mark_token_expired("late offline expiry")
+        self.assertEqual(self._status(), "token_expired")
 
 
 class TestWeixinChannelBridgeAPI(unittest.TestCase):
