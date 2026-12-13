@@ -229,6 +229,10 @@ class CalendarTools:
             end=scan_end.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
         ).encode()
         calendars = self._calendars(calendar)
+        # Datetimes sharing a ZoneInfo compare by wall time, ignoring fold.
+        # Use instants for selection and ordering, but keep local output.
+        start_at = start.astimezone(timezone.utc)
+        end_at = end.astimezone(timezone.utc)
         events = []
         for url, title in calendars:
             reply = self._request("REPORT", url, "1", body)
@@ -259,7 +263,9 @@ class CalendarTools:
                     all_day = not isinstance(initial, datetime)
                     if all_day and finishes == begins:
                         finishes += timedelta(days=1)
-                    if (begins < end and finishes > start) or start <= begins == finishes < end:
+                    begins_at = begins.astimezone(timezone.utc)
+                    finishes_at = finishes.astimezone(timezone.utc)
+                    if (begins_at < end_at and finishes_at > start_at) or start_at <= begins_at == finishes_at < end_at:
                         ev_uid = str(event.get("UID", ""))
                         events.append(CalendarEvent(
                             begins, finishes, title, str(event.get("SUMMARY", ""))[:200],
@@ -268,7 +274,10 @@ class CalendarTools:
                             uid=ev_uid,
                             reminders=uid_alarms.get(ev_uid, ()),
                         ))
-        events.sort(key=lambda event: (event.start, event.end, event.calendar, event.title))
+        events.sort(key=lambda event: (
+            event.start.astimezone(timezone.utc), event.end.astimezone(timezone.utc),
+            event.calendar, event.title,
+        ))
         return [title for _, title in calendars], events
 
     def _run(self, operation, *args) -> str:
@@ -312,28 +321,51 @@ class CalendarTools:
         start_clock, end_clock = time.fromisoformat(start_time), time.fromisoformat(end_time)
         if start_clock.tzinfo or end_clock.tzinfo:
             raise ValueError("空档范围应使用本地时间")
-        start = self._local(datetime.combine(target, start_clock))
-        end = self._local(datetime.combine(target, end_clock))
-        if start >= end or not 1 <= min_minutes <= 1440:
+
+        def bounds_instant(clock: time) -> datetime:
+            wall = datetime.combine(target, clock)
+            at = self._local(wall).astimezone(timezone.utc)
+            if at.astimezone(self.tz).replace(tzinfo=None) != wall:
+                raise ValueError("空档范围包含不存在的本地时间")
+            return at
+
+        start_at = bounds_instant(start_clock)
+        end_at = bounds_instant(end_clock)
+        if start_at >= end_at or not 1 <= min_minutes <= 1440:
             raise ValueError("无效的空档范围")
         if target == now.date():
-            start = min(end, max(start, now))
-        names, events = self._events(start, end, None) if start < end else ([], [])
-        cursor = start
+            start_at = min(end_at, max(start_at, now.astimezone(timezone.utc)))
+        start = start_at.astimezone(self.tz)
+        end = end_at.astimezone(self.tz)
+        names, events = self._events(start, end, None) if start_at < end_at else ([], [])
+        cursor = start_at
         slots = []
         minimum = timedelta(minutes=min_minutes)
+
+        def slot(first: datetime, last: datetime) -> dict[str, str]:
+            return {
+                "start": first.astimezone(self.tz).isoformat(),
+                "end": last.astimezone(self.tz).isoformat(),
+            }
+
+        # Clip and merge using real elapsed time, not repeated/skipped clock labels.
         for event in events:
-            if not event.busy or event.start >= event.end:
+            if not event.busy:
                 continue
-            if event.start - cursor >= minimum:
-                slots.append({"start": cursor.isoformat(), "end": event.start.isoformat()})
-            cursor = max(cursor, min(event.end, end))
-        if end - cursor >= minimum:
-            slots.append({"start": cursor.isoformat(), "end": end.isoformat()})
+            begins = max(start_at, event.start.astimezone(timezone.utc))
+            finishes = min(end_at, event.end.astimezone(timezone.utc))
+            if begins >= finishes:
+                continue
+            if begins - cursor >= minimum:
+                slots.append(slot(cursor, begins))
+            cursor = max(cursor, finishes)
+        if end_at - cursor >= minimum:
+            slots.append(slot(cursor, end_at))
         return {
             "timezone": self.tz.key, "date": target.isoformat(), "weekday": _weekday_cn(target),
             "calendars": names,
-            "start": start.isoformat(), "end": end.isoformat(), "free_slots": slots,
+            "start": start.isoformat(), "end": end.isoformat(),
+            "free_slots": slots,
         }
 
     def free_slots(self, date: str | None = None, start_time: str = "08:00",
