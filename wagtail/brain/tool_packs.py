@@ -62,6 +62,7 @@ TOOL_PACKS: dict[str, frozenset[str]] = {
         "watch_manage",
     }),
     "worker_bus": frozenset({
+        "worker_list",
         "propose_worker_dispatch",
         "worker_check_ack",
     }),

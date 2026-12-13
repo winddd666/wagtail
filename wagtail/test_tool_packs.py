@@ -109,6 +109,7 @@ class ProgressiveToolExposureTests(unittest.TestCase):
         self.assertNotIn("watch_manage", step_tool_names[0])
         self.assertNotIn("propose_worker_dispatch", step_tool_names[0])
         self.assertIn("watch_manage", step_tool_names[1])
+        self.assertIn("worker_list", step_tool_names[1])
         self.assertIn("propose_worker_dispatch", step_tool_names[1])
         self.assertIn("worker_check_ack", step_tool_names[1])
 
@@ -181,6 +182,29 @@ class ProgressiveToolExposureTests(unittest.TestCase):
         payload = json.loads(tool_outputs[0])
         self.assertFalse(payload["ok"])
         self.assertIn("nonexistent_pack", payload["error"])
+
+    def test_every_registered_tool_is_covered_by_core_or_packs(self):
+        from context import RequestContext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(
+                hub=_StubHub(),
+                state_dir=tmp,
+                chat_fn=lambda msgs, tools=None: {"role": "assistant", "content": "ok"},
+                progressive_tools=True,
+                expose_legacy_memory_tools=True,
+            )
+            try:
+                ctx = RequestContext(brain.tool_output_chars)
+                registry, _, _ = brain._build_registry(ctx, active_packs=set())
+                registered = {s["function"]["name"] for s in registry.schemas()}
+                covered = set(CORE_TOOL_NAMES)
+                for pack_tools in TOOL_PACKS.values():
+                    covered.update(pack_tools)
+                orphans = registered - covered
+                self.assertEqual(orphans, set(), f"orphan tools not in CORE or TOOL_PACKS: {sorted(orphans)}")
+            finally:
+                brain.close()
 
 
 if __name__ == "__main__":
