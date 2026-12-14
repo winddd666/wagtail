@@ -1,6 +1,7 @@
 """Fixed-capacity byte ring buffer with monotonic offset cursor."""
 from __future__ import annotations
 
+import codecs
 import threading
 
 
@@ -35,7 +36,8 @@ class RingBuffer:
                     del self._buf[:overflow]
             return self.total_written
 
-    def read_from(self, offset: int = 0, max_bytes: int = 16384) -> dict:
+    def read_from(self, offset: int = 0, max_bytes: int = 16384, *, final: bool = True) -> dict:
+        """Read UTF-8 text while advancing an absolute, bounded byte cursor."""
         if max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
         req_offset = max(0, int(offset))
@@ -50,11 +52,19 @@ class RingBuffer:
                 effective_start = min(req_offset, total)
             rel_start = effective_start - base
             slice_bytes = bytes(self._buf[rel_start : rel_start + max_bytes])
-        text = slice_bytes.decode("utf-8", errors="replace")
+        has_more = effective_start + len(slice_bytes) < total
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = decoder.decode(slice_bytes, final=final and not has_more)
+        pending = len(decoder.getstate()[0])
+        if has_more and pending and pending == len(slice_bytes):
+            # A budget smaller than one character must still make progress.
+            # Keep the byte cap and existing replacement behavior for this case.
+            text = slice_bytes.decode("utf-8", errors="replace")
+            pending = 0
         return {
             "chunk": text,
             "offset": effective_start,
-            "next_offset": effective_start + len(slice_bytes),
+            "next_offset": effective_start + len(slice_bytes) - pending,
             "dropped_bytes": dropped,
             "total_bytes": total,
         }

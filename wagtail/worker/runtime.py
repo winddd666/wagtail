@@ -244,7 +244,10 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
                         return False, None, f"unknown job_id: {jid}"
                     ring = self._sync_ring_locked(jid)
                     status = self.jobs.records[jid]["status"]
-                    data = ring.read_from(params.get("offset", 0), params.get("max_bytes", 16384))
+                    data = ring.read_from(
+                        params.get("offset", 0), params.get("max_bytes", 16384),
+                        final=status != "running",
+                    )
                     data["status"] = status
                 return True, data, ""
 
