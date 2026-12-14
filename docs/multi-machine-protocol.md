@@ -62,6 +62,7 @@ To prevent log-flooding tasks from OOM-killing small edge devices:
     "status": "running"
   }
   ```
+- Use the returned `next_offset` as the next byte cursor, not the character length of `chunk`. A page leaves an incomplete UTF-8 character for the next read; if the running job has not yet written its remaining bytes, `next_offset` can temporarily stop before `total_bytes`. Use a budget of at least four bytes to fit every UTF-8 character. Smaller budgets still make progress, with replacement characters if a complete character cannot fit.
 - If producer output outpaces consumer polling and overwrites old ring bytes (`requested_offset < base_offset`), `dropped_bytes > 0` explicitly informs the Control Plane of the gap without unbounded RAM growth.
 
 ---
