@@ -46,8 +46,9 @@ def _find_exact_duplicates(memories: list[dict]) -> list[tuple[str, str]]:
     """Return ``(old_id, keep_id)`` pairs for exact duplicates among ``pull_only`` items.
 
     Assumes ``memories`` are already ordered newest-first (as returned by ``list_memories``).
+    Preserve case, layout, and provenance; only tag order is immaterial.
     """
-    seen: dict[tuple[str, str, str, str, str], str] = {}
+    seen: dict[tuple[str, str, str, str, str, tuple[str, ...], str, float], str] = {}
     dups: list[tuple[str, str]] = []
     for m in memories:
         if m["load_policy"] != "pull_only" or m["kind"] == "rule" or m["superseded_by"]:
@@ -56,8 +57,11 @@ def _find_exact_duplicates(memories: list[dict]) -> list[tuple[str, str]]:
             m["kind"],
             m["scope"],
             m["scope_id"],
-            re.sub(r"\s+", " ", m["title"].strip().lower()),
-            re.sub(r"\s+", " ", m["content"].strip().lower()),
+            m["title"],
+            m["content"],
+            tuple(sorted(m["tags"])),
+            m["source"],
+            m["confidence"],
         )
         if key in seen:
             dups.append((m["id"], seen[key]))
@@ -146,20 +150,24 @@ def consolidate_store(
 
     memories = store.list_memories(load_policy="pull_only", include_archived=False, include_superseded=False, limit=500)
     dups = _find_exact_duplicates(memories)
+    duplicate_ids = {old_id for old_id, _ in dups}
+    # Both preview and live runs plan from the post-dedup view. Backfill
+    # older entries when duplicates leave room in the model's 500-item cap.
+    candidates = memories
+    if duplicate_ids and len(memories) == 500:
+        candidates = store.list_memories(
+            load_policy="pull_only", include_archived=False,
+            include_superseded=False, limit=500 + len(duplicate_ids),
+        )
+    active_pull = [m for m in candidates if m["id"] not in duplicate_ids][:500]
     superseded_ids: list[dict] = []
-    if not dry_run:
-        for old_id, keep_id in dups:
+    for old_id, keep_id in dups:
+        if not dry_run:
             store.supersede_memory(old_id, keep_id, actor="consolidate")
-            superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
-    else:
-        for old_id, keep_id in dups:
-            superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
+        superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
 
     projects = store.list_projects()
     sessions = store.list_sessions(limit=200)
-    active_pull = store.list_memories(
-        load_policy="pull_only", include_archived=False, include_superseded=False, limit=500
-    )
 
     llm_used = False
     llm_reason = "skipped"
