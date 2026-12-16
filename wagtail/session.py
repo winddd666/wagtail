@@ -155,30 +155,76 @@ class SessionStore:
             return []
         return [json.loads(line) for line in raw_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+    @staticmethod
+    def _clip_recent(content: str, budget: int) -> str:
+        if len(content) <= budget:
+            return content
+        if budget == 0:
+            return ""
+        marker = "\n…（历史消息已缩略）…\n"
+        if budget <= len(marker) + 1:
+            marker = "…"
+        available = budget - len(marker)
+        head = (available + 1) // 2
+        tail = available - head
+        return content[:head] + marker + (content[-tail:] if tail else "")
+
     def compact_if_needed(self, state: dict, *, max_turns: int = 12, max_chars: int = 16000) -> bool:
+        """Keep a bounded recent prompt; persist older material as a short summary."""
+        if max_turns < 0 or max_chars < 0:
+            raise ValueError("compaction limits must be nonnegative")
         turns = state.get("recent_turns") or []
-        total_chars = sum(len(str(t.get("content", ""))) for t in turns)
-        if len(turns) <= max_turns and total_chars <= max_chars:
+        contents = [str(t.get("content", "")) for t in turns]
+        if len(turns) <= max_turns and sum(map(len, contents)) <= max_chars:
             return False
-        keep = min(len(turns), 4)
-        drop_count = max(1, len(turns) - keep)
-        folded = turns[:drop_count]
-        state["recent_turns"] = turns[drop_count:]
 
-        digests = []
-        for t in folded:
-            role = "U" if t.get("role") == "user" else "A"
-            snippet = " ".join(str(t.get("content", "")).split())[:140]
-            digests.append(f"- {role}: {snippet}")
+        # Preserve the newest exchange (or just one entry at a one-entry cap).
+        # If it fits, use no more than two additional messages from the contiguous
+        # tail. If it does not, clip only that exchange, keeping short messages
+        # whole and retaining both the beginning and end of oversized ones.
+        least = min(2, len(turns), max_turns)
+        start = len(turns) - least
+        used = sum(len(text) for text in contents[start:])
+        trimmed = 0
+        if least and used > max_chars:
+            kept = []
+            remaining = max_chars
+            slots = least
+            for turn, content in sorted(
+                zip(range(start, len(turns)), contents[start:]),
+                key=lambda row: (len(row[1]), row[0]),
+            ):
+                allowance = min(len(content), remaining // slots)
+                clipped = self._clip_recent(content, allowance)
+                kept.append((turn, {**turns[turn], "content": clipped}))
+                trimmed += int(clipped != content)
+                remaining -= len(clipped)
+                slots -= 1
+            kept = [turn for _, turn in sorted(kept)]
+        else:
+            target = min(4, len(turns), max_turns)
+            while start > 0 and len(turns) - start < target and used + len(contents[start - 1]) <= max_chars:
+                start -= 1
+                used += len(contents[start])
+            kept = turns[start:]
 
-        prev = (state.get("summary") or "").strip()
-        merged = (prev + "\n" if prev else "") + "\n".join(digests)
-        if len(merged) > 4000:
-            merged = "…\n" + merged[-3990:]
-        state["summary"] = merged
+        state["recent_turns"] = kept
+        if start:
+            digests = []
+            for turn, content in zip(turns[:start], contents[:start]):
+                role = "U" if turn.get("role") == "user" else "A"
+                snippet = " ".join(content.split())[:140]
+                digests.append(f"- {role}: {snippet}")
+            prev = (state.get("summary") or "").strip()
+            merged = (prev + "\n" if prev else "") + "\n".join(digests)
+            state["summary"] = ("…\n" + merged[-3990:]) if len(merged) > 4000 else merged
         self.append_raw_event(
             state["session_id"],
             "compaction",
-            {"folded_turns": drop_count, "remaining_turns": len(state["recent_turns"])},
+            {
+                "folded_turns": start,
+                "remaining_turns": len(kept),
+                "trimmed_turns": trimmed,
+            },
         )
         return True
