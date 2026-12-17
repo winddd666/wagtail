@@ -57,6 +57,7 @@ MUTATING_TASK_TYPES = frozenset({
     "tmux_kill",
 })
 TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 TMUX_TARGET_RE = re.compile(
     r"^(%[0-9]+|@[0-9]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(:[A-Za-z0-9_.-]{1,64}(\.[0-9]+)?)?)$"
 )
@@ -339,6 +340,20 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if type(max_bytes) is not int or max_bytes < 1 or max_bytes > MAX_LOG_READ_BYTES:
             raise ValueError(f"shell_exec max_bytes must be 1..{MAX_LOG_READ_BYTES}")
         clean["max_bytes"] = max_bytes
+        persist = clean.get("persist_on_timeout", False)
+        if type(persist) is not bool:
+            raise ValueError("shell_exec persist_on_timeout must be a boolean")
+        clean["persist_on_timeout"] = persist
+        if persist and timeout_s > 25:
+            raise ValueError("shell_exec timeout_s must be 1..25 when persist_on_timeout=true")
+        idem = clean.get("idempotency_key")
+        if idem is not None:
+            if not isinstance(idem, str):
+                raise ValueError("shell_exec idempotency_key must be a string")
+            idem_s = idem.strip()
+            if idem_s and not IDEMPOTENCY_KEY_RE.fullmatch(idem_s):
+                raise ValueError("shell_exec idempotency_key must match ^[A-Za-z0-9_.:-]{1,128}$")
+            clean["idempotency_key"] = idem_s or None
     elif task_type == "tmux_list":
         sess = clean.get("session")
         if sess is not None:

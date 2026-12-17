@@ -115,6 +115,9 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
         self._seen_tasks_lock = threading.Lock()
         self._inflight_tasks: dict[str, threading.Event] = {}
         self._completed_tasks: collections.OrderedDict[str, tuple[bool, object, str]] = collections.OrderedDict()
+        self._idem_lock = threading.Lock()
+        self._idem_inflight: dict[str, threading.Event] = {}
+        self._idem_cache: collections.OrderedDict[str, tuple[float, dict]] = collections.OrderedDict()
 
     @property
     def active_server_url(self) -> str:
@@ -250,6 +253,8 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
                         params.get("cwd"),
                         params.get("timeout_s", 15),
                         params.get("max_bytes", 32768),
+                        persist_on_timeout=bool(params.get("persist_on_timeout", False)),
+                        idempotency_key=params.get("idempotency_key"),
                     ),
                     "",
                 )
