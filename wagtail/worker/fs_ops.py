@@ -453,14 +453,16 @@ class FsShellWorkerMixin:
                 now = time.monotonic()
                 wait_ev: threading.Event | None = None
                 with idem_lock:
-                    # Prune expired entries
-                    while self._idem_cache:
-                        oldest_k, (ts, _) = next(iter(self._idem_cache.items()))
-                        if now - ts > _IDEMPOTENCY_TTL_S:
-                            self._idem_cache.pop(oldest_k, None)
-                        else:
-                            break
+                    # Prune all expired entries regardless of LRU order
+                    expired_keys = [k for k, (ts, _) in self._idem_cache.items() if now - ts > _IDEMPOTENCY_TTL_S]
+                    for k in expired_keys:
+                        self._idem_cache.pop(k, None)
                     hit = self._idem_cache.get(clean_key)
+                    if hit is not None:
+                        ts, cached_res = hit
+                        if now - ts > _IDEMPOTENCY_TTL_S:
+                            self._idem_cache.pop(clean_key, None)
+                            hit = None
                     if hit is not None:
                         _, cached_res = hit
                         self._idem_cache.move_to_end(clean_key)

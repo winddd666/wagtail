@@ -314,9 +314,10 @@ class MultiMachineTools:
         clean_cmd = (command or "").strip()
         if not clean_cmd:
             return "错误：remote_shell 必须提供非空 command。"
+        max_timeout = 25 if persist_on_timeout else 30
         params: dict = {
             "command": command,
-            "timeout_s": max(1, min(30, int(timeout_s))),
+            "timeout_s": max(1, min(max_timeout, int(timeout_s))),
             "max_bytes": max(1, min(65536, int(max_bytes))),
             "persist_on_timeout": bool(persist_on_timeout),
         }

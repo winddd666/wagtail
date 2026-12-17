@@ -238,6 +238,8 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if type(persist) is not bool:
             raise ValueError("shell_exec persist_on_timeout must be a boolean")
         clean["persist_on_timeout"] = persist
+        if persist and timeout_s > 25:
+            raise ValueError("shell_exec timeout_s must be 1..25 when persist_on_timeout=true")
         idem = clean.get("idempotency_key")
         if idem is not None:
             if not isinstance(idem, str):
