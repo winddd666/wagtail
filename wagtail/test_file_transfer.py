@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from wagtail.control_plane import ControlPlaneServer, ControlPlaneState
@@ -218,6 +220,37 @@ class FileTransferAndDownloadLinkEndToEndTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
                     urllib.request.urlopen(link2["url"], timeout=5)
                 self.assertIn(ctx2.exception.code, (404, 410))
+
+                # Mid-stream file size change aborts cleanly with Connection: close (never exceeds Content-Length)
+                mut_file = dst_root / "incoming" / "mutable.bin"
+                mut_file.write_bytes(b"A" * 300000)
+                link3 = json.loads(
+                    gw_state._link_create(worker_id="dst-node", path="incoming/mutable.bin", max_downloads=1)
+                )
+                orig_run = hub.run_readonly_task
+                calls = {"n": 0}
+
+                def mutate_after_first(wid, ttype, params):
+                    res = orig_run(wid, ttype, params)
+                    if ttype == "file_chunk_read" and params.get("offset") == 0:
+                        calls["n"] += 1
+                        mut_file.write_bytes(b"B" * 800000)
+                    return res
+
+                hub.run_readonly_task = mutate_after_first
+                try:
+                    u = urllib.parse.urlparse(link3["url"])
+                    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=5)
+                    conn.request("GET", u.path)
+                    resp3 = conn.getresponse()
+                    self.assertEqual(resp3.status, 200)
+                    self.assertEqual((resp3.getheader("Connection") or "").lower(), "close")
+                    with self.assertRaises(http.client.IncompleteRead) as inc:
+                        resp3.read()
+                    self.assertLessEqual(len(inc.exception.partial), 300000)
+                    conn.close()
+                finally:
+                    hub.run_readonly_task = orig_run
             finally:
                 stop_ev.set()
                 if gw_server is not None:

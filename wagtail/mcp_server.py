@@ -1492,6 +1492,7 @@ class _MCPHandler(BaseHTTPRequestHandler):
             utf8_name = urllib.parse.quote(fname, safe="")
 
             self._trace_request(int(HTTPStatus.OK), detail=f"dl:{rec['link_id']}")
+            self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", mime_type)
             self.send_header("Content-Length", str(total_size))
@@ -1501,11 +1502,13 @@ class _MCPHandler(BaseHTTPRequestHandler):
             )
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
             self.end_headers()
 
             try:
                 chunk_b64 = str(first_res.get("data_b64") or "")
                 raw = base64.b64decode(chunk_b64.encode("ascii")) if chunk_b64 else b""
+                raw = raw[:total_size]
                 if raw:
                     self.wfile.write(raw)
                     self.wfile.flush()
@@ -1520,10 +1523,17 @@ class _MCPHandler(BaseHTTPRequestHandler):
                     if nxt.get("status") != "completed":
                         break
                     n_res = nxt.get("result") or {}
+                    if (
+                        int(n_res.get("total_size", -1)) != total_size
+                        or int(n_res.get("offset", -1)) != offset
+                    ):
+                        break
                     n_b64 = str(n_res.get("data_b64") or "")
                     n_raw = base64.b64decode(n_b64.encode("ascii")) if n_b64 else b""
-                    if not n_raw:
+                    remaining = max(0, total_size - offset)
+                    if not n_raw or remaining == 0:
                         break
+                    n_raw = n_raw[:remaining]
                     self.wfile.write(n_raw)
                     self.wfile.flush()
                     offset += len(n_raw)
