@@ -598,6 +598,7 @@ class MCPGatewayState:
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
+        self._session_bindings: dict[str, str] = {}
         self._pending_approvals: dict[str, dict] = {}
         self._download_links: dict[str, dict] = {}
         self._calendar_tools = configured_calendar_tools()
@@ -785,6 +786,110 @@ class MCPGatewayState:
             return
         with self._lock:
             self._sessions.pop(sid, None)
+            self._session_bindings.pop(sid, None)
+
+    def _bind_logical_session(self, mcp_session_id: str | None, logical_session_id: str | None) -> None:
+        if not mcp_session_id:
+            return
+        with self._lock:
+            if logical_session_id:
+                self._session_bindings[mcp_session_id] = logical_session_id
+            else:
+                self._session_bindings.pop(mcp_session_id, None)
+
+    def _get_bound_logical_session(self, mcp_session_id: str | None) -> str | None:
+        if not mcp_session_id:
+            return None
+        with self._lock:
+            return self._session_bindings.get(mcp_session_id)
+
+    @staticmethod
+    def _summarize_activity(tool_name: str, arguments: dict) -> tuple[str, str]:
+        wid = str(arguments.get("worker_id") or arguments.get("dst_worker_id") or "").strip()
+        if tool_name in ("remote_write_file", "remote_edit_file"):
+            path = str(arguments.get("path") or "").strip()
+            return wid, f"{tool_name} {path}"
+        if tool_name == "remote_transfer":
+            s_w = str(arguments.get("src_worker_id") or "").strip()
+            s_p = str(arguments.get("src_path") or "").strip()
+            d_w = str(arguments.get("dst_worker_id") or "").strip()
+            d_p = str(arguments.get("dst_path") or "").strip()
+            return d_w or s_w, f"transfer {s_w}:{s_p} -> {d_w}:{d_p}"
+        if tool_name == "remote_shell":
+            cmd = " ".join(str(arguments.get("command") or "").split())[:140]
+            cwd = str(arguments.get("cwd") or "").strip()
+            prefix = f"shell({cwd}): " if cwd else "shell: "
+            return wid, f"{prefix}{cmd}"
+        if tool_name == "run_remote_task":
+            return wid, f"run_task {arguments.get('task_name') or ''}"
+        if tool_name == "cancel_remote_job":
+            return wid, f"cancel_job {arguments.get('job_id') or ''}"
+        if tool_name == "link_create":
+            return wid, f"link_create {arguments.get('path') or ''}"
+        if tool_name in ("propose_remote_action", "propose_tmux_action"):
+            return wid, f"{tool_name} {arguments.get('action') or ''}"
+        return wid, tool_name
+
+    def _track_mcp_session_activity(
+        self,
+        mcp_session_id: str | None,
+        client_id: str | None,
+        tool_name: str,
+        arguments: dict,
+        result_text: str,
+        is_error: bool,
+    ) -> None:
+        if not mcp_session_id:
+            return
+        if tool_name == "session_manage" and not is_error:
+            act = str(arguments.get("action") or "").strip().lower()
+            if act in ("create", "resume", "fork"):
+                try:
+                    parsed = json.loads(result_text)
+                    sid = str((parsed.get("session") or {}).get("session_id") or "").strip()
+                    if sid:
+                        self._bind_logical_session(mcp_session_id, sid)
+                except Exception:
+                    pass
+            elif act in ("close", "archive"):
+                self._bind_logical_session(mcp_session_id, None)
+            return
+
+        if tool_name == "plan_manage" and not is_error:
+            sid = str(arguments.get("session_id") or "").strip()
+            if sid:
+                self._bind_logical_session(mcp_session_id, sid)
+            return
+
+        _TRACKED_TOOLS = {
+            "remote_write_file",
+            "remote_edit_file",
+            "remote_shell",
+            "remote_transfer",
+            "run_remote_task",
+            "cancel_remote_job",
+            "link_create",
+            "propose_remote_action",
+            "propose_tmux_action",
+        }
+        if tool_name not in _TRACKED_TOOLS:
+            return
+
+        bound_sid = self._get_bound_logical_session(mcp_session_id)
+        if not bound_sid:
+            return
+        wid, summary = self._summarize_activity(tool_name, arguments)
+        try:
+            self.core_store.record_session_activity(
+                bound_sid,
+                tool_name=tool_name,
+                worker_id=wid,
+                summary=summary,
+                ok=not is_error,
+                source_client=str(client_id or "mcp-web"),
+            )
+        except Exception:
+            pass
 
     def _prune_approvals_locked(self) -> None:
         now = time.time()
@@ -881,7 +986,10 @@ class MCPGatewayState:
                             "role, policy_mode, capabilities, and named_tasks. On sandbox_exec compute/dev machines "
                             "(e.g. nju-beast, laptop-arch), use remote_shell, remote_list_files, remote_grep, "
                             "remote_read_file, tmux_list, and tmux_capture directly; use propose_tmux_action (HITL) "
-                            "to create/control tmux sessions. On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
+                            "to create/control tmux sessions. After finishing a milestone or before ending a web turn, "
+                            "call plan_manage to checkpoint summary/next_actions and memory_manage(remember) for durable "
+                            "facts (mutating tool actions are also auto-logged to the bound Logical Session as a safety net). "
+                            "On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
                             "use host_metrics and run_remote_task with the node's role-tailored named_tasks."
                         )
                         if self.allow_direct_named_tasks
@@ -983,12 +1091,22 @@ class MCPGatewayState:
                     f"人类审批链接（请在浏览器中打开并输入口令确认或拒绝）：\n{approval_url}"
                 )
 
+            is_err = result_text.startswith("错误：")
+            self._track_mcp_session_activity(
+                session_id,
+                client_id,
+                tool_name,
+                arguments,
+                result_text,
+                is_err,
+            )
+
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "content": [{"type": "text", "text": result_text}],
-                    "isError": result_text.startswith("错误："),
+                    "isError": is_err,
                 },
             }, None
 

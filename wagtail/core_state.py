@@ -244,6 +244,127 @@ class WagtailCoreStore:
         with self._lock:
             self._conn.close()
 
+    def record_session_activity(
+        self,
+        session_id: str,
+        *,
+        tool_name: str,
+        worker_id: str = "",
+        summary: str = "",
+        ok: bool = True,
+        source_client: str = "",
+        max_unfolded: int = 200,
+    ) -> dict | None:
+        sid = (session_id or "").strip()
+        tname = (tool_name or "").strip()
+        if not sid or not tname:
+            return None
+        ts = utc_now()
+        clean_summary = _cap_text(summary, 240)
+        clean_worker = (worker_id or "").strip()[:64]
+        clean_client = (source_client or "").strip()[:64]
+        with self._tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM logical_sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if not exists:
+                return None
+            cur = conn.execute(
+                """
+                INSERT INTO session_activities(session_id, ts, source_client, worker_id, tool_name, summary, ok, folded)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (sid, ts, clean_client, clean_worker, tname, clean_summary, 1 if ok else 0),
+            )
+            act_id = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE logical_sessions SET updated_at = ? WHERE session_id = ?",
+                (ts, sid),
+            )
+            # Keep unfolded activity list bounded per session
+            conn.execute(
+                """
+                DELETE FROM session_activities
+                WHERE session_id = ? AND folded = 0 AND id NOT IN (
+                    SELECT id FROM session_activities
+                    WHERE session_id = ? AND folded = 0
+                    ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (sid, sid, max(10, int(max_unfolded))),
+            )
+        return {
+            "id": act_id,
+            "session_id": sid,
+            "ts": ts,
+            "source_client": clean_client,
+            "worker_id": clean_worker,
+            "tool_name": tname,
+            "summary": clean_summary,
+            "ok": bool(ok),
+            "folded": False,
+        }
+
+    def list_session_activities(
+        self,
+        session_id: str,
+        *,
+        only_unfolded: bool = True,
+        limit: int = 25,
+    ) -> list[dict]:
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        cap = max(1, min(100, int(limit)))
+        with self._lock:
+            if only_unfolded:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, session_id, ts, source_client, worker_id, tool_name, summary, ok, folded
+                    FROM session_activities
+                    WHERE session_id = ? AND folded = 0
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (sid, cap),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, session_id, ts, source_client, worker_id, tool_name, summary, ok, folded
+                    FROM session_activities
+                    WHERE session_id = ?
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (sid, cap),
+                ).fetchall()
+        out = [
+            {
+                "id": int(r["id"]),
+                "session_id": r["session_id"],
+                "ts": r["ts"],
+                "source_client": r["source_client"],
+                "worker_id": r["worker_id"],
+                "tool_name": r["tool_name"],
+                "summary": r["summary"],
+                "ok": bool(r["ok"]),
+                "folded": bool(r["folded"]),
+            }
+            for r in reversed(rows)
+        ]
+        return out
+
+    def mark_session_activities_folded(self, session_id: str) -> int:
+        sid = (session_id or "").strip()
+        if not sid:
+            return 0
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE session_activities SET folded = 1 WHERE session_id = ? AND folded = 0",
+                (sid,),
+            )
+            return int(cur.rowcount or 0)
+
     @contextmanager
     def _tx(self):
         with self._lock:
@@ -330,6 +451,21 @@ class WagtailCoreStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS session_activities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    ts TEXT NOT NULL,
+                    source_client TEXT NOT NULL DEFAULT '',
+                    worker_id TEXT NOT NULL DEFAULT '',
+                    tool_name TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    ok INTEGER NOT NULL DEFAULT 1,
+                    folded INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_session_activities_sid
+                    ON session_activities(session_id, folded, id);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                     id UNINDEXED,

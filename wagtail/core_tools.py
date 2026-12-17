@@ -164,6 +164,7 @@ class CoreStateTools:
                     source_client=source_client or "",
                     actor=self.actor,
                 )
+                self.store.mark_session_activities_folded(session_id)
                 self._maybe_export()
                 return {"ok": True, "session": sess}
 
@@ -219,12 +220,16 @@ class CoreStateTools:
                             lambda: _probe_hub_snapshot(self.hub, workers, jobs),
                             timeout_s=self.hub_probe_timeout_s,
                         )
+                recent_activities = self.store.list_session_activities(
+                    session_id, only_unfolded=True, limit=25
+                )
                 return {
                     "ok": True,
                     "framing": SILENT_FRAMING,
                     "session": sess,
                     "project": project,
                     "episodes_toc": episodes_toc,
+                    "recent_unfolded_activities": recent_activities,
                     "recent_session_memories": sess_mems,
                     "recent_project_memories": proj_mems,
                     "live_hub_probe": live_probe,
@@ -311,6 +316,7 @@ class CoreStateTools:
                     actor=self.actor,
                     action_name=f"session.{target_status}",
                 )
+                self.store.mark_session_activities_folded(session_id)
                 self._maybe_export()
                 return {"ok": True, "session": sess}
 
@@ -350,6 +356,7 @@ class CoreStateTools:
                 actor=self.actor,
                 action_name="plan.updated",
             )
+            self.store.mark_session_activities_folded(session_id)
             self._maybe_export()
             return {"ok": True, "session": sess}
 
