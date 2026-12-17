@@ -1,14 +1,17 @@
 """Safe file reading, directory listing, ripgrep search, and sandboxed shell execution mixin."""
 from __future__ import annotations
 
+import difflib
+import hashlib
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import threading
 import time
 
-from ..protocol import MAX_LOG_READ_BYTES
+from ..protocol import MAX_LOG_READ_BYTES, MAX_WRITE_FILE_BYTES
 
 _BLOCKED_BASENAMES = frozenset({
     ".env",
@@ -43,14 +46,40 @@ _TMUX_MUTATION_SHELL_RE = re.compile(
 )
 
 
-class FsShellWorkerMixin:
-    """Read-only filesystem inspection and policy-checked shell execution."""
+_SECRET_SCAN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private_key_header", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
+    ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("github_fine_grained_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
+    ("aws_access_key_id", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("openai_or_anthropic_key", re.compile(r"\bsk-(?:proj-|ant-api\d{2}-)?[A-Za-z0-9_-]{20,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
+    ("telegram_bot_token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")),
+)
 
-    def _assert_safe_parts(self, parts: tuple[str, ...]) -> None:
+
+def _mask_secret(raw: str) -> str:
+    if len(raw) <= 8:
+        return "***"
+    return f"{raw[:4]}...{raw[-2:]}"
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class FsShellWorkerMixin:
+    """Safe filesystem inspection, bounded write/edit, and policy-checked shell execution."""
+
+    def _assert_safe_parts(self, parts: tuple[str, ...], *, for_write: bool = False) -> None:
         if any(p == ".." for p in parts):
             raise ValueError("path traversal rejected")
-        if ".ssh" in parts or (parts and (parts[-1] in _BLOCKED_BASENAMES or parts[-1].startswith(".env."))):
-            raise PermissionError("policy_denied: sensitive filename blocked")
+        blocked_dirs = {".ssh", ".gnupg"}
+        if for_write:
+            blocked_dirs.add(".git")
+        if any(p in blocked_dirs for p in parts) or (
+            parts and (parts[-1] in _BLOCKED_BASENAMES or parts[-1].startswith(".env."))
+        ):
+            raise PermissionError("policy_denied: sensitive filename or directory blocked")
 
     def _safe_resolve_target(
         self,
@@ -115,14 +144,401 @@ class FsShellWorkerMixin:
                 return resolved
         raise FileNotFoundError(f"file not found in allowed_roots: {raw_path}")
 
-    def _safe_read_file(self, rel_path: str, max_bytes: int) -> dict:
+    def _safe_resolve_write_target(self, raw_path: str, *, create_dirs: bool = True) -> pathlib.Path:
+        if self.policy_mode != "sandbox_exec":
+            raise PermissionError("policy_denied: file mutation requires sandbox_exec policy_mode")
+        if not self.allowed_roots:
+            raise PermissionError("policy_denied: filesystem access disabled (no allowed_roots)")
+        if not raw_path or "\x00" in raw_path:
+            raise ValueError("invalid path")
+
+        posix = pathlib.PurePosixPath(raw_path)
+        self._assert_safe_parts(posix.parts, for_write=True)
+
+        matched_root: pathlib.Path | None = None
+        rel_parts: tuple[str, ...] = ()
+        if raw_path.startswith("/"):
+            norm = pathlib.Path(os.path.normpath(raw_path))
+            for root in self.allowed_roots:
+                if norm == root:
+                    raise ValueError("cannot write directly to allowed_root directory")
+                if root in norm.parents:
+                    matched_root = root
+                    rel_parts = norm.relative_to(root).parts
+                    break
+            if matched_root is None:
+                raise PermissionError(f"policy_denied: path outside allowed_roots: {raw_path}")
+        else:
+            parts = posix.parts
+            if not parts or any(p in ("", ".") for p in parts):
+                raise ValueError("path traversal rejected")
+            # Prefer an allowed_root where the file or its parent directory already exists
+            for root in self.allowed_roots:
+                if (root.joinpath(*parts)).exists() or (root.joinpath(*parts[:-1])).exists():
+                    matched_root = root
+                    rel_parts = parts
+                    break
+            if matched_root is None:
+                matched_root = self.allowed_roots[0]
+                rel_parts = parts
+
+        self._assert_safe_parts(rel_parts, for_write=True)
+        candidate = matched_root
+        for part in rel_parts:
+            candidate = candidate / part
+            if candidate.is_symlink():
+                raise PermissionError("policy_denied: symlinks are rejected")
+
+        parent = candidate.parent
+        if parent.exists():
+            resolved_parent = parent.resolve(strict=True)
+            if resolved_parent != matched_root and matched_root not in resolved_parent.parents:
+                raise PermissionError("policy_denied: parent escapes allowed_root")
+        else:
+            if not create_dirs:
+                raise FileNotFoundError(f"parent directory does not exist: {parent}")
+            # Verify deepest existing ancestor stays inside matched_root without symlinks
+            anc = parent
+            while not anc.exists() and anc != matched_root:
+                anc = anc.parent
+            resolved_anc = anc.resolve(strict=True)
+            if resolved_anc != matched_root and matched_root not in resolved_anc.parents:
+                raise PermissionError("policy_denied: ancestor escapes allowed_root")
+            parent.mkdir(parents=True, exist_ok=True)
+
+        if candidate.exists() and candidate.is_dir():
+            raise IsADirectoryError(f"target path is a directory: {candidate}")
+        return candidate
+
+    def _atomic_write_bytes(self, target: pathlib.Path, data: bytes) -> None:
+        mode = (target.stat().st_mode & 0o777) if target.exists() else 0o644
+        tmp = target.with_name(f".{target.name}.wagtail.{os.getpid()}.{threading.get_ident()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.chmod(tmp, mode)
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _safe_read_file(
+        self,
+        rel_path: str,
+        max_bytes: int,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> dict:
         resolved = self._safe_resolve_target(rel_path, allow_dir=False, allow_file=True)
         limit = min(int(max_bytes), MAX_LOG_READ_BYTES)
+        file_size = resolved.stat().st_size
+        sha256: str | None = None
+        if file_size <= 4 * 1024 * 1024:
+            sha256 = _sha256_bytes(resolved.read_bytes())
+
+        if start_line is None and end_line is None:
+            with resolved.open("rb") as fh:
+                raw = fh.read(limit + 1)
+            truncated = len(raw) > limit
+            content = raw[:limit].decode("utf-8", errors="replace")
+            out: dict = {
+                "path": rel_path,
+                "resolved_path": str(resolved),
+                "content": content,
+                "truncated": truncated,
+            }
+            if sha256 is not None:
+                out["sha256"] = sha256
+            return out
+
+        s_line = max(1, int(start_line or 1))
+        e_line = int(end_line) if end_line is not None else None
+        selected: list[bytes] = []
+        used_bytes = 0
+        truncated = False
+        total_lines = 0
+        actual_end = s_line - 1
         with resolved.open("rb") as fh:
-            raw = fh.read(limit + 1)
-        truncated = len(raw) > limit
-        content = raw[:limit].decode("utf-8", errors="replace")
-        return {"path": rel_path, "resolved_path": str(resolved), "content": content, "truncated": truncated}
+            for lineno, raw_line in enumerate(fh, 1):
+                total_lines = lineno
+                if lineno < s_line:
+                    continue
+                if e_line is not None and lineno > e_line:
+                    if file_size > 4 * 1024 * 1024:
+                        total_lines = -1
+                        break
+                    continue
+                if used_bytes + len(raw_line) > limit:
+                    rem = max(0, limit - used_bytes)
+                    if rem > 0:
+                        selected.append(raw_line[:rem])
+                        actual_end = lineno
+                    truncated = True
+                    if file_size > 4 * 1024 * 1024:
+                        total_lines = -1
+                        break
+                    continue
+                selected.append(raw_line)
+                used_bytes += len(raw_line)
+                actual_end = lineno
+
+        content = b"".join(selected).decode("utf-8", errors="replace")
+        out = {
+            "path": rel_path,
+            "resolved_path": str(resolved),
+            "content": content,
+            "truncated": truncated,
+            "start_line": s_line,
+            "end_line": actual_end if selected else s_line - 1,
+        }
+        if total_lines >= 0:
+            out["total_lines"] = total_lines
+        if sha256 is not None:
+            out["sha256"] = sha256
+        return out
+
+    def _safe_write_file(
+        self,
+        rel_path: str,
+        content: str,
+        *,
+        overwrite: bool = False,
+        append: bool = False,
+        create_dirs: bool = True,
+    ) -> dict:
+        target = self._safe_resolve_write_target(rel_path, create_dirs=create_dirs)
+        existed = target.exists()
+        if existed and not overwrite and not append:
+            raise FileExistsError(f"file already exists (pass overwrite=true or append=true): {target}")
+
+        payload_bytes = content.encode("utf-8")
+        if append and existed:
+            prev_bytes = target.read_bytes()
+            if len(prev_bytes) + len(payload_bytes) > MAX_WRITE_FILE_BYTES:
+                raise ValueError(f"resulting file exceeds {MAX_WRITE_FILE_BYTES} bytes limit")
+            final_bytes = prev_bytes + payload_bytes
+            mode_label = "append"
+        else:
+            if len(payload_bytes) > MAX_WRITE_FILE_BYTES:
+                raise ValueError(f"write_file content exceeds {MAX_WRITE_FILE_BYTES} bytes limit")
+            final_bytes = payload_bytes
+            mode_label = "overwrite" if existed else "create"
+
+        self._atomic_write_bytes(target, final_bytes)
+        return {
+            "path": rel_path,
+            "resolved_path": str(target),
+            "bytes_written": len(payload_bytes),
+            "total_bytes": len(final_bytes),
+            "sha256": _sha256_bytes(final_bytes),
+            "created": not existed,
+            "mode": mode_label,
+        }
+
+    def _safe_edit_file(
+        self,
+        rel_path: str,
+        edits: list[dict[str, str]],
+        *,
+        replace_all: bool = False,
+        expected_sha256: str | None = None,
+    ) -> dict:
+        if self.policy_mode != "sandbox_exec":
+            raise PermissionError("policy_denied: edit_file requires sandbox_exec policy_mode")
+        resolved = self._safe_resolve_target(rel_path, allow_dir=False, allow_file=True)
+        # Re-check write-specific rules (e.g., disallow editing inside .git/)
+        self._assert_safe_parts(resolved.parts, for_write=True)
+        raw_before = resolved.read_bytes()
+        if b"\x00" in raw_before[:4096]:
+            raise ValueError("edit_file refuses binary files containing NUL bytes")
+        if len(raw_before) > MAX_WRITE_FILE_BYTES * 2:
+            raise ValueError(f"edit_file target file too large ({len(raw_before)} bytes)")
+
+        before_sha = _sha256_bytes(raw_before)
+        if expected_sha256 and before_sha != expected_sha256.lower():
+            raise ValueError(f"sha256 mismatch: expected {expected_sha256}, actual {before_sha}")
+
+        before_text = raw_before.decode("utf-8")
+        working = before_text
+        total_replacements = 0
+        for idx, op in enumerate(edits, 1):
+            tgt = op["target"]
+            rep = op["replacement"]
+            count = working.count(tgt)
+            if count == 0:
+                raise ValueError(f"edit #{idx} target not found in {rel_path}")
+            if count > 1 and not replace_all:
+                raise ValueError(
+                    f"edit #{idx} target matched {count} times in {rel_path}; add surrounding context or set replace_all=true"
+                )
+            working = working.replace(tgt, rep) if replace_all else working.replace(tgt, rep, 1)
+            total_replacements += count if replace_all else 1
+
+        after_bytes = working.encode("utf-8")
+        if len(after_bytes) > MAX_WRITE_FILE_BYTES:
+            raise ValueError(f"edited file exceeds {MAX_WRITE_FILE_BYTES} bytes limit")
+
+        self._atomic_write_bytes(resolved, after_bytes)
+        after_sha = _sha256_bytes(after_bytes)
+
+        diff_lines = list(
+            difflib.unified_diff(
+                before_text.splitlines(keepends=True),
+                working.splitlines(keepends=True),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+                n=2,
+            )
+        )
+        diff_text = "".join(diff_lines)
+        diff_truncated = len(diff_text.encode("utf-8")) > 8192
+        if diff_truncated:
+            diff_text = diff_text.encode("utf-8")[:8192].decode("utf-8", errors="ignore") + "\n...(diff truncated)"
+
+        return {
+            "path": rel_path,
+            "resolved_path": str(resolved),
+            "replacements": total_replacements,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+            "bytes_total": len(after_bytes),
+            "diff": diff_text,
+            "diff_truncated": diff_truncated,
+        }
+
+    def _safe_tree_files(self, path: str, max_depth: int, max_entries: int) -> dict:
+        roots = self._resolve_scan_roots(path)
+        lines: list[str] = []
+        count = 0
+        truncated = False
+
+        def walk(dir_path: pathlib.Path, prefix: str, depth: int) -> None:
+            nonlocal count, truncated
+            if truncated or depth > max_depth:
+                return
+            try:
+                children = [
+                    c
+                    for c in sorted(dir_path.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+                    if not (
+                        c.is_symlink()
+                        or c.name in _SKIP_DIR_NAMES
+                        or c.name in _BLOCKED_BASENAMES
+                        or c.name.startswith(".env.")
+                    )
+                ]
+            except OSError:
+                return
+            for idx, child in enumerate(children):
+                if truncated:
+                    return
+                is_last = idx == len(children) - 1
+                branch = "└── " if is_last else "├── "
+                suffix = "/" if child.is_dir() else ""
+                lines.append(f"{prefix}{branch}{child.name}{suffix}")
+                count += 1
+                if count >= max_entries:
+                    truncated = True
+                    return
+                if child.is_dir() and depth < max_depth:
+                    walk(child, prefix + ("    " if is_last else "│   "), depth + 1)
+
+        for root in roots:
+            if truncated:
+                break
+            lines.append(f"{root}/" if root.is_dir() else str(root))
+            if root.is_dir():
+                walk(root, "", 1)
+
+        return {
+            "roots": [str(r) for r in roots],
+            "tree": "\n".join(lines),
+            "entries_count": count,
+            "truncated": truncated,
+        }
+
+    def _safe_secret_scan(self, path: str, max_results: int, timeout_s: float = 5.0) -> dict:
+        roots = self._resolve_scan_roots(path)
+        findings: list[dict] = []
+        truncated = False
+        timed_out = False
+        files_scanned = 0
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+
+        def scan_file(fpath: pathlib.Path) -> None:
+            nonlocal truncated, timed_out, files_scanned
+            if truncated:
+                return
+            if time.monotonic() >= deadline:
+                truncated = True
+                timed_out = True
+                return
+            if fpath.is_symlink() or fpath.name in _BLOCKED_BASENAMES or fpath.name.startswith(".env."):
+                return
+            try:
+                if fpath.stat().st_size > 1024 * 1024:
+                    return
+                raw = fpath.read_bytes()
+            except OSError:
+                return
+            if b"\x00" in raw[:1024]:
+                return
+            files_scanned += 1
+            for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+                for rule_name, rx in _SECRET_SCAN_RULES:
+                    m = rx.search(line)
+                    if m:
+                        findings.append({
+                            "file": str(fpath),
+                            "line": lineno,
+                            "rule": rule_name,
+                            "masked_preview": _mask_secret(m.group(0)),
+                        })
+                        if len(findings) >= max_results:
+                            truncated = True
+                            return
+
+        def walk(dir_path: pathlib.Path) -> None:
+            nonlocal truncated, timed_out
+            if truncated:
+                return
+            if time.monotonic() >= deadline:
+                truncated = True
+                timed_out = True
+                return
+            try:
+                children = sorted(dir_path.iterdir(), key=lambda p: p.name)
+            except OSError:
+                return
+            for child in children:
+                if truncated:
+                    return
+                if child.is_symlink() or child.name in _SKIP_DIR_NAMES:
+                    continue
+                if child.is_dir():
+                    walk(child)
+                elif child.is_file():
+                    scan_file(child)
+
+        for root in roots:
+            if truncated:
+                break
+            if root.is_file():
+                scan_file(root)
+            elif root.is_dir():
+                walk(root)
+
+        return {
+            "findings": findings,
+            "files_scanned": files_scanned,
+            "truncated": truncated,
+            "timed_out": timed_out,
+        }
 
     def _resolve_scan_roots(self, path: str) -> list[pathlib.Path]:
         if not self.allowed_roots:
