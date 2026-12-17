@@ -13,12 +13,14 @@ Zero third-party Python dependencies (Python 3.11+ stdlib only):
 from __future__ import annotations
 
 from html.parser import HTMLParser
+import http.client
 import ipaddress
 import json
 import os
 import pathlib
 import re
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -56,12 +58,12 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     return False
 
 
-def validate_public_http_url(
+def resolve_and_validate_public_http_url(
     url: str,
     *,
     resolver: Callable[[str, int], list] | None = None,
-) -> str:
-    """Validate an HTTP(S) URL and verify all resolved IPs are public (SSRF guard)."""
+) -> tuple[str, str]:
+    """Validate an HTTP(S) URL and return ``(clean_url, pinned_public_ip)`` to prevent DNS rebinding."""
     clean = (url or "").strip()
     parsed = urllib.parse.urlparse(clean)
     if parsed.scheme not in ("http", "https"):
@@ -78,7 +80,7 @@ def validate_public_http_url(
         ip_literal = ipaddress.ip_address(host.strip("[]"))
         if _is_forbidden_ip(ip_literal):
             raise ValueError(f"refusing non-public IP address: {ip_literal}")
-        return clean
+        return clean, str(ip_literal)
     except ValueError as exc:
         if "non-public" in str(exc):
             raise
@@ -90,12 +92,55 @@ def validate_public_http_url(
         raise ValueError(f"DNS resolution failed for {host!r}: {exc}") from None
     if not infos:
         raise ValueError(f"DNS returned no addresses for {host!r}")
+    pinned_ip = ""
     for info in infos:
         addr = info[4][0]
-        ip_obj = ipaddress.ip_address(addr.split("%", 1)[0])
+        clean_addr = addr.split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(clean_addr)
         if _is_forbidden_ip(ip_obj):
             raise ValueError(f"refusing non-public resolved IP {ip_obj} for {host!r}")
+        if not pinned_ip:
+            pinned_ip = str(ip_obj)
+    return clean, pinned_ip
+
+
+def validate_public_http_url(
+    url: str,
+    *,
+    resolver: Callable[[str, int], list] | None = None,
+) -> str:
+    """Validate an HTTP(S) URL and verify all resolved IPs are public (SSRF guard)."""
+    clean, _ = resolve_and_validate_public_http_url(url, resolver=resolver)
     return clean
+
+
+def _build_pinned_opener(pinned_ip: str) -> urllib.request.OpenerDirector:
+    """Build a urllib opener that connects directly to ``pinned_ip`` while preserving Host/SNI."""
+
+    class _PinnedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+
+    class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw_sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+            ctx = self._context or ssl.create_default_context()
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+
+    class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_PinnedHTTPConnection, req)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_PinnedHTTPSConnection, req, context=ssl.create_default_context())
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+        _PinnedHTTPHandler(),
+        _PinnedHTTPSHandler(),
+    )
 
 
 class _ReadableHTMLParser(HTMLParser):
@@ -155,15 +200,15 @@ def web_fetch(
     opener: urllib.request.OpenerDirector | None = None,
     resolver: Callable[[str, int], list] | None = None,
 ) -> dict:
-    """Fetch a public HTTP(S) page safely with per-hop SSRF IP checks."""
+    """Fetch a public HTTP(S) page safely with per-hop SSRF IP checks and DNS-rebinding pinning."""
     eff_limit = max(256, min(24000, int(max_chars or 8000)))
-    cur_url = validate_public_http_url(url, resolver=resolver)
-    eff_opener = opener or urllib.request.build_opener(_NoRedirectHandler())
+    cur_url, pinned_ip = resolve_and_validate_public_http_url(url, resolver=resolver)
 
     status = 0
     content_type = ""
     raw_bytes = b""
     for hop in range(MAX_WEB_REDIRECTS + 1):
+        eff_opener = opener or _build_pinned_opener(pinned_ip)
         req = urllib.request.Request(
             cur_url,
             headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "text/html,text/plain,application/json,*/*;q=0.5"},
@@ -181,7 +226,7 @@ def web_fetch(
                 if not loc:
                     raise RuntimeError(f"HTTP {exc.code} redirect without Location header") from None
                 next_url = urllib.parse.urljoin(cur_url, loc)
-                cur_url = validate_public_http_url(next_url, resolver=resolver)
+                cur_url, pinned_ip = resolve_and_validate_public_http_url(next_url, resolver=resolver)
                 continue
             raise RuntimeError(f"web_fetch HTTP {exc.code} for {cur_url}") from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:

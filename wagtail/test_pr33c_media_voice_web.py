@@ -440,6 +440,81 @@ class TestTelegramAndWeixinBidirectionalMediaVoice(unittest.TestCase):
             cdn.shutdown()
             cdn.server_close()
 
+    def test_p1_regressions_outbox_media_retry_and_dns_rebinding_pinning(self) -> None:
+        from unittest import mock
+        from wagtail.weixin_transport import ILinkError
+
+        # 1. Media outbox retry preserves unsent media without resending already-sent parts,
+        #    and missing media file triggers failure/quarantine instead of silent success.
+        out_img = self.root / "retry.png"
+        out_img.write_bytes(_tiny_png())
+        out_doc = self.root / "retry.txt"
+        out_doc.write_text("doc", encoding="utf-8")
+
+        class _FlakyClient:
+            def __init__(self) -> None:
+                self.texts: list[str] = []
+                self.media_calls: list[int] = []
+                self.fail_file_once = True
+
+            def send_text(self, _u, _c, text):
+                self.texts.append(text)
+                return {"ret": 0}
+
+            def send_items(self, _u, _c, items):
+                t = items[0]["type"]
+                if t == ITEM_FILE and self.fail_file_once:
+                    self.fail_file_once = False
+                    raise ILinkError("transient CDN error")
+                self.media_calls.append(t)
+                return {"ret": 0}
+
+        state = WeixinStateStore(self.root / "wx-retry-state")
+        state.remember_context("owner@im.wechat", "ctx-r1")
+        flaky = _FlakyClient()
+        transport = WeixinTransport(flaky, state, allow_from={"owner@im.wechat"}, default_to="owner@im.wechat", max_outbox_failures=2)
+        transport.media.send_image = lambda u, c, p: flaky.send_items(u, c, [{"type": ITEM_IMAGE}])
+        transport.media.send_file = lambda u, c, p: flaky.send_items(u, c, [{"type": ITEM_FILE}])
+
+        state.enqueue_outbox("先发文字再发图和文件", image_path=str(out_img), file_path=str(out_doc))
+        # First drain: text + image succeed, file hits transient ILinkError -> item stays queued with ONLY file_path
+        self.assertEqual(transport.drain_outbox(), 0)
+        self.assertEqual(len(flaky.texts), 1)
+        self.assertEqual(flaky.media_calls, [ITEM_IMAGE])
+        # Second drain: does NOT resend text or image, retries ONLY the pending file
+        self.assertEqual(transport.drain_outbox(), 1)
+        self.assertEqual(len(flaky.texts), 1)
+        self.assertEqual(flaky.media_calls, [ITEM_IMAGE, ITEM_FILE])
+
+        # Missing local file fails and quarantines after max_outbox_failures instead of reporting delivered
+        state.enqueue_outbox("", file_path=str(self.root / "does-not-exist.pdf"))
+        self.assertEqual(transport.drain_outbox(), 0)
+        self.assertEqual(transport.drain_outbox(), 0)
+        failed_files = list((self.root / "wx-retry-state" / "outbox" / ".failed").glob("*.json"))
+        self.assertEqual(len(failed_files), 1)
+        q_obj = json.loads(failed_files[0].read_text(encoding="utf-8"))
+        self.assertIn("does-not-exist.pdf", q_obj.get("file_path", ""))
+
+        # 2. DNS rebinding: even if socket.getaddrinfo flips to 127.0.0.1 on a second call,
+        #    web_fetch connects directly to the initially validated pinned public IP.
+        connect_targets: list[tuple[str, int]] = []
+
+        def _fake_create_connection(addr, *_a, **_kw):
+            connect_targets.append((addr[0], addr[1]))
+            raise OSError("stopped before real network")
+
+        calls = {"n": 0}
+
+        def _rebinding_resolver(host: str, port: int):
+            calls["n"] += 1
+            ip = "93.184.216.34" if calls["n"] == 1 else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+        with mock.patch("socket.create_connection", side_effect=_fake_create_connection):
+            with self.assertRaises(RuntimeError):
+                web_fetch("http://rebind.example:8080/secret", resolver=_rebinding_resolver)
+        self.assertEqual(connect_targets, [("93.184.216.34", 8080)])
+
 
 if __name__ == "__main__":
     unittest.main()

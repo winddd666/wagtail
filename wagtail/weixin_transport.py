@@ -1339,6 +1339,10 @@ class WeixinTransport:
                         "last_error": "recipient_not_allowed",
                         "created_at": obj.get("created_at", time.time()),
                     }
+                    if image_path:
+                        quarantined["image_path"] = image_path
+                    if file_path:
+                        quarantined["file_path"] = file_path
                     dest = failed_dir / (p.name if p.suffix.lower() == ".json" else f"{p.stem}.json")
                     _atomic_write_json(dest, quarantined, mode=0o600)
                     p.unlink(missing_ok=True)
@@ -1350,19 +1354,27 @@ class WeixinTransport:
                     break
 
                 sent_idx = 0
+                rem_image = image_path
+                rem_file = file_path
                 try:
                     for idx, chunk in enumerate(bubbles):
                         self._send_chunk_safe(target, ctx_tok, chunk)
                         sent_idx = idx + 1
-                    if image_path and pathlib.Path(image_path).is_file():
-                        self._call_with_relogin(lambda: self.media.send_image(target, ctx_tok, image_path))
-                    if file_path and pathlib.Path(file_path).is_file():
-                        self._call_with_relogin(lambda: self.media.send_file(target, ctx_tok, file_path))
+                    if rem_image:
+                        if not pathlib.Path(rem_image).is_file():
+                            raise ILinkError(f"missing outbound image_path: {rem_image}")
+                        self._call_with_relogin(lambda: self.media.send_image(target, ctx_tok, rem_image))
+                        rem_image = ""
+                    if rem_file:
+                        if not pathlib.Path(rem_file).is_file():
+                            raise ILinkError(f"missing outbound file_path: {rem_file}")
+                        self._call_with_relogin(lambda: self.media.send_file(target, ctx_tok, rem_file))
+                        rem_file = ""
                     self.state.bump_push_count()
                     p.unlink(missing_ok=True)
                     delivered += 1
                 except TokenExpired:
-                    if sent_idx > 0:
+                    if sent_idx > 0 or rem_image != image_path or rem_file != file_path:
                         rem = bubbles[sent_idx:]
                         updated = {
                             "to": to_uid or "",
@@ -1371,13 +1383,17 @@ class WeixinTransport:
                             "failures": int(obj.get("failures") or 0),
                             "created_at": obj.get("created_at", time.time()),
                         }
+                        if rem_image:
+                            updated["image_path"] = rem_image
+                        if rem_file:
+                            updated["file_path"] = rem_file
                         if p.suffix.lower() == ".json":
                             _atomic_write_json(p, updated, mode=0o600)
                         else:
                             _atomic_write_json(p.with_suffix(".json"), updated, mode=0o600)
                             p.unlink(missing_ok=True)
                     raise
-                except ILinkError as exc:
+                except (ILinkError, OSError, ValueError) as exc:
                     rem = bubbles[sent_idx:]
                     failures = int(obj.get("failures") or 0) + 1
                     updated = {
@@ -1388,6 +1404,10 @@ class WeixinTransport:
                         "last_error": str(exc)[:200],
                         "created_at": obj.get("created_at", time.time()),
                     }
+                    if rem_image:
+                        updated["image_path"] = rem_image
+                    if rem_file:
+                        updated["file_path"] = rem_file
                     if failures >= self.max_outbox_failures:
                         failed_dir = outbox / ".failed"
                         failed_dir.mkdir(parents=True, exist_ok=True)
