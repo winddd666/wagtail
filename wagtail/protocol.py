@@ -17,6 +17,8 @@ DEFAULT_RING_BYTES = 256 * 1024
 DEFAULT_POLL_TIMEOUT_S = 25
 APPROVAL_TTL_S = 1800
 MAX_LOG_READ_BYTES = 65536
+MAX_WRITE_FILE_BYTES = 262144
+MAX_EDIT_OPS = 32
 MAX_TRANSFER_CHUNK_BYTES = 262144
 MAX_TRANSFER_FILE_BYTES = 50 * 1024 * 1024
 TRANSFER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{4,64}$")
@@ -31,10 +33,14 @@ ALLOWED_TASK_TYPES = (
     "job_inspect",
     "job_cancel",
     "read_file",
+    "write_file",
+    "edit_file",
     "file_chunk_read",
     "file_chunk_write",
     "list_files",
+    "tree_files",
     "grep_files",
+    "secret_scan",
     "shell_exec",
     "tmux_list",
     "tmux_capture",
@@ -47,6 +53,8 @@ ALLOWED_TASK_TYPES = (
 MUTATING_TASK_TYPES = frozenset({
     "job_start",
     "job_cancel",
+    "write_file",
+    "edit_file",
     "file_chunk_write",
     "shell_exec",
     "tmux_new",
@@ -55,6 +63,7 @@ MUTATING_TASK_TYPES = frozenset({
     "tmux_kill",
 })
 TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 TMUX_TARGET_RE = re.compile(
     r"^(%[0-9]+|@[0-9]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(:[A-Za-z0-9_.-]{1,64}(\.[0-9]+)?)?)$"
 )
@@ -195,6 +204,104 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_LOG_READ_BYTES:
             raise ValueError(f"read_file max_bytes must be 1..{MAX_LOG_READ_BYTES}")
         clean["max_bytes"] = max_bytes
+        start_line = clean.get("start_line")
+        end_line = clean.get("end_line")
+        if start_line is not None:
+            if type(start_line) is not int or start_line < 1:
+                raise ValueError("read_file start_line must be an integer >= 1")
+            clean["start_line"] = start_line
+        if end_line is not None:
+            if type(end_line) is not int or end_line < 1:
+                raise ValueError("read_file end_line must be an integer >= 1")
+            if start_line is not None and end_line < start_line:
+                raise ValueError("read_file end_line must be >= start_line")
+            clean["end_line"] = end_line
+    elif task_type == "write_file":
+        rel = clean.get("path")
+        if not isinstance(rel, str) or not rel.strip() or "\x00" in rel or len(rel) > 512:
+            raise ValueError("write_file requires non-empty path <= 512 chars")
+        clean["path"] = rel.strip()
+        content = clean.get("content")
+        if not isinstance(content, str) or "\x00" in content:
+            raise ValueError("write_file content must be a UTF-8 string without NUL bytes")
+        if len(content.encode("utf-8")) > MAX_WRITE_FILE_BYTES:
+            raise ValueError(f"write_file content exceeds {MAX_WRITE_FILE_BYTES} bytes")
+        clean["content"] = content
+        overwrite = clean.get("overwrite", False)
+        append = clean.get("append", False)
+        create_dirs = clean.get("create_dirs", True)
+        if type(overwrite) is not bool or type(append) is not bool or type(create_dirs) is not bool:
+            raise ValueError("write_file overwrite/append/create_dirs must be booleans")
+        if overwrite and append:
+            raise ValueError("write_file overwrite and append cannot both be true")
+        clean["overwrite"] = overwrite
+        clean["append"] = append
+        clean["create_dirs"] = create_dirs
+    elif task_type == "edit_file":
+        rel = clean.get("path")
+        if not isinstance(rel, str) or not rel.strip() or "\x00" in rel or len(rel) > 512:
+            raise ValueError("edit_file requires non-empty path <= 512 chars")
+        clean["path"] = rel.strip()
+        raw_edits = clean.get("edits")
+        if raw_edits is None:
+            target = clean.get("target")
+            replacement = clean.get("replacement")
+            if not isinstance(target, str) or not target or "\x00" in target:
+                raise ValueError("edit_file requires non-empty target or edits list")
+            if not isinstance(replacement, str) or "\x00" in replacement:
+                raise ValueError("edit_file replacement must be a string without NUL bytes")
+            raw_edits = [{"target": target, "replacement": replacement}]
+        if not isinstance(raw_edits, list) or not (1 <= len(raw_edits) <= MAX_EDIT_OPS):
+            raise ValueError(f"edit_file edits must be a list of 1..{MAX_EDIT_OPS} objects")
+        norm_edits: list[dict[str, str]] = []
+        total_edit_bytes = 0
+        for item in raw_edits:
+            if not isinstance(item, dict):
+                raise ValueError("edit_file edits entries must be objects")
+            tgt = item.get("target")
+            rep = item.get("replacement")
+            if not isinstance(tgt, str) or not tgt or "\x00" in tgt:
+                raise ValueError("each edit requires a non-empty target string without NUL bytes")
+            if not isinstance(rep, str) or "\x00" in rep:
+                raise ValueError("each edit requires a replacement string without NUL bytes")
+            total_edit_bytes += len(tgt.encode("utf-8")) + len(rep.encode("utf-8"))
+            if total_edit_bytes > MAX_WRITE_FILE_BYTES:
+                raise ValueError(f"edit_file total edit payload exceeds {MAX_WRITE_FILE_BYTES} bytes")
+            norm_edits.append({"target": tgt, "replacement": rep})
+        clean["edits"] = norm_edits
+        clean.pop("target", None)
+        clean.pop("replacement", None)
+        replace_all = clean.get("replace_all", False)
+        if type(replace_all) is not bool:
+            raise ValueError("edit_file replace_all must be a boolean")
+        clean["replace_all"] = replace_all
+        exp_sha = clean.get("expected_sha256")
+        if exp_sha is not None:
+            if not isinstance(exp_sha, str) or (exp_sha.strip() and not re.fullmatch(r"[0-9a-fA-F]{64}", exp_sha.strip())):
+                raise ValueError("edit_file expected_sha256 must be a 64-char hex sha256")
+            clean["expected_sha256"] = exp_sha.strip().lower() or None
+    elif task_type == "tree_files":
+        rel = clean.get("path", ".")
+        if not isinstance(rel, str) or "\x00" in rel or len(rel) > 512:
+            raise ValueError("tree_files path must be a valid string <= 512 chars")
+        clean["path"] = rel.strip() or "."
+        max_depth = clean.get("max_depth", 3)
+        if type(max_depth) is not int or max_depth < 1 or max_depth > 6:
+            raise ValueError("tree_files max_depth must be 1..6")
+        clean["max_depth"] = max_depth
+        max_entries = clean.get("max_entries", 200)
+        if type(max_entries) is not int or max_entries < 1 or max_entries > 500:
+            raise ValueError("tree_files max_entries must be 1..500")
+        clean["max_entries"] = max_entries
+    elif task_type == "secret_scan":
+        rel = clean.get("path", ".")
+        if not isinstance(rel, str) or "\x00" in rel or len(rel) > 512:
+            raise ValueError("secret_scan path must be a valid string <= 512 chars")
+        clean["path"] = rel.strip() or "."
+        max_results = clean.get("max_results", 50)
+        if type(max_results) is not int or max_results < 1 or max_results > 200:
+            raise ValueError("secret_scan max_results must be 1..200")
+        clean["max_results"] = max_results
     elif task_type == "file_chunk_read":
         rel = clean.get("path")
         if not isinstance(rel, str) or not rel.strip() or "\x00" in rel or len(rel) > 512:
@@ -282,6 +389,20 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if type(max_bytes) is not int or max_bytes < 1 or max_bytes > MAX_LOG_READ_BYTES:
             raise ValueError(f"shell_exec max_bytes must be 1..{MAX_LOG_READ_BYTES}")
         clean["max_bytes"] = max_bytes
+        persist = clean.get("persist_on_timeout", False)
+        if type(persist) is not bool:
+            raise ValueError("shell_exec persist_on_timeout must be a boolean")
+        clean["persist_on_timeout"] = persist
+        if persist and timeout_s > 25:
+            raise ValueError("shell_exec timeout_s must be 1..25 when persist_on_timeout=true")
+        idem = clean.get("idempotency_key")
+        if idem is not None:
+            if not isinstance(idem, str):
+                raise ValueError("shell_exec idempotency_key must be a string")
+            idem_s = idem.strip()
+            if idem_s and not IDEMPOTENCY_KEY_RE.fullmatch(idem_s):
+                raise ValueError("shell_exec idempotency_key must match ^[A-Za-z0-9_.:-]{1,128}$")
+            clean["idempotency_key"] = idem_s or None
     elif task_type == "tmux_list":
         sess = clean.get("session")
         if sess is not None:
