@@ -272,8 +272,119 @@ class MultiMachineTools:
             params["units"] = list(units)
         return self._call_readonly(worker_id, "host_metrics", params)
 
-    def _remote_read_file(self, worker_id: str, path: str, max_bytes: int = 16384) -> str:
-        return self._call_readonly(worker_id, "read_file", {"path": path, "max_bytes": max_bytes})
+    def _remote_read_file(
+        self,
+        worker_id: str,
+        path: str,
+        max_bytes: int = 16384,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        params: dict = {"path": path, "max_bytes": max_bytes}
+        if start_line is not None:
+            params["start_line"] = int(start_line)
+        if end_line is not None:
+            params["end_line"] = int(end_line)
+        return self._call_readonly(worker_id, "read_file", params)
+
+    def _remote_tree(
+        self,
+        worker_id: str,
+        path: str = ".",
+        max_depth: int = 3,
+        max_entries: int = 200,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "tree_files",
+            {
+                "path": path,
+                "max_depth": max(1, min(6, int(max_depth))),
+                "max_entries": max(1, min(500, int(max_entries))),
+            },
+        )
+
+    def _remote_secret_scan(
+        self,
+        worker_id: str,
+        path: str = ".",
+        max_results: int = 50,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "secret_scan",
+            {"path": path, "max_results": max(1, min(200, int(max_results)))},
+        )
+
+    def _remote_write_file(
+        self,
+        worker_id: str,
+        path: str,
+        content: str,
+        overwrite: bool = False,
+        append: bool = False,
+        create_dirs: bool = True,
+    ) -> str:
+        if not path or not path.strip():
+            return "错误：remote_write_file 必须提供非空 path。"
+        if overwrite and append:
+            return "错误：overwrite 与 append 不能同时为 true。"
+        params = {
+            "path": path.strip(),
+            "content": content,
+            "overwrite": bool(overwrite),
+            "append": bool(append),
+            "create_dirs": bool(create_dirs),
+        }
+        try:
+            res = self.hub.run_approved_task(worker_id, "write_file", params)
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, "write_file", res)
+        payload = res.get("result")
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
+    def _remote_edit_file(
+        self,
+        worker_id: str,
+        path: str,
+        target: str | None = None,
+        replacement: str | None = None,
+        edits_json: str | None = None,
+        replace_all: bool = False,
+        expected_sha256: str | None = None,
+    ) -> str:
+        if not path or not path.strip():
+            return "错误：remote_edit_file 必须提供非空 path。"
+        params: dict = {"path": path.strip(), "replace_all": bool(replace_all)}
+        if edits_json and edits_json.strip():
+            try:
+                parsed = json.loads(edits_json)
+            except json.JSONDecodeError as exc:
+                return f"错误：edits_json 不是合法 JSON：{exc}"
+            if not isinstance(parsed, list) or not parsed:
+                return "错误：edits_json 必须是非空 JSON 数组。"
+            params["edits"] = parsed
+        else:
+            if not target:
+                return "错误：必须提供 target + replacement，或提供 edits_json。"
+            params["target"] = target
+            params["replacement"] = "" if replacement is None else replacement
+        if expected_sha256 and expected_sha256.strip():
+            params["expected_sha256"] = expected_sha256.strip()
+        try:
+            res = self.hub.run_approved_task(worker_id, "edit_file", params)
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, "edit_file", res)
+        payload = res.get("result")
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
 
     def _remote_list_files(
         self,
@@ -631,18 +742,20 @@ class MultiMachineTools:
             ),
             Tool(
                 "remote_read_file",
-                "在允许读文件的机器（如 nju-beast、laptop-arch）的 allowed_roots 目录内只读读取相对或目录内文本文件。",
+                "在允许读文件的机器（如 nju-beast、laptop-arch）的 allowed_roots 目录内只读读取文本文件；支持 start_line/end_line 行号分页并返回 sha256。",
                 {
                     "worker_id": Parameter("目标 worker_id。"),
                     "path": Parameter("allowed_roots 内的相对文件路径或目录内绝对路径。"),
                     "max_bytes": Parameter("最多读取字节数（1..65536）。", "integer", required=False),
+                    "start_line": Parameter("可选起始行号（1-indexed，含）。", "integer", required=False),
+                    "end_line": Parameter("可选结束行号（1-indexed，含）。", "integer", required=False),
                 },
                 self._remote_read_file,
                 concurrency="shared",
             ),
             Tool(
                 "remote_list_files",
-                "在开启目录白名单的机器（如 nju-beast、laptop-arch）只读列出文件与目录树。",
+                "在开启目录白名单的机器（如 nju-beast、laptop-arch）只读列出文件与目录列表。",
                 {
                     "worker_id": Parameter("目标 worker_id。"),
                     "path": Parameter("起始目录（默认 '.' 列出全部白名单根目录）。", required=False),
@@ -650,6 +763,18 @@ class MultiMachineTools:
                     "max_depth": Parameter("递归深度（1..4，默认 2）。", "integer", required=False),
                 },
                 self._remote_list_files,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_tree",
+                "在开启目录白名单的机器上输出紧凑的目录树视图，便于快速浏览项目结构。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "path": Parameter("起始目录（默认 '.'）。", required=False),
+                    "max_depth": Parameter("最大递归深度（1..6，默认 3）。", "integer", required=False),
+                    "max_entries": Parameter("最多展示条目数（1..500，默认 200）。", "integer", required=False),
+                },
+                self._remote_tree,
                 concurrency="shared",
             ),
             Tool(
@@ -662,6 +787,17 @@ class MultiMachineTools:
                     "max_matches": Parameter("最多返回匹配行数（1..200，默认 50）。", "integer", required=False),
                 },
                 self._remote_grep,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_secret_scan",
+                "在白名单目录内扫描常见明文密钥/私钥/Token 泄漏风险（返回结果严格脱敏，仅含文件路径、行号、规则名与掩码片段）。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "path": Parameter("扫描起始目录或文件（默认 '.'）。", required=False),
+                    "max_results": Parameter("最多返回命中条数（1..200，默认 50）。", "integer", required=False),
+                },
+                self._remote_secret_scan,
                 concurrency="shared",
             ),
             Tool(
@@ -740,6 +876,35 @@ class MultiMachineTools:
                         "job_id": Parameter("需要停止的任务编号，如 job-1。"),
                     },
                     self._cancel_remote_job,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "remote_write_file",
+                    "在 sandbox_exec 机器的 allowed_roots 内原子新建、覆盖或追加 UTF-8 文本文件（<=256 KB，拒绝符号链接、路径穿越与敏感文件名）。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "path": Parameter("allowed_roots 内的目标文件路径。"),
+                        "content": Parameter("要写入的 UTF-8 文本内容。"),
+                        "overwrite": Parameter("若文件已存在是否覆盖（默认 false）。", "boolean", required=False),
+                        "append": Parameter("是否追加到文件末尾（默认 false，与 overwrite 互斥）。", "boolean", required=False),
+                        "create_dirs": Parameter("父目录不存在时是否自动创建（默认 true）。", "boolean", required=False),
+                    },
+                    self._remote_write_file,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "remote_edit_file",
+                    "在 sandbox_exec 机器的 allowed_roots 内对已有文本文件执行精确搜索替换（支持单处 target/replacement 或多处 edits_json、可选 expected_sha256 乐观锁），原子写回并返回 unified diff。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "path": Parameter("allowed_roots 内的目标文件路径。"),
+                        "target": Parameter("单处修改时要精确匹配的原文（与 edits_json 二选一）。", required=False),
+                        "replacement": Parameter("单处修改时的替换文本（可为空字符串表示删除）。", required=False),
+                        "edits_json": Parameter("多处修改时的 JSON 数组，每项为 {\"target\": \"...\", \"replacement\": \"...\"}。", required=False),
+                        "replace_all": Parameter("当 target 出现多次时是否全部替换（默认 false，多次命中将报错防止误改）。", "boolean", required=False),
+                        "expected_sha256": Parameter("可选 64 位 sha256 乐观锁，若文件已被并发修改则拒绝写入。", required=False),
+                    },
+                    self._remote_edit_file,
                     concurrency="exclusive",
                 ),
                 Tool(
