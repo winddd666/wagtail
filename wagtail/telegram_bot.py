@@ -81,6 +81,12 @@ class WagtailTelegramBot:
             notify_fn=self._deliver_autonomous_notification,
         )
         self.event_bus = EventBus(scheduler=self.autonomous_scheduler)
+        from .weixin_channel_api import WeixinOutboxRelay
+
+        self.weixin_outbox_relay = WeixinOutboxRelay(
+            "local-enqueue",
+            queue_dir=self.brain.state_dir / "weixin_relay_outbox",
+        )
 
     def _deliver_autonomous_notification(
         self,
@@ -90,7 +96,17 @@ class WagtailTelegramBot:
         *,
         pending_approval: dict | None = None,
     ) -> None:
-        if channel not in ("telegram", "all") or (not (text or "").strip() and not pending_approval):
+        clean_chan = (channel or "telegram").strip().lower()
+        clean_text = (text or "").strip()
+        if not clean_text and not pending_approval:
+            return
+        prefix = "🚨 " if priority == "urgent" else ""
+        if clean_chan in ("weixin", "both", "all") and self.weixin_outbox_relay is not None and clean_text:
+            try:
+                self.weixin_outbox_relay.enqueue(f"{prefix}{clean_text}", priority=priority)
+            except Exception:
+                pass
+        if clean_chan not in ("telegram", "both", "all"):
             return
         if pending_approval is not None:
             for cid in sorted(self.notify_chat_ids):
@@ -98,7 +114,6 @@ class WagtailTelegramBot:
                 st = self.brain.sessions.load(sid)
                 st["pending_approval"] = pending_approval
                 self.brain.sessions.save(st)
-        prefix = "🚨 " if priority == "urgent" else ""
         batch_key = f"auto:{uuid.uuid4().hex[:12]}"
         self._deliver_batch_to_chats(batch_key, f"{prefix}{text}", pending_approval=pending_approval)
 
@@ -1291,6 +1306,7 @@ def main(argv: list[str] | None = None) -> int:
         from .weixin_channel_api import (
             ChannelBridgeServer,
             WeixinChannelBridgeHandler,
+            WeixinOutboxRelay,
             make_brain_turn_handler,
             parse_bridge_listen,
         )
@@ -1307,12 +1323,18 @@ def main(argv: list[str] | None = None) -> int:
         if bool(tls_cert) != bool(tls_key):
             raise ValueError("Provide both --channel-bridge-tls-cert and --channel-bridge-tls-key")
         b_host, b_port = parse_bridge_listen(args.channel_bridge_listen, has_tls=bool(tls_cert and tls_key))
+        weixin_relay = WeixinOutboxRelay(
+            bridge_token,
+            queue_dir=brain.state_dir / "weixin_relay_outbox",
+        )
+        bot.weixin_outbox_relay = weixin_relay
         bridge_server = ChannelBridgeServer(
             WeixinChannelBridgeHandler(bridge_token, make_brain_turn_handler(brain)),
             host=b_host,
             port=b_port,
             tls_cert=tls_cert,
             tls_key=tls_key,
+            extra_post_handlers={"/api/v1/channel/outbox/pull": weixin_relay.handle_http_pull},
         )
         bridge_server.start()
         print(

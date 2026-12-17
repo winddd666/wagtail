@@ -50,7 +50,9 @@ DEFAULT_CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c"
 CHANNEL_VERSION = "1.0.2"
 
 ITEM_TEXT = 1
+ITEM_IMAGE = 2
 ITEM_FILE = 4
+UPLOAD_MEDIA_IMAGE = 1
 UPLOAD_MEDIA_FILE = 3
 MSG_TYPE_INBOUND = 1
 MSG_TYPE_OUTBOUND_ECHO = 2
@@ -79,6 +81,8 @@ class ReceivedFile:
     name: str
     size: int
     sha256: str
+    media_kind: str = "file"
+    mime_type: str = "application/octet-stream"
 
 
 @dataclass
@@ -702,7 +706,7 @@ class WeixinStateStore:
             seq = self._outbox_seq
             fname = f"{time.time_ns():020d}-{seq:06d}-{uuid.uuid4().hex[:6]}.json"
             target = outbox / fname
-            _atomic_write_json(target, {"to": to_user_id.strip(), "text": clean, "created_at": time.time()}, mode=0o600)
+            _atomic_write_json(target, {"to": (to_user_id or "").strip(), "text": clean, "created_at": time.time()}, mode=0o600)
         return target
 
     @contextmanager
@@ -749,6 +753,26 @@ class WeixinStateStore:
 # ---------------------------------------------------------------------------
 
 
+def detect_image_mime(data: bytes, filename: str = "") -> str | None:
+    """Detect common raster image MIME types by magic bytes (with filename fallback)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    ext = pathlib.PurePath(filename or "").suffix.lower()
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+    }.get(ext)
+
+
 def extract_file_items(message: dict) -> list[dict]:
     found: list[dict] = []
     for item in message.get("item_list") or []:
@@ -757,8 +781,32 @@ def extract_file_items(message: dict) -> list[dict]:
         f_item = item.get("file_item") or {}
         media = f_item.get("media") if isinstance(f_item, dict) else None
         if isinstance(media, dict) and (media.get("full_url") or media.get("encrypt_query_param")):
-            found.append(f_item)
+            copied = dict(f_item)
+            copied.setdefault("media_kind", "file")
+            found.append(copied)
     return found
+
+
+def extract_image_items(message: dict) -> list[dict]:
+    """Extract inbound ``ITEM_IMAGE`` (type=2) descriptors from a Weixin iLink message."""
+    found: list[dict] = []
+    for item in message.get("item_list") or []:
+        if not isinstance(item, dict) or item.get("type") != ITEM_IMAGE:
+            continue
+        img_item = item.get("image_item") or {}
+        if not isinstance(img_item, dict):
+            continue
+        media = img_item.get("media")
+        if isinstance(media, dict) and (media.get("full_url") or media.get("encrypt_query_param")):
+            copied = dict(img_item)
+            copied["media_kind"] = "image"
+            found.append(copied)
+    return found
+
+
+def extract_media_items(message: dict) -> list[dict]:
+    """Extract both file and image attachments from an inbound iLink message."""
+    return [*extract_image_items(message), *extract_file_items(message)]
 
 
 def safe_filename(value: str | None) -> str:
@@ -813,16 +861,23 @@ class WeixinMediaTransfer:
         self._allow_test_http_host = allow_test_http_host
 
     def download(self, file_item: dict) -> ReceivedFile:
-        name = safe_filename(file_item.get("file_name"))
+        media_kind = str(file_item.get("media_kind") or "file").strip().lower()
+        raw_name = file_item.get("file_name")
+        name = safe_filename(raw_name) if raw_name else ("image.bin" if media_kind == "image" else "file.bin")
         try:
-            declared = int(file_item.get("len") or 0)
+            declared = int(file_item.get("len") or file_item.get("mid_size") or 0)
         except (TypeError, ValueError):
             declared = 0
         if declared > self.max_bytes:
             raise ValueError(f"file exceeds {self.max_bytes} byte limit")
         media = file_item.get("media") or {}
-        if not isinstance(media, dict) or not media.get("aes_key"):
-            raise ValueError("file_item missing media.aes_key")
+        aes_raw = (media.get("aes_key") if isinstance(media, dict) else None) or file_item.get("aeskey")
+        if not isinstance(media, dict) or not aes_raw:
+            raise ValueError("media item missing aes_key")
+        # Support raw 32-char hex aeskey sometimes placed at image_item.aeskey
+        aes_str = str(aes_raw).strip()
+        if len(aes_str) == 32 and re.fullmatch(r"[0-9a-fA-F]{32}", aes_str):
+            aes_str = base64.b64encode(aes_str.encode("ascii")).decode("ascii")
         url = build_weixin_cdn_url(
             {"full_url": media.get("full_url"), "encrypt_query_param": media.get("encrypt_query_param")},
             "download",
@@ -842,10 +897,18 @@ class WeixinMediaTransfer:
                     raise ValueError("encrypted CDN payload exceeds max_bytes limit")
                 chunks.append(chunk)
 
-        key = decode_weixin_aes_key(str(media["aes_key"]))
+        key = decode_weixin_aes_key(aes_str)
         plain = aes128_ecb_pkcs7(b"".join(chunks), key, encrypt=False)
         if len(plain) > self.max_bytes:
             raise ValueError("decrypted file exceeds max_bytes limit")
+
+        img_mime = detect_image_mime(plain, name)
+        if img_mime and (media_kind == "image" or name == "image.bin"):
+            media_kind = "image"
+            if name == "image.bin":
+                ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+                name = f"image{ext_map.get(img_mime, '.png')}"
+        mime_type = img_mime or "application/octet-stream"
 
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -859,14 +922,24 @@ class WeixinMediaTransfer:
             fh.write(plain)
         os.chmod(part, 0o600)
         part.replace(dest)
-        return ReceivedFile(dest, name, len(plain), hashlib.sha256(plain).hexdigest())
+        return ReceivedFile(
+            dest,
+            name,
+            len(plain),
+            hashlib.sha256(plain).hexdigest(),
+            media_kind=media_kind,
+            mime_type=mime_type,
+        )
 
-    def send_file(self, to_user_id: str, context_token: str, file_path: str | pathlib.Path, *, display_name: str | None = None) -> dict:
-        p = pathlib.Path(file_path)
-        plain = p.read_bytes()
+    def _upload_encrypted(
+        self,
+        to_user_id: str,
+        plain: bytes,
+        *,
+        media_type: int,
+    ) -> tuple[str, str, int]:
         if len(plain) > self.max_bytes:
-            raise ValueError("outbound file exceeds max_bytes limit")
-        clean_name = safe_filename(display_name or p.name)
+            raise ValueError("outbound media exceeds max_bytes limit")
         aes_key = os.urandom(16)
         encrypted = aes128_ecb_pkcs7(plain, aes_key, encrypt=True)
         filekey = os.urandom(16).hex()
@@ -875,7 +948,7 @@ class WeixinMediaTransfer:
             "ilink/bot/getuploadurl",
             {
                 "filekey": filekey,
-                "media_type": UPLOAD_MEDIA_FILE,
+                "media_type": int(media_type),
                 "to_user_id": to_user_id,
                 "rawsize": len(plain),
                 "rawfilemd5": hashlib.md5(plain, usedforsecurity=False).hexdigest(),
@@ -908,6 +981,13 @@ class WeixinMediaTransfer:
             raise ILinkError("Weixin CDN upload response missing x-encrypted-param header")
 
         b64_hex_key = base64.b64encode(aes_key.hex().encode("ascii")).decode("ascii")
+        return dl_param, b64_hex_key, len(encrypted)
+
+    def send_file(self, to_user_id: str, context_token: str, file_path: str | pathlib.Path, *, display_name: str | None = None) -> dict:
+        p = pathlib.Path(file_path)
+        plain = p.read_bytes()
+        clean_name = safe_filename(display_name or p.name)
+        dl_param, b64_hex_key, _ = self._upload_encrypted(to_user_id, plain, media_type=UPLOAD_MEDIA_FILE)
         return self.client.send_items(
             to_user_id,
             context_token,
@@ -922,6 +1002,31 @@ class WeixinMediaTransfer:
                         },
                         "file_name": clean_name,
                         "len": str(len(plain)),
+                    },
+                }
+            ],
+        )
+
+    def send_image(self, to_user_id: str, context_token: str, image_path: str | pathlib.Path) -> dict:
+        """Encrypt, upload to Weixin CDN, and send an ``ITEM_IMAGE`` (type=2) bubble."""
+        p = pathlib.Path(image_path)
+        plain = p.read_bytes()
+        if not detect_image_mime(plain, p.name):
+            raise ValueError(f"unsupported or non-image file for send_image: {p.name}")
+        dl_param, b64_hex_key, enc_len = self._upload_encrypted(to_user_id, plain, media_type=UPLOAD_MEDIA_IMAGE)
+        return self.client.send_items(
+            to_user_id,
+            context_token,
+            [
+                {
+                    "type": ITEM_IMAGE,
+                    "image_item": {
+                        "media": {
+                            "encrypt_query_param": dl_param,
+                            "aes_key": b64_hex_key,
+                            "encrypt_type": 1,
+                        },
+                        "mid_size": enc_len,
                     },
                 }
             ],
@@ -1076,7 +1181,7 @@ class WeixinTransport:
                     text=_extract_inbound_text(raw_m).strip(),
                     context_token=ctx_tok,
                     raw=raw_m,
-                    media_items=extract_file_items(raw_m),
+                    media_items=extract_media_items(raw_m),
                 )
             )
         return accepted
@@ -1107,6 +1212,16 @@ class WeixinTransport:
         for chunk in bubbles:
             receipts.append(self._send_chunk_safe(msg.sender_id, msg.context_token, chunk))
         return receipts
+
+    def reply_file(self, msg: WeixinInboundMsg, file_path: str | pathlib.Path, *, display_name: str | None = None) -> dict:
+        return self._call_with_relogin(
+            lambda: self.media.send_file(msg.sender_id, msg.context_token, file_path, display_name=display_name)
+        )
+
+    def reply_image(self, msg: WeixinInboundMsg, image_path: str | pathlib.Path) -> dict:
+        return self._call_with_relogin(
+            lambda: self.media.send_image(msg.sender_id, msg.context_token, image_path)
+        )
 
     def push(
         self,
@@ -1325,6 +1440,25 @@ class RemoteBrainHTTPBackend:
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise RuntimeError(f"remote brain unreachable: {str(exc).replace(self._token, '<REDACTED>')}") from None
         return str(data.get("reply") or data.get("text") or "(空回复)")
+
+    def pull_outbox(self, *, limit: int = 10) -> list[dict]:
+        """Pull queued proactive notifications from the central ChannelBridgeServer."""
+        req = urllib.request.Request(
+            f"{self.endpoint_url}/api/v1/channel/outbox/pull",
+            data=json.dumps({"channel": "weixin", "limit": int(limit)}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self._token}",
+            },
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=min(self.timeout_s, 15.0)) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            return []
+        items = data.get("items") if isinstance(data, dict) else None
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
 
 
 # ---------------------------------------------------------------------------
