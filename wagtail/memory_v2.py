@@ -15,12 +15,14 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import gzip
+import hashlib
 import json
 import math
 import os
 import pathlib
 import re
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -461,7 +463,6 @@ def archive_cold_episodes(
         sid = ep["session_id"]
         grouped.setdefault((proj, sid), []).append(ep)
 
-    stamp = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     runner = run_cmd or (lambda cmd: subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120))
     bundles: list[dict] = []
     archived_count = 0
@@ -470,8 +471,19 @@ def archive_cold_episodes(
     for (proj, sid), eps in sorted(grouped.items()):
         safe_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", proj).strip("._-") or "_unscoped"
         safe_sid = re.sub(r"[^A-Za-z0-9_-]+", "_", sid).strip("._-") or "session"
+        # A timestamp and sanitized names do not identify a batch. Retried
+        # identical batches reuse a path; different contents never share it.
+        eps.sort(key=lambda ep: (ep["created_at"], ep["episode_id"]))
+
+        def archive_lines():
+            for ep in eps:
+                yield (json.dumps(ep, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+
+        digest = hashlib.sha256()
+        for line in archive_lines():
+            digest.update(line)
         rel_dir = pathlib.Path(safe_proj)
-        fname = f"{safe_sid}-{stamp}.jsonl.gz"
+        fname = f"{safe_sid[:120]}-{digest.hexdigest()}.jsonl.gz"
         local_path = (base_dir / rel_dir / fname).resolve()
         if not local_path.is_relative_to(resolved_base):
             raise ValueError(f"archive path escapes archive_dir: {local_path}")
@@ -484,17 +496,31 @@ def archive_cold_episodes(
             target_remote_dir = ""
             archive_uri = f"file://{local_path.resolve()}"
 
+        if len(archive_uri) > 500:
+            raise ValueError("cold archive URI exceeds the episode store's 500-character limit")
+
         if not dry_run:
             local_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = local_path.with_suffix(local_path.suffix + ".tmp")
-            with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
-                for ep in eps:
-                    gz.write(json.dumps(ep, ensure_ascii=False) + "\n")
-            os.replace(tmp_path, local_path)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=local_path.parent, prefix=".cold-archive-", delete=False,
+                ) as stage:
+                    temp_path = pathlib.Path(stage.name)
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=stage, mtime=0) as gz:
+                        gz.writelines(archive_lines())
+                    stage.flush()
+                    os.fsync(stage.fileno())
+                os.replace(temp_path, local_path)
+            finally:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
 
             if rclone_remote:
                 # Strictly `rclone copy` (never sync/delete remote files)
-                runner([rclone_bin, "copy", str(local_path), target_remote_dir])
+                result = runner([rclone_bin, "copy", str(local_path), target_remote_dir])
+                if result is not None:
+                    result.check_returncode()
 
             for ep in eps:
                 store.mark_episode_archived(
