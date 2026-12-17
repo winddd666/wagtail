@@ -273,10 +273,16 @@ class FsShellWorkerMixin:
                         total_lines = -1
                         break
                     continue
+                if truncated:
+                    if file_size > 4 * 1024 * 1024:
+                        total_lines = -1
+                        break
+                    continue
                 if used_bytes + len(raw_line) > limit:
                     rem = max(0, limit - used_bytes)
                     if rem > 0:
                         selected.append(raw_line[:rem])
+                        used_bytes += rem
                         actual_end = lineno
                     truncated = True
                     if file_size > 4 * 1024 * 1024:

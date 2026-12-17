@@ -91,6 +91,14 @@ class RemoteFileOpsWorkerTests(unittest.TestCase):
             self.assertEqual(page["sha256"], sha2)
             self.assertFalse(page["truncated"])
 
+            # 4b. Long-line paged read strictly respects max_bytes cap (no multi-line overflow)
+            long_file = root / "long_lines.txt"
+            long_file.write_text(("A" * 20000 + "\n") * 10, encoding="utf-8")
+            capped = w._safe_read_file("long_lines.txt", 4096, start_line=1, end_line=10)
+            self.assertTrue(capped["truncated"])
+            self.assertLessEqual(len(capped["content"].encode("utf-8")), 4096)
+            self.assertEqual(capped["total_lines"], 10)
+
             # 5. Optimistic lock mismatch rejected
             with self.assertRaises(ValueError):
                 w._safe_edit_file("pkg/demo.py", [{"target": "line3", "replacement": "LINE3"}], expected_sha256=sha1)
