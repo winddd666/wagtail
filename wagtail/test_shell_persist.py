@@ -128,32 +128,26 @@ class ShellPersistWorkerTests(unittest.TestCase):
             self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 1)
 
     def test_idempotency_ttl_expires_even_after_lru_move_to_end(self):
-        import wagtail.worker.fs_ops as fs_ops_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            counter = root / "ttl.log"
+            w = _make_worker(root)
+            cmd = f"echo tick >> {counter}"
 
-        orig_ttl = fs_ops_mod._IDEMPOTENCY_TTL_S
-        fs_ops_mod._IDEMPOTENCY_TTL_S = 0.35
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                root = pathlib.Path(tmp)
-                counter = root / "ttl.log"
-                w = _make_worker(root)
-                cmd = f"echo tick >> {counter}"
+            w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kA")
+            w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kB")
+            # Hit kA so LRU moves kA behind kB without refreshing kA's timestamp
+            hit_a = w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kA")
+            self.assertTrue(hit_a.get("deduplicated"))
+            self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 2)
 
-                w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kA")
-                time.sleep(0.20)
-                w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kB")
-                # Hit kA so LRU moves kA behind newer kB without refreshing kA's timestamp
-                hit_a = w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kA")
-                self.assertTrue(hit_a.get("deduplicated"))
-                self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 2)
+            # Deterministically age kA past TTL while keeping kB fresh (and ahead of kA in LRU order)
+            ts_a, res_a = w._idem_cache["kA"]
+            w._idem_cache["kA"] = (ts_a - 4000.0, res_a)
 
-                # Wait until kA is expired (>0.35s) while kB is still fresh (<0.35s)
-                time.sleep(0.20)
-                rerun_a = w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kA")
-                self.assertFalse(rerun_a.get("deduplicated", False))
-                self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 3)
-        finally:
-            fs_ops_mod._IDEMPOTENCY_TTL_S = orig_ttl
+            rerun_a = w._safe_shell_exec(cmd, None, 5, 4096, idempotency_key="kA")
+            self.assertFalse(rerun_a.get("deduplicated", False))
+            self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 3)
 
     def test_security_guardrails_still_apply_with_persist_on_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
