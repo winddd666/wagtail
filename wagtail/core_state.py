@@ -365,6 +365,474 @@ class WagtailCoreStore:
             )
             return int(cur.rowcount or 0)
 
+    # ── Runtime Hot Config (v3.2) ───────────────────────────────────────────
+
+    def get_runtime_config(self, key: str, default=None):
+        clean = (key or "").strip()
+        if not clean:
+            return default
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM runtime_config WHERE key = ?",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return default
+        return _json_loads(row["value_json"], default)
+
+    def list_runtime_config(self, prefix: str = "") -> list[dict]:
+        p = (prefix or "").strip()
+        with self._lock:
+            if p:
+                rows = self._conn.execute(
+                    """
+                    SELECT key, value_json, prev_value_json, updated_by, reason, updated_at
+                    FROM runtime_config
+                    WHERE key LIKE ?
+                    ORDER BY key ASC
+                    """,
+                    (p + "%",),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT key, value_json, prev_value_json, updated_by, reason, updated_at
+                    FROM runtime_config
+                    ORDER BY key ASC
+                    """
+                ).fetchall()
+        return [
+            {
+                "key": r["key"],
+                "value": _json_loads(r["value_json"], None),
+                "has_prev": r["prev_value_json"] is not None,
+                "updated_by": r["updated_by"],
+                "reason": r["reason"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def set_runtime_config(
+        self,
+        key: str,
+        value,
+        *,
+        updated_by: str = "user",
+        reason: str = "",
+    ) -> dict:
+        clean = (key or "").strip()
+        if not clean or len(clean) > 128:
+            raise ValueError("runtime_config key must be 1..128 chars")
+        val_json = _json_dumps(value)
+        ts = utc_now()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM runtime_config WHERE key = ?",
+                (clean,),
+            ).fetchone()
+            prev_json = row["value_json"] if row is not None else None
+            conn.execute(
+                """
+                INSERT INTO runtime_config(key, value_json, prev_value_json, updated_by, reason, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    prev_value_json = excluded.prev_value_json,
+                    value_json = excluded.value_json,
+                    updated_by = excluded.updated_by,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (clean, val_json, prev_json, (updated_by or "user")[:64], _cap_text(reason, 200), ts),
+            )
+        return {
+            "key": clean,
+            "value": value,
+            "prev_value": _json_loads(prev_json, None) if prev_json is not None else None,
+            "updated_by": updated_by,
+            "reason": _cap_text(reason, 200),
+            "updated_at": ts,
+        }
+
+    def rollback_runtime_config(
+        self,
+        key: str,
+        *,
+        updated_by: str = "user",
+        reason: str = "rollback",
+    ) -> dict:
+        clean = (key or "").strip()
+        if not clean:
+            raise ValueError("runtime_config key is required")
+        ts = utc_now()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT value_json, prev_value_json FROM runtime_config WHERE key = ?",
+                (clean,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown runtime_config key: {clean}")
+            if row["prev_value_json"] is None:
+                raise ValueError(f"runtime_config key {clean!r} has no previous value to rollback")
+            cur_json = row["value_json"]
+            prev_json = row["prev_value_json"]
+            conn.execute(
+                """
+                UPDATE runtime_config
+                SET value_json = ?, prev_value_json = ?, updated_by = ?, reason = ?, updated_at = ?
+                WHERE key = ?
+                """,
+                (prev_json, cur_json, (updated_by or "user")[:64], _cap_text(reason, 200), ts, clean),
+            )
+        return {
+            "key": clean,
+            "value": _json_loads(prev_json, None),
+            "prev_value": _json_loads(cur_json, None),
+            "updated_by": updated_by,
+            "reason": _cap_text(reason, 200),
+            "updated_at": ts,
+        }
+
+    # ── Autonomous Tasks & Lease Crash Recovery (v3.2) ──────────────────────
+
+    @staticmethod
+    def _row_to_auto_task(r: sqlite3.Row) -> dict:
+        return {
+            "task_id": r["task_id"],
+            "title": r["title"],
+            "kind": r["kind"],
+            "status": r["status"],
+            "executor": r["executor"],
+            "granted_scopes": _json_loads(r["granted_scopes_json"], []),
+            "schedule_spec": _json_loads(r["schedule_spec_json"], {}),
+            "probe_spec": _json_loads(r["probe_spec_json"], {}),
+            "trigger_spec": _json_loads(r["trigger_spec_json"], {}),
+            "recipe": _json_loads(r["recipe_json"], {}),
+            "goal_prompt": r["goal_prompt"],
+            "notify_channel": r["notify_channel"],
+            "priority": r["priority"],
+            "project_slug": r["project_slug"],
+            "session_id": r["session_id"],
+            "depth": int(r["depth"]),
+            "next_run_at": r["next_run_at"],
+            "expires_at": r["expires_at"],
+            "cooldown_until": r["cooldown_until"],
+            "lease_owner": r["lease_owner"],
+            "lease_until": r["lease_until"],
+            "fire_count": int(r["fire_count"]),
+            "max_fires": int(r["max_fires"]),
+            "error_streak": int(r["error_streak"]),
+            "last_probe_state": _json_loads(r["last_probe_state_json"], {}),
+            "last_result_md": r["last_result_md"],
+            "created_by": r["created_by"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def create_autonomous_task(
+        self,
+        *,
+        title: str,
+        kind: str,
+        executor: str = "brain_turn",
+        granted_scopes: list[str] | None = None,
+        schedule_spec: dict | None = None,
+        probe_spec: dict | None = None,
+        trigger_spec: dict | None = None,
+        recipe: dict | None = None,
+        goal_prompt: str = "",
+        notify_channel: str = "telegram",
+        priority: str = "normal",
+        project_slug: str = "",
+        session_id: str = "",
+        depth: int = 0,
+        next_run_at: float | None = None,
+        expires_at: float | None = None,
+        max_fires: int = 1,
+        created_by: str = "user",
+        task_id: str | None = None,
+    ) -> dict:
+        if kind not in ("schedule", "poll", "trigger"):
+            raise ValueError(f"invalid autonomous task kind: {kind!r}")
+        if executor not in ("direct_nudge", "brain_turn", "worker_agent"):
+            raise ValueError(f"invalid autonomous task executor: {executor!r}")
+        tid = (task_id or "").strip() or _new_id("atask")
+        ts = utc_now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO autonomous_tasks(
+                    task_id, title, kind, status, executor, granted_scopes_json,
+                    schedule_spec_json, probe_spec_json, trigger_spec_json, recipe_json,
+                    goal_prompt, notify_channel, priority, project_slug, session_id,
+                    depth, next_run_at, expires_at, cooldown_until, lease_owner, lease_until,
+                    fire_count, max_fires, error_streak, last_probe_state_json, last_result_md,
+                    created_by, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, 'active', ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, NULL, '', NULL,
+                    0, ?, 0, '{}', '',
+                    ?, ?, ?
+                )
+                """,
+                (
+                    tid,
+                    _cap_text(title, 160),
+                    kind,
+                    executor,
+                    _json_dumps(_normalize_str_list(granted_scopes)),
+                    _json_dumps(schedule_spec or {}),
+                    _json_dumps(probe_spec or {}),
+                    _json_dumps(trigger_spec or {}),
+                    _json_dumps(recipe or {}),
+                    _cap_text(goal_prompt, 4000),
+                    (notify_channel or "telegram").strip()[:32],
+                    (priority or "normal").strip()[:16],
+                    (project_slug or "").strip()[:64],
+                    (session_id or "").strip()[:64],
+                    int(depth),
+                    float(next_run_at) if next_run_at is not None else None,
+                    float(expires_at) if expires_at is not None else None,
+                    int(max_fires),
+                    (created_by or "user").strip()[:64],
+                    ts,
+                    ts,
+                ),
+            )
+        return self.get_autonomous_task(tid)
+
+    def get_autonomous_task(self, task_id: str) -> dict | None:
+        tid = (task_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM autonomous_tasks WHERE task_id = ?",
+                (tid,),
+            ).fetchone()
+        return self._row_to_auto_task(row) if row is not None else None
+
+    def list_autonomous_tasks(
+        self,
+        *,
+        status: str | None = None,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        clauses = []
+        args: list = []
+        if status:
+            clauses.append("status = ?")
+            args.append(status.strip())
+        if kind:
+            clauses.append("kind = ?")
+            args.append(kind.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.append(max(1, min(200, int(limit))))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM autonomous_tasks {where} ORDER BY COALESCE(next_run_at, 9e18) ASC, created_at DESC LIMIT ?",
+                tuple(args),
+            ).fetchall()
+        return [self._row_to_auto_task(r) for r in rows]
+
+    def update_autonomous_task(self, task_id: str, **fields) -> dict:
+        tid = (task_id or "").strip()
+        if not tid:
+            raise ValueError("task_id is required")
+        col_map = {
+            "title": ("title", lambda v: _cap_text(v, 160)),
+            "status": ("status", lambda v: str(v).strip()),
+            "next_run_at": ("next_run_at", lambda v: float(v) if v is not None else None),
+            "expires_at": ("expires_at", lambda v: float(v) if v is not None else None),
+            "cooldown_until": ("cooldown_until", lambda v: float(v) if v is not None else None),
+            "lease_owner": ("lease_owner", lambda v: str(v or "")),
+            "lease_until": ("lease_until", lambda v: float(v) if v is not None else None),
+            "fire_count": ("fire_count", int),
+            "error_streak": ("error_streak", int),
+            "last_probe_state": ("last_probe_state_json", _json_dumps),
+            "last_result_md": ("last_result_md", lambda v: _cap_text(v, 4000)),
+        }
+        sets = ["updated_at = ?"]
+        vals: list = [utc_now()]
+        for k, v in fields.items():
+            if k not in col_map:
+                raise ValueError(f"unsupported autonomous_task field: {k}")
+            col, conv = col_map[k]
+            sets.append(f"{col} = ?")
+            vals.append(conv(v))
+        vals.append(tid)
+        with self._tx() as conn:
+            cur = conn.execute(
+                f"UPDATE autonomous_tasks SET {', '.join(sets)} WHERE task_id = ?",
+                tuple(vals),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"unknown autonomous_task: {tid}")
+        return self.get_autonomous_task(tid)
+
+    def claim_due_autonomous_task(
+        self,
+        now_ts: float,
+        *,
+        lease_owner: str,
+        lease_s: float = 120.0,
+        kinds: tuple[str, ...] = ("schedule", "poll"),
+    ) -> dict | None:
+        placeholders = ",".join("?" for _ in kinds)
+        with self._tx() as conn:
+            row = conn.execute(
+                f"""
+                SELECT task_id FROM autonomous_tasks
+                WHERE status = 'active'
+                  AND kind IN ({placeholders})
+                  AND next_run_at IS NOT NULL
+                  AND next_run_at <= ?
+                  AND (cooldown_until IS NULL OR cooldown_until <= ?)
+                ORDER BY next_run_at ASC
+                LIMIT 1
+                """,
+                (*kinds, float(now_ts), float(now_ts)),
+            ).fetchone()
+            if row is None:
+                return None
+            tid = row["task_id"]
+            cur = conn.execute(
+                """
+                UPDATE autonomous_tasks
+                SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+                WHERE task_id = ? AND status = 'active'
+                """,
+                (lease_owner, float(now_ts) + float(lease_s), utc_now(), tid),
+            )
+            if cur.rowcount != 1:
+                return None
+            claimed = conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (tid,)).fetchone()
+        return self._row_to_auto_task(claimed) if claimed is not None else None
+
+    def recover_expired_leases(self, now_ts: float) -> dict:
+        recovered_ids: list[str] = []
+        paused_ids: list[str] = []
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT task_id, kind, max_fires, granted_scopes_json
+                FROM autonomous_tasks
+                WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until <= ?
+                """,
+                (float(now_ts),),
+            ).fetchall()
+            ts = utc_now()
+            for r in rows:
+                tid = r["task_id"]
+                scopes = _json_loads(r["granted_scopes_json"], [])
+                has_l2 = any(not s.startswith("propose:") for s in scopes)
+                is_oneshot = r["kind"] == "schedule" and int(r["max_fires"]) == 1
+                if is_oneshot and has_l2:
+                    conn.execute(
+                        """
+                        UPDATE autonomous_tasks
+                        SET status = 'paused', lease_owner = '', lease_until = NULL,
+                            last_result_md = '中断恢复：含 L2 写权限的一次性任务已暂停待确认', updated_at = ?
+                        WHERE task_id = ?
+                        """,
+                        (ts, tid),
+                    )
+                    paused_ids.append(tid)
+                else:
+                    conn.execute(
+                        """
+                        UPDATE autonomous_tasks
+                        SET status = 'active', lease_owner = '', lease_until = NULL, updated_at = ?
+                        WHERE task_id = ?
+                        """,
+                        (ts, tid),
+                    )
+                    recovered_ids.append(tid)
+        return {"recovered": recovered_ids, "paused": paused_ids}
+
+    def record_autonomous_task_run(
+        self,
+        *,
+        task_id: str,
+        trigger_reason: str,
+        status: str,
+        input_snapshot: dict | None = None,
+        model_calls: int = 0,
+        tool_trace: list | None = None,
+        output_md: str = "",
+        error_text: str = "",
+        started_at: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict:
+        rid = _new_id("arun")
+        s_at = started_at or utc_now()
+        f_at = finished_at or utc_now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO autonomous_task_runs(
+                    run_id, task_id, trigger_reason, input_snapshot, status,
+                    model_calls, tool_trace_json, output_md, error_text, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    task_id,
+                    _cap_text(trigger_reason, 120),
+                    _json_dumps(input_snapshot or {}),
+                    status,
+                    int(model_calls),
+                    _json_dumps(tool_trace or []),
+                    _cap_text(output_md, 4000),
+                    _cap_text(error_text, 1000),
+                    s_at,
+                    f_at,
+                ),
+            )
+        return {"run_id": rid, "task_id": task_id, "status": status, "started_at": s_at, "finished_at": f_at}
+
+    def list_autonomous_task_runs(self, task_id: str, limit: int = 10) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM autonomous_task_runs
+                WHERE task_id = ?
+                ORDER BY started_at DESC LIMIT ?
+                """,
+                (task_id, max(1, min(50, int(limit)))),
+            ).fetchall()
+        return [
+            {
+                "run_id": r["run_id"],
+                "task_id": r["task_id"],
+                "trigger_reason": r["trigger_reason"],
+                "input_snapshot": _json_loads(r["input_snapshot"], {}),
+                "status": r["status"],
+                "model_calls": int(r["model_calls"]),
+                "tool_trace": _json_loads(r["tool_trace_json"], []),
+                "output_md": r["output_md"],
+                "error_text": r["error_text"],
+                "started_at": r["started_at"],
+                "finished_at": r["finished_at"],
+            }
+            for r in rows
+        ]
+
+    def count_daily_brain_runs(self, day_prefix_utc: str | None = None) -> int:
+        day = (day_prefix_utc or utc_now()[:10]).strip()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM autonomous_task_runs
+                WHERE started_at LIKE ? AND model_calls > 0
+                """,
+                (day + "%",),
+            ).fetchone()
+        return int(row["cnt"] if row else 0)
+
     @contextmanager
     def _tx(self):
         with self._lock:
@@ -466,6 +934,69 @@ class WagtailCoreStore:
 
                 CREATE INDEX IF NOT EXISTS idx_session_activities_sid
                     ON session_activities(session_id, folded, id);
+
+                CREATE TABLE IF NOT EXISTS runtime_config (
+                    key             TEXT PRIMARY KEY,
+                    value_json      TEXT NOT NULL,
+                    prev_value_json TEXT,
+                    updated_by      TEXT NOT NULL,
+                    reason          TEXT NOT NULL DEFAULT '',
+                    updated_at      TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS autonomous_tasks (
+                    task_id               TEXT PRIMARY KEY,
+                    title                 TEXT NOT NULL,
+                    kind                  TEXT NOT NULL,
+                    status                TEXT NOT NULL DEFAULT 'active',
+                    executor              TEXT NOT NULL DEFAULT 'brain_turn',
+                    granted_scopes_json   TEXT NOT NULL DEFAULT '[]',
+                    schedule_spec_json    TEXT NOT NULL DEFAULT '{}',
+                    probe_spec_json       TEXT NOT NULL DEFAULT '{}',
+                    trigger_spec_json     TEXT NOT NULL DEFAULT '{}',
+                    recipe_json           TEXT NOT NULL DEFAULT '{}',
+                    goal_prompt           TEXT NOT NULL DEFAULT '',
+                    notify_channel        TEXT NOT NULL DEFAULT 'telegram',
+                    priority              TEXT NOT NULL DEFAULT 'normal',
+                    project_slug          TEXT NOT NULL DEFAULT '',
+                    session_id            TEXT NOT NULL DEFAULT '',
+                    depth                 INTEGER NOT NULL DEFAULT 0,
+                    next_run_at           REAL,
+                    expires_at            REAL,
+                    cooldown_until        REAL,
+                    lease_owner           TEXT NOT NULL DEFAULT '',
+                    lease_until           REAL,
+                    fire_count            INTEGER NOT NULL DEFAULT 0,
+                    max_fires             INTEGER NOT NULL DEFAULT 1,
+                    error_streak          INTEGER NOT NULL DEFAULT 0,
+                    last_probe_state_json TEXT NOT NULL DEFAULT '{}',
+                    last_result_md        TEXT NOT NULL DEFAULT '',
+                    created_by            TEXT NOT NULL DEFAULT 'user',
+                    created_at            TEXT NOT NULL,
+                    updated_at            TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auto_tasks_due
+                    ON autonomous_tasks(status, next_run_at);
+                CREATE INDEX IF NOT EXISTS idx_auto_tasks_kind
+                    ON autonomous_tasks(status, kind);
+
+                CREATE TABLE IF NOT EXISTS autonomous_task_runs (
+                    run_id          TEXT PRIMARY KEY,
+                    task_id         TEXT NOT NULL,
+                    trigger_reason  TEXT NOT NULL,
+                    input_snapshot  TEXT NOT NULL DEFAULT '{}',
+                    status          TEXT NOT NULL,
+                    model_calls     INTEGER NOT NULL DEFAULT 0,
+                    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+                    output_md       TEXT NOT NULL DEFAULT '',
+                    error_text      TEXT NOT NULL DEFAULT '',
+                    started_at      TEXT NOT NULL,
+                    finished_at     TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auto_runs_task
+                    ON autonomous_task_runs(task_id, started_at DESC);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                     id UNINDEXED,

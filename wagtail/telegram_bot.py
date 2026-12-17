@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 
+from .autonomous import format_tasks_panel
 from .brain import WagtailBrain
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
@@ -75,6 +76,16 @@ class WagtailTelegramBot:
         self._ops_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wagtail-ops")
         self._ops_lock = threading.Lock()
         self._ops_inflight_ids: set[str] = set()
+        self.autonomous_scheduler = self.brain.make_autonomous_scheduler(
+            notify_fn=self._deliver_autonomous_notification,
+        )
+
+    def _deliver_autonomous_notification(self, channel: str, text: str, priority: str = "normal") -> None:
+        if channel not in ("telegram", "all") or not (text or "").strip():
+            return
+        prefix = "🚨 " if priority == "urgent" else ""
+        batch_key = f"auto:{uuid.uuid4().hex[:12]}"
+        self._deliver_batch_to_chats(batch_key, f"{prefix}{text}")
 
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)
@@ -592,6 +603,10 @@ class WagtailTelegramBot:
             self._send_reply(chat_id, "\n".join(lines))
             return True
 
+        if text == "/tasks":
+            self._send_reply(chat_id, format_tasks_panel(self.brain.core))
+            return True
+
         if text == "/sessions":
             idx = self.brain.core.context_index()
             active = [s for s in idx["sessions"] if s["status"] == "active"]
@@ -1063,11 +1078,18 @@ class WagtailTelegramBot:
                     _bg_session_sync()
                 session_sync_dispatched = True
 
+        auto_results: list[dict] = []
+        try:
+            auto_results = self.autonomous_scheduler.tick(now_ts=now_ts)
+        except Exception as exc:
+            print(f"[telegram_bot] autonomous scheduler tick error: {exc}", file=sys.stderr, flush=True)
+
         return {
             "checked": res.get("checked", 0),
             "sent_immediate": sent_immediate,
             "ops_dispatched_async": ops_dispatched_async,
             "auto_dispatched": len(auto_dispatched),
+            "autonomous_tasks": len(auto_results),
             "session_sync_dispatched": session_sync_dispatched,
             "sent_brief": "morning" in sent_slots,
             "sent_slots": sent_slots,
@@ -1094,6 +1116,10 @@ class WagtailTelegramBot:
         )
         watcher_thread: threading.Thread | None = None
         if self.enable_watcher:
+            try:
+                self.autonomous_scheduler.recover()
+            except Exception as exc:
+                print(f"[telegram_bot] autonomous recover error: {exc}", file=sys.stderr, flush=True)
             self._watcher_stop.clear()
             watcher_thread = threading.Thread(target=self._watcher_loop, name="wagtail-watcher", daemon=True)
             watcher_thread.start()

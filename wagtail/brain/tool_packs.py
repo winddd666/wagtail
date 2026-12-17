@@ -71,6 +71,10 @@ TOOL_PACKS: dict[str, frozenset[str]] = {
         "propose_worker_dispatch",
         "worker_check_ack",
     }),
+    "autonomous": frozenset({
+        "config_manage",
+        "task_manage",
+    }),
 }
 
 TOOL_PACK_DESCRIPTIONS: dict[str, str] = {
@@ -79,6 +83,7 @@ TOOL_PACK_DESCRIPTIONS: dict[str, str] = {
     "calendar": "个人 CalDAV 日历与课表查询、空档检查和日程增删改",
     "watch": "主动雷达规则（GitHub/RSS/网页/集群）与简报管理",
     "worker_bus": "外部 QBot/Dot 审查派单与 ACK 状态查询",
+    "autonomous": "后台定时任务、0-LLM 轮询守卫与运行期热配置（runtime_config）管理",
 }
 
 SKILL_TO_PACKS: dict[str, tuple[str, ...]] = {
@@ -106,6 +111,10 @@ _PACK_ROUTE_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "worker_bus": re.compile(
         r"(qbot|dot|盲审|派单|审查|复审|ack|worker[_ -]?bus|/review|\bpr\s*#?\d+)",
+        re.IGNORECASE,
+    ),
+    "autonomous": re.compile(
+        r"(定时|周期|每隔|每周|每天|cron|轮询|盯住|守卫|热配置|回滚配置|自主任务|后台任务|/tasks|autonomous|task_manage|config_manage|runtime_config)",
         re.IGNORECASE,
     ),
 }
