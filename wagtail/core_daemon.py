@@ -23,6 +23,7 @@ from .protocol import load_token_file
 from .weixin_channel_api import (
     ChannelBridgeServer,
     WeixinChannelBridgeHandler,
+    WeixinOutboxRelay,
     make_brain_turn_handler,
     parse_bridge_listen,
 )
@@ -62,6 +63,10 @@ class WagtailCoreDaemon:
             bridge_token,
             make_brain_turn_handler(self.brain),
         )
+        self.weixin_outbox_relay = WeixinOutboxRelay(
+            bridge_token,
+            queue_dir=self.brain.state_dir / "weixin_relay_outbox",
+        )
         self._server = ChannelBridgeServer(
             self._bridge_handler,
             host=listen_host,
@@ -73,6 +78,7 @@ class WagtailCoreDaemon:
             },
             extra_post_handlers={
                 "/api/v1/outbox/ack": self._handle_outbox_ack,
+                "/api/v1/channel/outbox/pull": self.weixin_outbox_relay.handle_http_pull,
             },
         )
 

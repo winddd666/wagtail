@@ -43,6 +43,8 @@ EXIT_OK = 0
 EXIT_TOKEN_EXPIRED = 14
 DEFAULT_MAX_QUEUED_PER_SENDER = 4
 MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
+# Keep cumulative raw bytes <= 4 MiB (~5.34 MiB base64) so JSON turn bodies stay safely under the 6 MiB bridge cap
+MAX_TOTAL_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_INLINE_IMAGES_PER_TURN = 4
 
 
@@ -220,6 +222,7 @@ class WeixinDaemon:
         downloaded: list[dict] = []
         errors: list[str] = []
         inline_images = 0
+        inline_bytes = 0
         for item in msg.media_items:
             fname = str(item.get("file_name") or ("image" if item.get("media_kind") == "image" else "file.bin"))
             try:
@@ -236,10 +239,12 @@ class WeixinDaemon:
                     rec.mime_type in ("image/png", "image/jpeg", "image/gif", "image/webp")
                     and rec.size <= MAX_INLINE_IMAGE_BYTES
                     and inline_images < MAX_INLINE_IMAGES_PER_TURN
+                    and inline_bytes + rec.size <= MAX_TOTAL_INLINE_IMAGE_BYTES
                 ):
                     b64 = base64.b64encode(rec.path.read_bytes()).decode("ascii")
                     att["image_data_uri"] = f"data:{rec.mime_type};base64,{b64}"
                     inline_images += 1
+                    inline_bytes += rec.size
                 downloaded.append(att)
             except Exception as exc:
                 errors.append(f"{fname}: {exc}")

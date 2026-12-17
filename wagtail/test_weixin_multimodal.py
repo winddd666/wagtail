@@ -289,6 +289,96 @@ class TestWeixinMultimodalAndExpansion(unittest.TestCase):
         finally:
             brain.close()
 
+    def test_p1_cross_process_core_daemon_outbox_relay_from_telegram_bot(self) -> None:
+        from wagtail.core_daemon import WagtailCoreDaemon
+
+        shared_state = self.root / "shared-state"
+        brain_core = WagtailBrain(_StubHub(), shared_state, chat_fn=lambda _m, **_kw: {"role": "assistant", "content": "ok"})
+        brain_tg = WagtailBrain(_StubHub(), shared_state, chat_fn=lambda _m, **_kw: {"role": "assistant", "content": "ok"})
+        token = "core-bridge-tok"
+        daemon = WagtailCoreDaemon(
+            brain_core,
+            bridge_token=token,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            enable_watcher=False,
+        )
+        daemon.start()
+        try:
+            tg_api = _StubTelegramAPI()
+            # WagtailTelegramBot with NO --channel-bridge-listen enqueues into shared state_dir
+            bot = WagtailTelegramBot(tg_api, brain_tg, allowed_user_ids={1001}, enable_watcher=False)
+            bot._deliver_autonomous_notification("weixin", "跨进程微信通知测试", priority="urgent")
+            self.assertEqual(len(tg_api.sent_messages), 0)
+
+            # Edge daemon pulls via WagtailCoreDaemon's /api/v1/channel/outbox/pull
+            backend = RemoteBrainHTTPBackend(daemon.base_url, token)
+            pulled = backend.pull_outbox(limit=10)
+            self.assertEqual(len(pulled), 1)
+            self.assertIn("跨进程微信通知测试", pulled[0]["text"])
+            self.assertEqual(backend.pull_outbox(limit=10), [])
+        finally:
+            daemon.close()
+            brain_core.close()
+            brain_tg.close()
+
+    def test_p1_multi_image_cumulative_inline_budget_prevents_413(self) -> None:
+        # 3 x 1.6 MiB PNGs would inflate to > 6.4 MiB base64 if all 3 were inlined;
+        # cumulative 4 MiB raw budget inlines first 2 and degrades the 3rd to a file attachment.
+        big_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (1_600_000 - 8))
+        enc_big = aes128_ecb_pkcs7(big_png, self.aes_key, encrypt=True)
+        orig_enc = self.enc_png
+        self.enc_png = enc_big
+
+        captured_messages: list[list[dict]] = []
+
+        def _fake_chat(msgs: list[dict], tools=None, **_kw):
+            captured_messages.append(msgs)
+            return {"role": "assistant", "content": "已收到图片和附件。"}
+
+        brain = WagtailBrain(_StubHub(), self.root / "brain-big", chat_fn=_fake_chat)
+        token = "big-img-tok"
+        bridge = ChannelBridgeServer(
+            WeixinChannelBridgeHandler(token, make_brain_turn_handler(brain)),
+            host="127.0.0.1",
+            port=0,
+        )
+        bridge.start()
+        try:
+            wx_client = _StubILinkClient(self._cdn_base)
+            wx_state = WeixinStateStore(self.root / "wx-big-state")
+            wx_state.remember_context("owner@im.wechat", "ctx-big")
+            transport = WeixinTransport(wx_client, wx_state, allow_from={"owner@im.wechat"}, default_to="owner@im.wechat")
+            transport.media = WeixinMediaTransfer(
+                wx_client,
+                self.root / "wx-big-state" / "inbox",
+                cdn_base=self._cdn_base,
+                allow_test_http_host="127.0.0.1",
+            )
+            daemon = WeixinDaemon(transport, RemoteBrainHTTPBackend(bridge.base_url, token))
+            b64_hex = base64.b64encode(self.aes_key.hex().encode("ascii")).decode("ascii")
+            media_desc = {"media_kind": "image", "media": {"full_url": f"{self._cdn_base}/download", "aes_key": b64_hex}}
+            inbound = WeixinInboundMsg(
+                sender_id="owner@im.wechat",
+                text="请分析这三张大图",
+                context_token="ctx-big",
+                media_items=[dict(media_desc), dict(media_desc), dict(media_desc)],
+            )
+            daemon._process_single_turn(inbound)
+
+            self.assertEqual(len(captured_messages), 1)
+            user_content = captured_messages[0][-1]["content"]
+            self.assertIsInstance(user_content, list)
+            # 1 text block + 2 inlined images (3rd degraded to edge file path in text)
+            img_blocks = [b for b in user_content if b.get("type") == "image_url"]
+            self.assertEqual(len(img_blocks), 2)
+            self.assertIn("渠道附件已解密落盘于边缘节点", user_content[0]["text"])
+            self.assertTrue(any("已收到图片和附件" in t for _, _, t in wx_client.sent_texts))
+        finally:
+            self.enc_png = orig_enc
+            bridge.close()
+            brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

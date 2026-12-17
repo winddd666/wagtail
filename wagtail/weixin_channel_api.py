@@ -13,11 +13,19 @@ import hmac
 import http.server
 import inspect
 import json
+import os
+import pathlib
 import re
 import ssl
 import threading
 import time
+import uuid
 from typing import Callable
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 
 MAX_CHANNEL_TURN_BODY_BYTES = 6 * 1024 * 1024
@@ -286,14 +294,27 @@ def parse_bridge_listen(listen_addr: str, *, has_tls: bool) -> tuple[str, int]:
 
 
 class WeixinOutboxRelay:
-    """Thread-safe central notification queue polled by edge WeChat daemons over HTTPS."""
+    """Thread-safe & cross-process notification queue polled by edge WeChat daemons over HTTPS.
 
-    def __init__(self, auth_token: str, *, max_items: int = 100):
+    When ``queue_dir`` is provided, items are persisted as atomic ``0o600`` JSON files under
+    ``queue_dir`` with ``fcntl.flock`` coordination so separate processes (e.g. ``wagtail-tg-bot``
+    enqueuing autonomous notifications and ``wagtail-core`` serving ``/api/v1/channel/outbox/pull``)
+    share the exact same durable queue.
+    """
+
+    def __init__(
+        self,
+        auth_token: str,
+        *,
+        queue_dir: str | pathlib.Path | None = None,
+        max_items: int = 100,
+    ):
         clean_tok = (auth_token or "").strip()
         if not clean_tok:
             raise ValueError("WeixinOutboxRelay requires a non-empty auth_token")
         self._auth_token = clean_tok
         self._max_items = max(10, int(max_items))
+        self._queue_dir = pathlib.Path(queue_dir) if queue_dir is not None else None
         self._lock = threading.Lock()
         self._items: list[dict] = []
 
@@ -303,6 +324,33 @@ class WeixinOutboxRelay:
             return False
         presented = raw[7:].strip()
         return bool(presented) and hmac.compare_digest(presented, self._auth_token)
+
+    def _with_dir_lock(self, fn: Callable[[pathlib.Path], object]):
+        assert self._queue_dir is not None
+        self._queue_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self._queue_dir, 0o700)
+        except OSError:
+            pass
+        lock_fd: int | None = None
+        with self._lock:
+            try:
+                if fcntl is not None:
+                    lock_path = self._queue_dir / ".relay.lock"
+                    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                return fn(self._queue_dir)
+            finally:
+                if lock_fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
 
     def enqueue(
         self,
@@ -316,10 +364,11 @@ class WeixinOutboxRelay:
         clean_text = str(text or "").strip()
         if not clean_text and not file_path and not image_path:
             raise ValueError("outbox notification requires text, file_path, or image_path")
+        now = time.time()
         item: dict = {
             "text": clean_text,
             "priority": str(priority or "normal")[:16],
-            "created_at": time.time(),
+            "created_at": now,
         }
         if to:
             item["to"] = str(to).strip()[:128]
@@ -327,6 +376,24 @@ class WeixinOutboxRelay:
             item["file_path"] = str(file_path).strip()[:512]
         if image_path:
             item["image_path"] = str(image_path).strip()[:512]
+
+        if self._queue_dir is not None:
+            def _write(qdir: pathlib.Path) -> dict:
+                existing = sorted(p for p in qdir.iterdir() if p.is_file() and p.suffix == ".json" and not p.name.startswith("."))
+                while len(existing) >= self._max_items:
+                    oldest = existing.pop(0)
+                    oldest.unlink(missing_ok=True)
+                fname = f"{int(now * 1000):016d}-{uuid.uuid4().hex[:8]}.json"
+                dest = qdir / fname
+                tmp = qdir / f".{fname}.tmp"
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(item, fh, ensure_ascii=False)
+                os.replace(tmp, dest)
+                return item
+
+            return self._with_dir_lock(_write)
+
         with self._lock:
             if len(self._items) >= self._max_items:
                 self._items.pop(0)
@@ -335,12 +402,35 @@ class WeixinOutboxRelay:
 
     def pull(self, *, limit: int = 10) -> list[dict]:
         cap = max(1, min(50, int(limit)))
+        if self._queue_dir is not None:
+            def _read(qdir: pathlib.Path) -> list[dict]:
+                files = sorted(p for p in qdir.iterdir() if p.is_file() and p.suffix == ".json" and not p.name.startswith("."))
+                pulled: list[dict] = []
+                for p in files[:cap]:
+                    try:
+                        obj = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(obj, dict):
+                            pulled.append(obj)
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                    finally:
+                        p.unlink(missing_ok=True)
+                return pulled
+
+            return self._with_dir_lock(_read)
+
         with self._lock:
             pulled = self._items[:cap]
             self._items = self._items[cap:]
         return pulled
 
     def pending_count(self) -> int:
+        if self._queue_dir is not None:
+            if not self._queue_dir.is_dir():
+                return 0
+            return sum(
+                1 for p in self._queue_dir.iterdir() if p.is_file() and p.suffix == ".json" and not p.name.startswith(".")
+            )
         with self._lock:
             return len(self._items)
 

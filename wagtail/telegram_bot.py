@@ -81,7 +81,12 @@ class WagtailTelegramBot:
             notify_fn=self._deliver_autonomous_notification,
         )
         self.event_bus = EventBus(scheduler=self.autonomous_scheduler)
-        self.weixin_outbox_relay = None
+        from .weixin_channel_api import WeixinOutboxRelay
+
+        self.weixin_outbox_relay = WeixinOutboxRelay(
+            "local-enqueue",
+            queue_dir=self.brain.state_dir / "weixin_relay_outbox",
+        )
 
     def _deliver_autonomous_notification(
         self,
@@ -1318,7 +1323,10 @@ def main(argv: list[str] | None = None) -> int:
         if bool(tls_cert) != bool(tls_key):
             raise ValueError("Provide both --channel-bridge-tls-cert and --channel-bridge-tls-key")
         b_host, b_port = parse_bridge_listen(args.channel_bridge_listen, has_tls=bool(tls_cert and tls_key))
-        weixin_relay = WeixinOutboxRelay(bridge_token)
+        weixin_relay = WeixinOutboxRelay(
+            bridge_token,
+            queue_dir=brain.state_dir / "weixin_relay_outbox",
+        )
         bot.weixin_outbox_relay = weixin_relay
         bridge_server = ChannelBridgeServer(
             WeixinChannelBridgeHandler(bridge_token, make_brain_turn_handler(brain)),
