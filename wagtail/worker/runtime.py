@@ -223,6 +223,33 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
                     "",
                 )
 
+            if ttype == "file_chunk_read":
+                return (
+                    True,
+                    self._safe_file_chunk_read(
+                        params["path"],
+                        params.get("offset", 0),
+                        params.get("max_bytes", 262144),
+                    ),
+                    "",
+                )
+
+            if ttype == "file_chunk_write":
+                return (
+                    True,
+                    self._safe_file_chunk_write(
+                        params["path"],
+                        params["transfer_id"],
+                        params.get("offset", 0),
+                        params.get("data_b64", ""),
+                        final=bool(params.get("final", False)),
+                        overwrite=bool(params.get("overwrite", False)),
+                        create_dirs=bool(params.get("create_dirs", True)),
+                        expected_sha256=params.get("expected_sha256"),
+                    ),
+                    "",
+                )
+
             if ttype == "list_files":
                 return (
                     True,
@@ -413,13 +440,13 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
     def register(self) -> None:
         caps = ["host_metrics", "job_status", "job_logs", "job_inspect"]
         if self.allowed_roots:
-            caps.extend(["read_file", "list_files", "tree_files", "grep_files", "secret_scan"])
+            caps.extend(["read_file", "file_chunk_read", "list_files", "tree_files", "grep_files", "secret_scan"])
         if self.policy_mode != "observe_only":
             caps.extend(["job_start", "job_cancel"])
         if self.policy_mode == "sandbox_exec":
             caps.extend(["shell_exec", "transcript_scan"])
             if self.allowed_roots:
-                caps.extend(["write_file", "edit_file"])
+                caps.extend(["write_file", "edit_file", "file_chunk_write"])
             if self.enable_tmux and shutil.which("tmux"):
                 caps.extend([
                     "tmux_list",

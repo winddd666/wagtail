@@ -425,6 +425,7 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "tmux_capture",
                 "run_remote_task",
                 "cancel_remote_job",
+                "remote_transfer",
                 "remote_shell",
                 "propose_remote_action",
                 "propose_tmux_action",
@@ -432,6 +433,8 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "session_manage",
                 "plan_manage",
                 "memory_manage",
+                "link_create",
+                "link_revoke",
             },
         )
         self.assertTrue(tools["list_workers"]["annotations"]["readOnlyHint"])
@@ -606,7 +609,7 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(st2, 200)
             tool_names = {t["name"] for t in r2["result"]["tools"]}
-            self.assertEqual(len(tool_names), 23)
+            self.assertEqual(len(tool_names), 26)
             self.assertIn("list_workers", tool_names)
             self.assertIn("remote_shell", tool_names)
             self.assertIn("context_index", tool_names)

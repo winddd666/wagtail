@@ -1,16 +1,27 @@
 """HTTPS Hub client and nano-agent ToolRegistry tools for the multi-machine cluster."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import pathlib
+import secrets
 import ssl
 import time
 import urllib.error
 import urllib.request
 
 from tool_registry import Parameter, Tool
-from .protocol import TMUX_AGENT_PRESETS, TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE, normalize_tmux_agent
+from .protocol import (
+    MAX_TRANSFER_CHUNK_BYTES,
+    MAX_TRANSFER_FILE_BYTES,
+    TMUX_AGENT_PRESETS,
+    TMUX_INTERRUPT_KEYS,
+    TMUX_SESSION_RE,
+    TMUX_TARGET_RE,
+    normalize_tmux_agent,
+)
 
 DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluster"
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
@@ -410,6 +421,87 @@ class MultiMachineTools:
             worker_id,
             "grep_files",
             {"pattern": pattern, "path": path, "max_matches": max_matches},
+        )
+
+    def _remote_transfer(
+        self,
+        src_worker_id: str,
+        src_path: str,
+        dst_worker_id: str,
+        dst_path: str,
+        overwrite: bool = False,
+        max_bytes: int = MAX_TRANSFER_FILE_BYTES,
+    ) -> str:
+        s_wid = (src_worker_id or "").strip()
+        d_wid = (dst_worker_id or "").strip()
+        s_path = (src_path or "").strip()
+        d_path = (dst_path or "").strip()
+        if not s_wid or not d_wid or not s_path or not d_path:
+            return "错误：remote_transfer 必须提供 src_worker_id、src_path、dst_worker_id、dst_path。"
+        cap = max(1, min(MAX_TRANSFER_FILE_BYTES, int(max_bytes)))
+        transfer_id = "xf-" + secrets.token_hex(8)
+        hasher = hashlib.sha256()
+        offset = 0
+        total_size: int | None = None
+        chunks_sent = 0
+        final_res: dict = {}
+
+        try:
+            while True:
+                r_res = self.hub.run_readonly_task(
+                    s_wid,
+                    "file_chunk_read",
+                    {"path": s_path, "offset": offset, "max_bytes": MAX_TRANSFER_CHUNK_BYTES},
+                )
+                if r_res.get("status") != "completed":
+                    return self._format_task_error(s_wid, "file_chunk_read", r_res)
+                r_payload = r_res.get("result") or {}
+                if total_size is None:
+                    total_size = int(r_payload.get("total_size", 0))
+                    if total_size > cap:
+                        return f"错误：源文件大小 {total_size} 字节超过上限 {cap} 字节。"
+                data_b64 = str(r_payload.get("data_b64") or "")
+                raw_chunk = base64.b64decode(data_b64.encode("ascii")) if data_b64 else b""
+                hasher.update(raw_chunk)
+                eof = bool(r_payload.get("eof", False))
+
+                w_params: dict = {
+                    "path": d_path,
+                    "transfer_id": transfer_id,
+                    "offset": offset,
+                    "data_b64": data_b64,
+                    "final": eof,
+                    "overwrite": bool(overwrite),
+                    "create_dirs": True,
+                }
+                if eof:
+                    w_params["expected_sha256"] = hasher.hexdigest()
+
+                w_res = self.hub.run_approved_task(d_wid, "file_chunk_write", w_params, wait_s=30.0)
+                if w_res.get("status") != "completed":
+                    return self._format_task_error(d_wid, "file_chunk_write", w_res)
+                final_res = w_res.get("result") or {}
+                chunks_sent += 1
+                offset += len(raw_chunk)
+                if eof:
+                    break
+        except Exception as exc:
+            return f"错误：{exc}"
+
+        return json.dumps(
+            {
+                "ok": True,
+                "transfer_id": transfer_id,
+                "src_worker_id": s_wid,
+                "src_path": s_path,
+                "dst_worker_id": d_wid,
+                "dst_path": d_path,
+                "resolved_dst_path": final_res.get("resolved_path"),
+                "total_bytes": offset,
+                "chunks": chunks_sent,
+                "sha256": final_res.get("sha256") or hasher.hexdigest(),
+            },
+            ensure_ascii=False,
         )
 
     def _remote_shell(
@@ -911,6 +1003,20 @@ class MultiMachineTools:
                         "expected_sha256": Parameter("可选 64 位 sha256 乐观锁，若文件已被并发修改则拒绝写入。", required=False),
                     },
                     self._remote_edit_file,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "remote_transfer",
+                    "在两台受管机器之间分块流式传输任意二进制/大文件（<=50 MiB，256 KiB/块 + 端到端 SHA-256 校验 + allowed_roots 隔离），替代 sshfs 挂载。",
+                    {
+                        "src_worker_id": Parameter("源机器 worker_id，例如 laptop-arch 或 nju-beast。"),
+                        "src_path": Parameter("源机器 allowed_roots 内的文件路径。"),
+                        "dst_worker_id": Parameter("目标机器 worker_id（需 sandbox_exec 策略）。"),
+                        "dst_path": Parameter("目标机器 allowed_roots 内的目标文件路径。"),
+                        "overwrite": Parameter("若目标文件已存在是否覆盖（默认 false）。", "boolean", required=False),
+                        "max_bytes": Parameter("单次传输允许的最大字节数（默认 52428800，即 50 MiB）。", "integer", required=False),
+                    },
+                    self._remote_transfer,
                     concurrency="exclusive",
                 ),
                 Tool(

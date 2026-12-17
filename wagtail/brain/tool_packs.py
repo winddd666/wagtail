@@ -41,6 +41,7 @@ TOOL_PACKS: dict[str, frozenset[str]] = {
         "remote_tree",
         "remote_grep",
         "remote_secret_scan",
+        "remote_transfer",
         "remote_job_status",
         "remote_job_logs",
         "remote_job_inspect",
