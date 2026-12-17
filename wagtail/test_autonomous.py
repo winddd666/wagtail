@@ -53,13 +53,24 @@ class _FakeHub:
             return self.readonly_responses.pop(0)
         return {"status": "completed", "result": {"ok": True}}
 
+    def request_approval(self, worker_id: str, action: str, params: dict, reason: str = ""):
+        return {
+            "approval_id": "appr-test-001",
+            "worker_id": worker_id,
+            "action": action,
+            "params": params,
+            "reason": reason,
+        }
+
 
 class _FakeTGAPI:
     def __init__(self):
         self.sent: list[tuple[int, str]] = []
+        self.sent_markups: list[dict | None] = []
 
     def send_message(self, chat_id: int, text: str, **kwargs):
         self.sent.append((chat_id, text))
+        self.sent_markups.append(kwargs.get("reply_markup"))
         return {"message_id": len(self.sent)}
 
 
@@ -124,6 +135,12 @@ class ScheduleCalculationTests(unittest.TestCase):
 
         nxt_every = compute_next_run({"mode": "cron", "cron": "every@15m"}, after_ts=base)
         self.assertEqual(nxt_every, base + 900)
+
+        # Regression (P2): dow range 5-7 (Fri/Sat/Sun) and 0-7 must parse without error
+        nxt_wknd = compute_next_run({"mode": "cron", "expr": "0 12 * * 5-7", "tz": "Asia/Shanghai"}, after_ts=base)
+        self.assertIsNotNone(nxt_wknd)
+        dt_wknd = datetime.fromtimestamp(nxt_wknd, tz=tz)
+        self.assertEqual((dt_wknd.year, dt_wknd.month, dt_wknd.day, dt_wknd.hour), (2026, 4, 12, 12))
 
 
 class ProbeTests(unittest.TestCase):
@@ -248,6 +265,40 @@ class SchedulerAndScopeTests(unittest.TestCase):
         t2_after = self.store.get_autonomous_task(t2["task_id"])
         self.assertEqual(t2_after["status"], "active")
         self.assertEqual(t2_after["next_run_at"], 5100.0)
+
+        # Regression (P1-1): catchup_once over grace must ONLY record missed, NOT execute schedule_due
+        t3 = self.store.create_autonomous_task(
+            kind="schedule",
+            title="catchup超宽限期",
+            goal_prompt="must not run",
+            executor="direct_nudge",
+            schedule_spec={"mode": "interval", "interval_s": 3600, "misfire_policy": "catchup_once", "misfire_grace_s": 60},
+            next_run_at=1000.0,
+            max_fires=0,
+        )
+        notified.clear()
+        res3 = sched.tick(now_ts=1600.0)
+        self.assertEqual(res3[0]["outcome"], "missed")
+        self.assertEqual(notified, [])
+        t3_after = self.store.get_autonomous_task(t3["task_id"])
+        self.assertEqual(t3_after["fire_count"], 0)
+        self.assertEqual(t3_after["status"], "active")
+        runs3 = self.store.list_autonomous_task_runs(t3["task_id"])
+        self.assertEqual(len(runs3), 1)
+        self.assertEqual(runs3[0]["status"], "missed")
+
+        # Regression (P2): null misfire_grace_s must not crash or leave task stuck in running
+        t4 = self.store.create_autonomous_task(
+            kind="schedule",
+            title="null宽限期兜底",
+            goal_prompt="ok",
+            executor="direct_nudge",
+            schedule_spec={"mode": "once", "run_at": 2000.0, "misfire_grace_s": None},
+            next_run_at=2000.0,
+        )
+        res4 = sched.tick(now_ts=2005.0)
+        self.assertEqual(res4[0]["outcome"], "succeeded")
+        self.assertEqual(self.store.get_autonomous_task(t4["task_id"])["status"], "completed")
 
     def test_poll_backoff_failure_and_ttl_expiry(self):
         hub = _FakeHub()
@@ -381,6 +432,7 @@ class SchedulerAndScopeTests(unittest.TestCase):
         self.assertIn("拒绝", l0["config_manage"].handler(action="set", key="llm_schedule.x"))
         self.assertEqual(l0["config_manage"].handler(action="get", key="llm_schedule.x"), "cfg_ok")
         self.assertIn("拒绝", l0["memory_manage"].handler(action="remember", load_policy="always"))
+        self.assertIn("拒绝", l0["memory_manage"].handler(action="remember", load_policy="pull_only", supersede_ids=["mem-always"]))
         self.assertIn("拒绝", l0["memory_manage"].handler(action="forget"))
         self.assertEqual(l0["memory_manage"].handler(action="remember", load_policy="pull_only"), "mem_ok")
 
@@ -454,6 +506,60 @@ class BrainAndTelegramIntegrationTests(unittest.TestCase):
             paused = json.loads(tmap["task_manage"].handler(action="pause", task_id=tid))
             self.assertEqual(paused["task"]["status"], "paused")
             self.assertIn("paused", format_tasks_panel(brain.core))
+        finally:
+            brain.close()
+
+    def test_l1_propose_delivers_pending_approval_to_telegram_chat_session(self):
+        # Regression (P1-3): L1 propose:* background turn must forward pending_approval + inline buttons to TG chat
+        step = {"n": 0}
+
+        def _fake_chat(messages, tools):
+            step["n"] += 1
+            if step["n"] == 1:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_remote_action",
+                                "arguments": json.dumps(
+                                    {
+                                        "worker_id": "nju-beast",
+                                        "action": "job_start",
+                                        "task_name": "restart_vllm",
+                                        "reason": "OOM recovery",
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "已生成重启 vllm 的待审批操作，请确认。"}
+
+        brain = WagtailBrain(self.hub, self._tmp.name, chat_fn=_fake_chat)
+        try:
+            api = _FakeTGAPI()
+            bot = WagtailTelegramBot(api, brain, allowed_user_ids={1001})
+            brain.core.create_autonomous_task(
+                kind="schedule",
+                title="L1 巡检提案",
+                goal_prompt="发现异常时提案重启",
+                executor="brain_turn",
+                granted_scopes=["propose:*"],
+                schedule_spec={"mode": "once", "run_at": 100.0},
+                next_run_at=100.0,
+            )
+            res = bot.autonomous_scheduler.tick(now_ts=105.0)
+            self.assertEqual(res[0]["outcome"], "succeeded")
+            self.assertTrue(api.sent)
+            self.assertIsNotNone(api.sent_markups[-1])
+            self.assertIn("inline_keyboard", api.sent_markups[-1])
+            chat_state = brain.sessions.load("tg-1001")
+            self.assertIsNotNone(chat_state.get("pending_approval"))
+            self.assertEqual(chat_state["pending_approval"]["worker_id"], "nju-beast")
         finally:
             brain.close()
 

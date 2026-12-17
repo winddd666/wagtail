@@ -114,13 +114,9 @@ def _parse_cron_field(expr: str, lo: int, hi: int, *, map_7_to_0: bool = False) 
         else:
             val = int(base)
             start, end = val, val
-        if map_7_to_0:
-            if start == 7:
-                start = 0
-            if end == 7:
-                end = 0
-        if start < lo or end > hi or start > end:
-            raise ValueError(f"cron range {base!r} out of [{lo}, {hi}]")
+        hi_eff = 7 if map_7_to_0 else hi
+        if start < lo or end > hi_eff or start > end:
+            raise ValueError(f"cron range {base!r} out of [{lo}, {hi_eff}]")
         for v in range(start, end + 1, step):
             out.add(0 if (map_7_to_0 and v == 7) else v)
     if not out:
@@ -436,8 +432,11 @@ def filter_tools_by_granted_scopes(tools: list[Tool], granted_scopes: list[str] 
                 act = str(kw.get("action") or "").strip().lower()
                 if act in ("forget", "upsert_project"):
                     return "错误：granted_scopes 拒绝：后台任务仅允许只读查询或写入 pull_only 记忆。"
-                if act == "remember" and str(kw.get("load_policy") or "pull_only").strip().lower() != "pull_only":
-                    return "错误：granted_scopes 拒绝：后台任务禁止写入 always 规则。"
+                if act == "remember":
+                    if str(kw.get("load_policy") or "pull_only").strip().lower() != "pull_only":
+                        return "错误：granted_scopes 拒绝：后台任务禁止写入 always 规则。"
+                    if kw.get("supersede_ids"):
+                        return "错误：granted_scopes 拒绝：后台任务禁止通过 supersede_ids 替换或归档已有记忆。"
                 return orig_fn(**kw)
 
             out.append(Tool(t.name, t.description, t.parameters, _scoped_mem, concurrency=t.concurrency))
@@ -521,12 +520,22 @@ class AutonomousScheduler:
         except (TypeError, ValueError):
             return DEFAULT_DAILY_BRAIN_BUDGET
 
+    def _notify(self, channel: str, text: str, priority: str = "normal", *, pending_approval: dict | None = None) -> None:
+        if not self.notify_fn:
+            return
+        if pending_approval is not None:
+            try:
+                self.notify_fn(channel, text, priority, pending_approval=pending_approval)
+                return
+            except TypeError:
+                pass
+        self.notify_fn(channel, text, priority)
+
     def _dispatch_executor(self, task: dict, trigger_reason: str, snapshot: dict) -> tuple[str, int, str]:
         executor = task["executor"]
         if executor == "direct_nudge":
             text = task["goal_prompt"] or f"⏰ 定时提醒：{task['title']}"
-            if self.notify_fn:
-                self.notify_fn(task["notify_channel"], text, task["priority"])
+            self._notify(task["notify_channel"], text, task["priority"])
             return text, 0, ""
 
         if executor == "brain_turn":
@@ -544,19 +553,29 @@ class AutonomousScheduler:
                 f"固化配方 recipe：{json.dumps(task['recipe'], ensure_ascii=False)}\n"
                 f"触发快照：{json.dumps(snapshot, ensure_ascii=False)}"
             )
-            out_md, model_calls = self.brain_turn_fn(f"auto-{task['task_id']}", prompt, list(task["granted_scopes"]))
-            if self.notify_fn and out_md:
-                self.notify_fn(task["notify_channel"], out_md, task["priority"])
+            turn_res = self.brain_turn_fn(f"auto-{task['task_id']}", prompt, list(task["granted_scopes"]))
+            if isinstance(turn_res, tuple) and len(turn_res) >= 3:
+                out_md, model_calls, pending_approval = turn_res[0], turn_res[1], turn_res[2]
+            else:
+                out_md, model_calls = turn_res
+                pending_approval = None
+            if out_md or pending_approval:
+                self._notify(
+                    task["notify_channel"],
+                    out_md or "已生成待确认操作，请点击下方按钮批准或拒绝。",
+                    task["priority"],
+                    pending_approval=pending_approval,
+                )
             return out_md, int(model_calls), ""
 
         return "", 0, f"executor {executor!r} not implemented in PR-3.2A"
 
     def _handle_schedule_task(self, task: dict, now_ts: float) -> dict:
         tid = task["task_id"]
-        spec = task["schedule_spec"]
+        spec = task["schedule_spec"] or {}
         mode = str(spec.get("mode") or "once").lower()
-        misfire_policy = str(spec.get("misfire_policy") or "catchup_once").lower()
-        grace_s = float(spec.get("misfire_grace_s", DEFAULT_MISFIRE_GRACE_S))
+        raw_grace = spec.get("misfire_grace_s")
+        grace_s = float(DEFAULT_MISFIRE_GRACE_S if raw_grace is None else raw_grace)
         scheduled_at = float(task["next_run_at"] or now_ts)
         lag = max(0.0, now_ts - scheduled_at)
 
@@ -571,18 +590,17 @@ class AutonomousScheduler:
                 status="missed",
                 input_snapshot={"scheduled_at": scheduled_at, "now_ts": now_ts},
             )
-            if mode == "once" or misfire_policy == "skip":
-                nxt = None if mode == "once" else compute_next_run(spec, after_ts=now_ts)
-                new_status = "completed" if nxt is None else "active"
-                self.store.update_autonomous_task(
-                    tid,
-                    status=new_status,
-                    next_run_at=nxt,
-                    lease_owner="",
-                    lease_until=None,
-                    last_result_md=f"missed window ({int(lag)}s late)",
-                )
-                return {"task_id": tid, "outcome": "missed"}
+            nxt = None if mode == "once" else compute_next_run(spec, after_ts=now_ts)
+            new_status = "completed" if nxt is None else "active"
+            self.store.update_autonomous_task(
+                tid,
+                status=new_status,
+                next_run_at=nxt,
+                lease_owner="",
+                lease_until=None,
+                last_result_md=f"missed window ({int(lag)}s late)",
+            )
+            return {"task_id": tid, "outcome": "missed"}
 
         started = utc_now()
         try:
@@ -628,9 +646,11 @@ class AutonomousScheduler:
             self.store.update_autonomous_task(tid, status="expired", lease_owner="", lease_until=None)
             return {"task_id": tid, "outcome": "expired"}
 
-        pspec = task["probe_spec"]
-        interval_s = max(15, int(pspec.get("interval_s", DEFAULT_POLL_INTERVAL_S)))
-        max_errors = max(1, int(pspec.get("max_probe_errors", DEFAULT_MAX_PROBE_ERRORS)))
+        pspec = task["probe_spec"] or {}
+        raw_interval = pspec.get("interval_s")
+        interval_s = max(15, int(DEFAULT_POLL_INTERVAL_S if raw_interval is None else raw_interval))
+        raw_max_err = pspec.get("max_probe_errors")
+        max_errors = max(1, int(DEFAULT_MAX_PROBE_ERRORS if raw_max_err is None else raw_max_err))
 
         probe_res = run_probe(
             pspec,
@@ -737,10 +757,27 @@ class AutonomousScheduler:
             )
             if task is None:
                 break
-            if task["kind"] == "schedule":
-                results.append(self._handle_schedule_task(task, ts))
-            elif task["kind"] == "poll":
-                results.append(self._handle_poll_task(task, ts))
+            try:
+                if task["kind"] == "schedule":
+                    results.append(self._handle_schedule_task(task, ts))
+                elif task["kind"] == "poll":
+                    results.append(self._handle_poll_task(task, ts))
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self.store.record_autonomous_task_run(
+                    task_id=task["task_id"],
+                    trigger_reason="scheduler_error",
+                    status="failed",
+                    error_text=err_msg,
+                )
+                self.store.update_autonomous_task(
+                    task["task_id"],
+                    status="failed",
+                    lease_owner="",
+                    lease_until=None,
+                    last_result_md=err_msg,
+                )
+                results.append({"task_id": task["task_id"], "outcome": "failed", "error": err_msg})
         return results
 
 

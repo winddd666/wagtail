@@ -80,12 +80,25 @@ class WagtailTelegramBot:
             notify_fn=self._deliver_autonomous_notification,
         )
 
-    def _deliver_autonomous_notification(self, channel: str, text: str, priority: str = "normal") -> None:
-        if channel not in ("telegram", "all") or not (text or "").strip():
+    def _deliver_autonomous_notification(
+        self,
+        channel: str,
+        text: str,
+        priority: str = "normal",
+        *,
+        pending_approval: dict | None = None,
+    ) -> None:
+        if channel not in ("telegram", "all") or (not (text or "").strip() and not pending_approval):
             return
+        if pending_approval is not None:
+            for cid in sorted(self.notify_chat_ids):
+                sid = self._session_id_for_chat(cid)
+                st = self.brain.sessions.load(sid)
+                st["pending_approval"] = pending_approval
+                self.brain.sessions.save(st)
         prefix = "🚨 " if priority == "urgent" else ""
         batch_key = f"auto:{uuid.uuid4().hex[:12]}"
-        self._deliver_batch_to_chats(batch_key, f"{prefix}{text}")
+        self._deliver_batch_to_chats(batch_key, f"{prefix}{text}", pending_approval=pending_approval)
 
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)

@@ -164,7 +164,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
     ) -> AutonomousScheduler:
         """Build an AutonomousScheduler wired to this WagtailBrain's core store, hub, and scoped turn()."""
 
-        def _brain_turn_fn(sid: str, prompt: str, scopes: list[str]) -> tuple[str, int]:
+        def _brain_turn_fn(sid: str, prompt: str, scopes: list[str]) -> tuple[str, int, dict | None]:
             reply = self.turn(
                 sid,
                 prompt,
@@ -172,7 +172,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
                 allow_calendar=True,
                 granted_scopes=scopes,
             )
-            return reply.text, reply.model_calls
+            return reply.text, reply.model_calls, reply.pending_approval
 
         return AutonomousScheduler(
             self.core,
