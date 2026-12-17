@@ -26,6 +26,11 @@ from tool_registry import Parameter, Tool
 
 from .core_state import WagtailCoreStore, utc_now
 from .event_bus import match_filter_spec
+from .worker_agent import (
+    dispatch_worker_agent_job,
+    validate_worker_agent_recipe,
+    worker_agent_scope_allowed,
+)
 
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_MISFIRE_GRACE_S = 3600
@@ -534,7 +539,14 @@ class AutonomousScheduler:
                 pass
         self.notify_fn(channel, text, priority)
 
-    def _dispatch_executor(self, task: dict, trigger_reason: str, snapshot: dict) -> tuple[str, int, str]:
+    def _dispatch_executor(
+        self,
+        task: dict,
+        trigger_reason: str,
+        snapshot: dict,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[str, int, str]:
         executor = task["executor"]
         if executor == "direct_nudge":
             text = task["goal_prompt"] or f"⏰ 定时提醒：{task['title']}"
@@ -571,7 +583,20 @@ class AutonomousScheduler:
                 )
             return out_md, int(model_calls), ""
 
-        return "", 0, f"executor {executor!r} not implemented in PR-3.2A"
+        if executor == "worker_agent":
+            budget = self._daily_budget()
+            used = self.store.count_daily_brain_runs()
+            if used >= budget:
+                return "", 0, f"daily_brain_budget_exceeded ({used}/{budget})"
+            res = dispatch_worker_agent_job(self.store, self.hub, task, now_ts=now_ts)
+            summary = res.get("summary_md") or ""
+            if summary:
+                self._notify(task["notify_channel"], summary, task["priority"])
+            if not res.get("ok"):
+                return summary, 1, f"worker_agent failed (exit_code={res.get('exit_code')})"
+            return summary, 1, ""
+
+        return "", 0, f"unsupported executor: {executor!r}"
 
     def _handle_schedule_task(self, task: dict, now_ts: float) -> dict:
         tid = task["task_id"]
@@ -607,7 +632,7 @@ class AutonomousScheduler:
 
         started = utc_now()
         try:
-            out_md, calls, err = self._dispatch_executor(task, "schedule_due", {"scheduled_at": scheduled_at})
+            out_md, calls, err = self._dispatch_executor(task, "schedule_due", {"scheduled_at": scheduled_at}, now_ts=now_ts)
         except Exception as exc:
             out_md, calls, err = "", 0, f"{type(exc).__name__}: {exc}"
 
@@ -714,7 +739,7 @@ class AutonomousScheduler:
         # Matched! Dispatch executor
         started = utc_now()
         try:
-            out_md, calls, err = self._dispatch_executor(task, probe_res["reason"], probe_res["state"])
+            out_md, calls, err = self._dispatch_executor(task, probe_res["reason"], probe_res["state"], now_ts=now_ts)
         except Exception as exc:
             out_md, calls, err = "", 0, f"{type(exc).__name__}: {exc}"
 
@@ -817,7 +842,7 @@ class AutonomousScheduler:
 
                 started = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 try:
-                    out_md, calls, err = self._dispatch_executor(claimed, reason, event)
+                    out_md, calls, err = self._dispatch_executor(claimed, reason, event, now_ts=ts)
                 except Exception as exc:
                     out_md, calls, err = "", 0, f"{type(exc).__name__}: {exc}"
 
@@ -1049,6 +1074,17 @@ class AutonomousTools:
                     if eff_max_fires is None:
                         eff_max_fires = 0
 
+                if executor == "worker_agent":
+                    cfg = validate_worker_agent_recipe(recipe)
+                    if not worker_agent_scope_allowed(granted_scopes, cfg["worker_id"]):
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "error": f"worker_agent requires granted_scopes to include 'worker_agent:{cfg['worker_id']}' or 'worker_agent:*'",
+                            },
+                            ensure_ascii=False,
+                        )
+
                 task = self.store.create_autonomous_task(
                     title=title,
                     kind=kind,
@@ -1094,7 +1130,7 @@ class AutonomousTools:
                     "task_id": Parameter("目标任务 ID（get/pause/resume/cancel/runs 时必填）。", required=False),
                     "title": Parameter("任务标题（create 时必填）。", required=False),
                     "kind": Parameter("任务类型：schedule（定时）、poll（0-LLM 轮询）或 trigger（EventBus 事件触发）。", required=False),
-                    "executor": Parameter("执行器：direct_nudge（0-LLM 直推）或 brain_turn（大脑自驱回合，默认）。", required=False),
+                    "executor": Parameter("执行器：direct_nudge（0-LLM 直推）、brain_turn（大脑自驱回合，默认）或 worker_agent（主力机无头 CLI Agent 委派）。", required=False),
                     "schedule_spec_json": Parameter("schedule 配置 JSON，如 {\"mode\":\"once\",\"run_at\":\"...\"} 或 {\"mode\":\"cron\",\"expr\":\"daily@09:50\"}。", required=False),
                     "probe_spec_json": Parameter("poll 0-LLM 探针配置 JSON（hub_job / tmux_pane / http_check / remote_cmd_probe）。", required=False),
                     "trigger_spec_json": Parameter("trigger 0-LLM 事件过滤配置 JSON（topic/topics、where、cooldown_s、max_fires_per_hour）。", required=False),
