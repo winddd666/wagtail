@@ -27,6 +27,7 @@ from tool_registry import Parameter, Tool
 from .core_state import WagtailCoreStore, utc_now
 from .event_bus import match_filter_spec
 from .worker_agent import (
+    build_worker_agent_command,
     dispatch_worker_agent_job,
     validate_worker_agent_recipe,
     worker_agent_scope_allowed,
@@ -1084,6 +1085,7 @@ class AutonomousTools:
                             },
                             ensure_ascii=False,
                         )
+                    build_worker_agent_command(cfg, goal_prompt or title or "")
 
                 task = self.store.create_autonomous_task(
                     title=title,
@@ -1135,7 +1137,7 @@ class AutonomousTools:
                     "probe_spec_json": Parameter("poll 0-LLM 探针配置 JSON（hub_job / tmux_pane / http_check / remote_cmd_probe）。", required=False),
                     "trigger_spec_json": Parameter("trigger 0-LLM 事件过滤配置 JSON（topic/topics、where、cooldown_s、max_fires_per_hour）。", required=False),
                     "recipe_json": Parameter("接单期 Preflight 验证固化的执行配方 JSON。", required=False),
-                    "granted_scopes": Parameter("委托权限令牌列表（空=L0只读，propose:*=L1提案，config:<prefix>/calendar:personal/named_task:w:t=L2）。", "string_array", required=False),
+                    "granted_scopes": Parameter("委托权限令牌列表（空=L0只读，propose:*=L1提案，config:<prefix>/calendar:personal/named_task:w:t/worker_agent:<worker_id>=L2）。", "string_array", required=False),
                     "goal_prompt": Parameter("唤醒后的任务目标或提醒文案。", required=False),
                     "notify_channel": Parameter("投递通道：telegram（默认）或 weixin。", required=False),
                     "priority": Parameter("优先级：normal（默认）或 urgent。", required=False),

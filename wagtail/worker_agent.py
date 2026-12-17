@@ -16,6 +16,7 @@ from .core_state import WagtailCoreStore
 
 SUPPORTED_CLI_AGENTS = frozenset({"codexp", "agyp", "codex", "agy"})
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$")
+MAX_SHELL_COMMAND_LEN = 4096
 DEFAULT_POLL_INTERVAL_S = 60
 DEFAULT_POLL_TTL_S = 6 * 3600
 MAX_POLL_TTL_S = 24 * 3600
@@ -72,7 +73,12 @@ def build_worker_agent_command(cfg: dict, goal_prompt: str) -> str:
         parts.append(f"{shlex.quote(agent)} exec --full-auto {shlex.quote(prompt)}")
     else:
         parts.append(f"{shlex.quote(agent)} -p {shlex.quote(prompt)}")
-    return " && ".join(parts)
+    cmd = " && ".join(parts)
+    if len(cmd) > MAX_SHELL_COMMAND_LEN:
+        raise ValueError(
+            f"worker_agent command length ({len(cmd)}) exceeds shell_exec limit ({MAX_SHELL_COMMAND_LEN}); shorten goal_prompt"
+        )
+    return cmd
 
 
 def dispatch_worker_agent_job(
@@ -95,7 +101,9 @@ def dispatch_worker_agent_job(
         raise PermissionError(f"granted_scopes 拒绝：未授权在 {wid} 启动 worker_agent（需 worker_agent:{wid}）")
 
     cmd = build_worker_agent_command(cfg, task.get("goal_prompt") or task.get("title") or "")
-    idem_key = f"wa:{task['task_id']}:{int(task.get('fire_count') or 0)}"
+    idem_key = (
+        f"wa:{task['task_id']}:{int(task.get('fire_count') or 0)}:{int(task.get('error_streak') or 0)}"
+    )
     res = hub.run_approved_task(
         wid,
         "shell_exec",
@@ -171,17 +179,21 @@ def dispatch_worker_agent_job(
 
     # Completed synchronously within 25s
     exit_code = result.get("exit_code")
+    ok = exit_code in (0, None)
     stdout_tail = str(result.get("stdout") or "").strip()[-800:]
     stderr_tail = str(result.get("stderr") or "").strip()[-400:]
-    lines = [
-        f"✅ `{wid}` 无头 `{cfg['agent']}` 作业已同步完成（exit_code={exit_code}）",
-    ]
+    header = (
+        f"✅ `{wid}` 无头 `{cfg['agent']}` 作业已同步完成（exit_code={exit_code}）"
+        if ok
+        else f"❌ `{wid}` 无头 `{cfg['agent']}` 作业执行失败（exit_code={exit_code}）"
+    )
+    lines = [header]
     if stdout_tail:
         lines.append(f"```text\n{stdout_tail}\n```")
     if stderr_tail:
         lines.append(f"stderr:\n```text\n{stderr_tail}\n```")
     return {
-        "ok": exit_code in (0, None),
+        "ok": ok,
         "mode": "sync_completed",
         "worker_id": wid,
         "agent": cfg["agent"],

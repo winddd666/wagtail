@@ -194,6 +194,63 @@ class WorkerAgentTests(unittest.TestCase):
         self.assertEqual(self.store.list_autonomous_tasks(kind="poll"), [])
         self.assertTrue(any("ALL TESTS OK" in m for _, m, _ in notified))
 
+    def test_sync_failure_retry_rotates_idempotency_key_and_marks_failed(self):
+        # Regression (P1 + P2-2): recurring worker_agent failure increments error_streak -> new idempotency_key on retry
+        hub = _FakeWorkerHub()
+        hub.approved_responses = [
+            {"status": "completed", "result": {"persisted": False, "exit_code": 128, "stderr": "fatal: repo dirty"}},
+            {"status": "completed", "result": {"persisted": False, "exit_code": 0, "stdout": "RETRY OK"}},
+        ]
+        notified: list[tuple[str, str, str]] = []
+        sched = AutonomousScheduler(
+            self.store,
+            hub=hub,
+            notify_fn=lambda ch, txt, prio: notified.append((ch, txt, prio)),
+        )
+        t = self.store.create_autonomous_task(
+            title="周期重构",
+            kind="schedule",
+            executor="worker_agent",
+            granted_scopes=["worker_agent:laptop-arch"],
+            schedule_spec={"mode": "interval", "interval_s": 60},
+            recipe={"worker_id": "laptop-arch", "agent": "codexp", "cwd": "/tmp/repo"},
+            goal_prompt="fix build",
+            next_run_at=1000.0,
+            max_fires=0,
+        )
+        r1 = sched.tick(now_ts=1002.0)
+        self.assertEqual(r1[0]["outcome"], "failed")
+        self.assertTrue(notified[-1][1].startswith("❌"))
+        after1 = self.store.get_autonomous_task(t["task_id"])
+        self.assertEqual(after1["error_streak"], 1)
+
+        r2 = sched.tick(now_ts=after1["next_run_at"] + 1)
+        self.assertEqual(r2[0]["outcome"], "succeeded")
+        k1 = hub.approved_calls[0][2]["idempotency_key"]
+        k2 = hub.approved_calls[1][2]["idempotency_key"]
+        self.assertNotEqual(k1, k2)
+        self.assertTrue(k1.endswith(":0:0"))
+        self.assertTrue(k2.endswith(":0:1"))
+
+    def test_overlong_command_rejected_at_create_time(self):
+        # Regression (P2-1): command exceeding 4096-char shell_exec limit rejected upfront
+        at = AutonomousTools(self.store, actor="test")
+        tmap = {t.name: t for t in at.tools()}
+        bad = json.loads(
+            tmap["task_manage"].handler(
+                action="create",
+                kind="schedule",
+                title="超长提示词",
+                executor="worker_agent",
+                schedule_spec_json=json.dumps({"mode": "once", "run_at": 1000.0}),
+                recipe_json=json.dumps({"worker_id": "laptop-arch", "agent": "codexp", "cwd": "/tmp/repo"}),
+                granted_scopes=["worker_agent:laptop-arch"],
+                goal_prompt="'" * 1000,
+            )
+        )
+        self.assertFalse(bad["ok"])
+        self.assertIn("4096", bad["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
