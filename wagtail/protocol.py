@@ -17,6 +17,9 @@ DEFAULT_RING_BYTES = 256 * 1024
 DEFAULT_POLL_TIMEOUT_S = 25
 APPROVAL_TTL_S = 1800
 MAX_LOG_READ_BYTES = 65536
+MAX_TRANSFER_CHUNK_BYTES = 262144
+MAX_TRANSFER_FILE_BYTES = 50 * 1024 * 1024
+TRANSFER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{4,64}$")
 
 TIERS = ("tier0", "tier1", "tier2")
 POLICY_MODES = ("observe_only", "named_tasks", "sandbox_exec")
@@ -28,6 +31,8 @@ ALLOWED_TASK_TYPES = (
     "job_inspect",
     "job_cancel",
     "read_file",
+    "file_chunk_read",
+    "file_chunk_write",
     "list_files",
     "grep_files",
     "shell_exec",
@@ -42,6 +47,7 @@ ALLOWED_TASK_TYPES = (
 MUTATING_TASK_TYPES = frozenset({
     "job_start",
     "job_cancel",
+    "file_chunk_write",
     "shell_exec",
     "tmux_new",
     "tmux_send",
@@ -189,6 +195,49 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
         if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_LOG_READ_BYTES:
             raise ValueError(f"read_file max_bytes must be 1..{MAX_LOG_READ_BYTES}")
         clean["max_bytes"] = max_bytes
+    elif task_type == "file_chunk_read":
+        rel = clean.get("path")
+        if not isinstance(rel, str) or not rel.strip() or "\x00" in rel or len(rel) > 512:
+            raise ValueError("file_chunk_read requires non-empty path <= 512 chars")
+        clean["path"] = rel.strip()
+        offset = clean.get("offset", 0)
+        if type(offset) is not int or offset < 0 or offset > MAX_TRANSFER_FILE_BYTES:
+            raise ValueError(f"file_chunk_read offset must be 0..{MAX_TRANSFER_FILE_BYTES}")
+        clean["offset"] = offset
+        max_bytes = clean.get("max_bytes", MAX_TRANSFER_CHUNK_BYTES)
+        if type(max_bytes) is not int or max_bytes < 1 or max_bytes > MAX_TRANSFER_CHUNK_BYTES:
+            raise ValueError(f"file_chunk_read max_bytes must be 1..{MAX_TRANSFER_CHUNK_BYTES}")
+        clean["max_bytes"] = max_bytes
+    elif task_type == "file_chunk_write":
+        rel = clean.get("path")
+        if not isinstance(rel, str) or not rel.strip() or "\x00" in rel or len(rel) > 512:
+            raise ValueError("file_chunk_write requires non-empty path <= 512 chars")
+        clean["path"] = rel.strip()
+        tid = clean.get("transfer_id")
+        if not isinstance(tid, str) or not TRANSFER_ID_RE.fullmatch(tid.strip()):
+            raise ValueError("file_chunk_write transfer_id must match ^[A-Za-z0-9_.-]{4,64}$")
+        clean["transfer_id"] = tid.strip()
+        offset = clean.get("offset", 0)
+        if type(offset) is not int or offset < 0 or offset > MAX_TRANSFER_FILE_BYTES:
+            raise ValueError(f"file_chunk_write offset must be 0..{MAX_TRANSFER_FILE_BYTES}")
+        clean["offset"] = offset
+        data_b64 = clean.get("data_b64", "")
+        if not isinstance(data_b64, str) or len(data_b64) > (MAX_TRANSFER_CHUNK_BYTES * 2):
+            raise ValueError("file_chunk_write data_b64 must be a bounded base64 string")
+        clean["data_b64"] = data_b64
+        final = clean.get("final", False)
+        overwrite = clean.get("overwrite", False)
+        create_dirs = clean.get("create_dirs", True)
+        if type(final) is not bool or type(overwrite) is not bool or type(create_dirs) is not bool:
+            raise ValueError("file_chunk_write final/overwrite/create_dirs must be booleans")
+        clean["final"] = final
+        clean["overwrite"] = overwrite
+        clean["create_dirs"] = create_dirs
+        exp_sha = clean.get("expected_sha256")
+        if exp_sha is not None:
+            if not isinstance(exp_sha, str) or (exp_sha.strip() and not re.fullmatch(r"[0-9a-fA-F]{64}", exp_sha.strip())):
+                raise ValueError("file_chunk_write expected_sha256 must be a 64-char hex sha256")
+            clean["expected_sha256"] = exp_sha.strip().lower() or None
     elif task_type == "list_files":
         rel = clean.get("path", ".")
         if not isinstance(rel, str) or "\x00" in rel or len(rel) > 512:

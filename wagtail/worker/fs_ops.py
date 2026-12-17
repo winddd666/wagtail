@@ -1,6 +1,8 @@
 """Safe file reading, directory listing, ripgrep search, and sandboxed shell execution mixin."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import pathlib
 import re
@@ -8,7 +10,7 @@ import shutil
 import subprocess
 import time
 
-from ..protocol import MAX_LOG_READ_BYTES
+from ..protocol import MAX_LOG_READ_BYTES, MAX_TRANSFER_CHUNK_BYTES, MAX_TRANSFER_FILE_BYTES
 
 _BLOCKED_BASENAMES = frozenset({
     ".env",
@@ -123,6 +125,183 @@ class FsShellWorkerMixin:
         truncated = len(raw) > limit
         content = raw[:limit].decode("utf-8", errors="replace")
         return {"path": rel_path, "resolved_path": str(resolved), "content": content, "truncated": truncated}
+
+    def _safe_resolve_transfer_dest(self, raw_path: str, *, create_dirs: bool = True) -> pathlib.Path:
+        if self.policy_mode != "sandbox_exec":
+            raise PermissionError("policy_denied: file_chunk_write requires sandbox_exec policy_mode")
+        if not self.allowed_roots:
+            raise PermissionError("policy_denied: filesystem access disabled (no allowed_roots)")
+        if not raw_path or "\x00" in raw_path:
+            raise ValueError("invalid path")
+
+        posix = pathlib.PurePosixPath(raw_path)
+        self._assert_safe_parts(posix.parts)
+        if ".git" in posix.parts or ".gnupg" in posix.parts:
+            raise PermissionError("policy_denied: sensitive directory blocked")
+
+        matched_root: pathlib.Path | None = None
+        rel_parts: tuple[str, ...] = ()
+        if raw_path.startswith("/"):
+            norm = pathlib.Path(os.path.normpath(raw_path))
+            for root in self.allowed_roots:
+                if norm == root:
+                    raise ValueError("cannot write directly to allowed_root directory")
+                if root in norm.parents:
+                    matched_root = root
+                    rel_parts = norm.relative_to(root).parts
+                    break
+            if matched_root is None:
+                raise PermissionError(f"policy_denied: path outside allowed_roots: {raw_path}")
+        else:
+            parts = posix.parts
+            if not parts or any(p in ("", ".") for p in parts):
+                raise ValueError("path traversal rejected")
+            for root in self.allowed_roots:
+                if (root.joinpath(*parts)).exists() or (root.joinpath(*parts[:-1])).exists():
+                    matched_root = root
+                    rel_parts = parts
+                    break
+            if matched_root is None:
+                matched_root = self.allowed_roots[0]
+                rel_parts = parts
+
+        self._assert_safe_parts(rel_parts)
+        if ".git" in rel_parts or ".gnupg" in rel_parts:
+            raise PermissionError("policy_denied: sensitive directory blocked")
+
+        candidate = matched_root
+        for part in rel_parts:
+            candidate = candidate / part
+            if candidate.is_symlink():
+                raise PermissionError("policy_denied: symlinks are rejected")
+
+        parent = candidate.parent
+        if parent.exists():
+            resolved_parent = parent.resolve(strict=True)
+            if resolved_parent != matched_root and matched_root not in resolved_parent.parents:
+                raise PermissionError("policy_denied: parent escapes allowed_root")
+        else:
+            if not create_dirs:
+                raise FileNotFoundError(f"parent directory does not exist: {parent}")
+            anc = parent
+            while not anc.exists() and anc != matched_root:
+                anc = anc.parent
+            resolved_anc = anc.resolve(strict=True)
+            if resolved_anc != matched_root and matched_root not in resolved_anc.parents:
+                raise PermissionError("policy_denied: ancestor escapes allowed_root")
+            parent.mkdir(parents=True, exist_ok=True)
+
+        if candidate.exists() and candidate.is_dir():
+            raise IsADirectoryError(f"target path is a directory: {candidate}")
+        return candidate
+
+    def _safe_file_chunk_read(self, rel_path: str, offset: int, max_bytes: int) -> dict:
+        resolved = self._safe_resolve_target(rel_path, allow_dir=False, allow_file=True)
+        total_size = resolved.stat().st_size
+        if total_size > MAX_TRANSFER_FILE_BYTES:
+            raise ValueError(f"file exceeds transfer limit ({total_size} > {MAX_TRANSFER_FILE_BYTES} bytes)")
+        limit = min(int(max_bytes), MAX_TRANSFER_CHUNK_BYTES)
+        off = int(offset)
+        if off > total_size:
+            raise ValueError(f"offset {off} exceeds file size {total_size}")
+        with resolved.open("rb") as fh:
+            fh.seek(off)
+            chunk = fh.read(limit)
+        next_offset = off + len(chunk)
+        eof = next_offset >= total_size
+        return {
+            "path": rel_path,
+            "resolved_path": str(resolved),
+            "filename": resolved.name,
+            "offset": off,
+            "bytes_read": len(chunk),
+            "next_offset": next_offset,
+            "total_size": total_size,
+            "eof": eof,
+            "data_b64": base64.b64encode(chunk).decode("ascii"),
+        }
+
+    def _safe_file_chunk_write(
+        self,
+        rel_path: str,
+        transfer_id: str,
+        offset: int,
+        data_b64: str,
+        *,
+        final: bool = False,
+        overwrite: bool = False,
+        create_dirs: bool = True,
+        expected_sha256: str | None = None,
+    ) -> dict:
+        target = self._safe_resolve_transfer_dest(rel_path, create_dirs=create_dirs)
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"destination already exists (pass overwrite=true): {target}")
+
+        try:
+            chunk = base64.b64decode(data_b64.encode("ascii"), validate=True) if data_b64 else b""
+        except Exception as exc:
+            raise ValueError(f"invalid base64 chunk: {exc}") from exc
+        if len(chunk) > MAX_TRANSFER_CHUNK_BYTES:
+            raise ValueError(f"chunk exceeds {MAX_TRANSFER_CHUNK_BYTES} bytes")
+
+        part_path = target.with_name(f".wagtail-xfer.{transfer_id}.part")
+        if part_path.is_symlink():
+            raise PermissionError("policy_denied: staging part file is a symlink")
+
+        off = int(offset)
+        if off == 0:
+            if len(chunk) > MAX_TRANSFER_FILE_BYTES:
+                raise ValueError(f"transfer exceeds {MAX_TRANSFER_FILE_BYTES} bytes")
+            with part_path.open("wb") as fh:
+                fh.write(chunk)
+        else:
+            if not part_path.is_file():
+                raise FileNotFoundError(f"missing staging transfer {transfer_id} for offset {off}")
+            cur_size = part_path.stat().st_size
+            if cur_size != off:
+                raise ValueError(f"offset mismatch for transfer {transfer_id}: expected {cur_size}, got {off}")
+            if cur_size + len(chunk) > MAX_TRANSFER_FILE_BYTES:
+                part_path.unlink(missing_ok=True)
+                raise ValueError(f"transfer exceeds {MAX_TRANSFER_FILE_BYTES} bytes")
+            with part_path.open("ab") as fh:
+                fh.write(chunk)
+
+        written_total = part_path.stat().st_size
+        if not final:
+            return {
+                "path": rel_path,
+                "resolved_path": str(target),
+                "transfer_id": transfer_id,
+                "bytes_received": written_total,
+                "finalized": False,
+            }
+
+        # Finalize: stream-hash staging file and atomically replace target
+        h = hashlib.sha256()
+        with part_path.open("rb") as fh:
+            while True:
+                buf = fh.read(65536)
+                if not buf:
+                    break
+                h.update(buf)
+        actual_sha = h.hexdigest()
+        if expected_sha256 and actual_sha != expected_sha256.lower():
+            part_path.unlink(missing_ok=True)
+            raise ValueError(f"sha256 mismatch: expected {expected_sha256}, actual {actual_sha}")
+
+        if target.exists() and not overwrite:
+            part_path.unlink(missing_ok=True)
+            raise FileExistsError(f"destination already exists (pass overwrite=true): {target}")
+        os.chmod(part_path, 0o644)
+        os.replace(part_path, target)
+        return {
+            "path": rel_path,
+            "resolved_path": str(target),
+            "transfer_id": transfer_id,
+            "total_bytes": written_total,
+            "sha256": actual_sha,
+            "finalized": True,
+        }
 
     def _resolve_scan_roots(self, path: str) -> list[pathlib.Path]:
         if not self.allowed_roots:

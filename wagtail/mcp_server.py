@@ -10,15 +10,17 @@ import hashlib
 import hmac
 import html
 import json
+import mimetypes
 import os
 import pathlib
+import re
 import secrets
 import sys
 import threading
 import time
 import urllib.parse
 
-from tool_registry import ToolRegistry
+from tool_registry import Parameter, Tool, ToolRegistry
 
 from .calendar_tools import configured_calendar_tools
 from .core_state import WagtailCoreStore
@@ -29,6 +31,8 @@ from .watcher import WatchStore
 from .protocol import (
     APPROVAL_TTL_S,
     MAX_BODY_BYTES,
+    MAX_TRANSFER_CHUNK_BYTES,
+    MAX_TRANSFER_FILE_BYTES,
     generate_token,
     hash_token,
     load_token_file,
@@ -595,8 +599,154 @@ class MCPGatewayState:
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._pending_approvals: dict[str, dict] = {}
+        self._download_links: dict[str, dict] = {}
         self._calendar_tools = configured_calendar_tools()
         self._tool_specs = self._build_tool_specs()
+
+    def _prune_download_links_locked(self) -> None:
+        now = time.time()
+        self._download_links = {
+            tok: rec
+            for tok, rec in self._download_links.items()
+            if float(rec.get("expires_at", 0)) > now
+            and not rec.get("revoked")
+            and int(rec.get("downloads_used", 0)) < int(rec.get("max_downloads", 1))
+        }
+
+    def _link_create(
+        self,
+        worker_id: str,
+        path: str,
+        ttl_s: int = 900,
+        max_downloads: int = 1,
+        filename: str | None = None,
+    ) -> str:
+        wid = (worker_id or "").strip()
+        clean_path = (path or "").strip()
+        if not wid or not clean_path:
+            return "错误：link_create 必须提供非空 worker_id 与 path。"
+        eff_ttl = max(10, min(86400, int(ttl_s)))
+        eff_max = max(1, min(20, int(max_downloads)))
+
+        try:
+            probe = self.hub.run_readonly_task(
+                wid,
+                "file_chunk_read",
+                {"path": clean_path, "offset": 0, "max_bytes": 1},
+            )
+        except Exception as exc:
+            return f"错误：{exc}"
+        if probe.get("status") != "completed":
+            return f"错误：预检文件失败：{probe.get('error') or probe.get('status')}"
+        p_res = probe.get("result") or {}
+        total_size = int(p_res.get("total_size", 0))
+        if total_size > MAX_TRANSFER_FILE_BYTES:
+            return f"错误：文件大小 {total_size} 字节超过上限 {MAX_TRANSFER_FILE_BYTES} 字节。"
+
+        raw_name = (filename or p_res.get("filename") or pathlib.PurePosixPath(clean_path).name or "download.bin").strip()
+        safe_name = re.sub(r'[\r\n\x00/\\"]', "_", raw_name)[:180] or "download.bin"
+
+        link_id = "dl-" + secrets.token_hex(6)
+        token = secrets.token_urlsafe(24)
+        expires_at = time.time() + eff_ttl
+        rec = {
+            "link_id": link_id,
+            "token": token,
+            "worker_id": wid,
+            "path": clean_path,
+            "filename": safe_name,
+            "total_size": total_size,
+            "expires_at": expires_at,
+            "max_downloads": eff_max,
+            "downloads_used": 0,
+            "revoked": False,
+        }
+        with self._lock:
+            self._prune_download_links_locked()
+            if len(self._download_links) >= 128:
+                oldest_tok = next(iter(self._download_links))
+                self._download_links.pop(oldest_tok, None)
+            self._download_links[token] = rec
+
+        return json.dumps(
+            {
+                "ok": True,
+                "link_id": link_id,
+                "url": f"{self.public_url}/dl/{token}",
+                "worker_id": wid,
+                "path": clean_path,
+                "filename": safe_name,
+                "total_size": total_size,
+                "ttl_s": eff_ttl,
+                "expires_at": int(expires_at),
+                "max_downloads": eff_max,
+            },
+            ensure_ascii=False,
+        )
+
+    def _link_revoke(self, link_id: str) -> str:
+        target = (link_id or "").strip()
+        if not target:
+            return "错误：link_revoke 必须提供非空 link_id。"
+        revoked = False
+        with self._lock:
+            self._prune_download_links_locked()
+            for tok, rec in list(self._download_links.items()):
+                if rec.get("link_id") == target or tok == target:
+                    rec["revoked"] = True
+                    self._download_links.pop(tok, None)
+                    revoked = True
+                    break
+        return json.dumps({"ok": True, "link_id": target, "revoked": revoked}, ensure_ascii=False)
+
+    def acquire_download_link(self, token: str) -> tuple[dict | None, str]:
+        now = time.time()
+        with self._lock:
+            rec = self._download_links.get(token)
+            if rec is None:
+                return None, "not_found"
+            if rec.get("revoked"):
+                self._download_links.pop(token, None)
+                return None, "revoked"
+            if float(rec.get("expires_at", 0)) <= now:
+                self._download_links.pop(token, None)
+                return None, "expired"
+            used = int(rec.get("downloads_used", 0))
+            max_dl = int(rec.get("max_downloads", 1))
+            if used >= max_dl:
+                self._download_links.pop(token, None)
+                return None, "exhausted"
+            rec["downloads_used"] = used + 1
+            snap = dict(rec)
+            if rec["downloads_used"] >= max_dl:
+                self._download_links.pop(token, None)
+            return snap, "ok"
+
+    def _make_link_tools(self) -> list[Tool]:
+        return [
+            Tool(
+                "link_create",
+                "为受管机器 allowed_roots 内的文件生成一个带有效期、可限制次数且可随时撤销的临时 HTTPS 下载链接（支持二进制与大文件，网页端/手机可直接点击下载）。",
+                {
+                    "worker_id": Parameter("源机器 worker_id，例如 laptop-arch 或 nju-beast。"),
+                    "path": Parameter("源机器 allowed_roots 内的文件路径。"),
+                    "ttl_s": Parameter("链接有效期秒数（10..86400，默认 900 即 15 分钟）。", "integer", required=False),
+                    "max_downloads": Parameter("允许最大下载次数（1..20，默认 1 一次性链接）。", "integer", required=False),
+                    "filename": Parameter("可选下载保存文件名。", required=False),
+                },
+                self._link_create,
+                concurrency="exclusive",
+            ),
+            Tool(
+                "link_revoke",
+                "立即撤销一个通过 link_create 创建的临时下载链接。",
+                {
+                    "link_id": Parameter("link_create 返回的 link_id（如 dl-...）。"),
+                },
+                self._link_revoke,
+                concurrency="exclusive",
+            ),
+        ]
 
     def _make_toolsets(self) -> tuple[MultiMachineTools, CoreStateTools]:
         mt = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
@@ -611,7 +761,7 @@ class MCPGatewayState:
     def _build_tool_specs(self) -> list[dict]:
         mt, ct = self._make_toolsets()
         specs = []
-        for tool in [*mt.tools(), *ct.tools(), *self._calendar_tools]:
+        for tool in [*mt.tools(), *ct.tools(), *self._make_link_tools(), *self._calendar_tools]:
             fn = tool.schema()["function"]
             specs.append({
                 "name": fn["name"],
@@ -807,7 +957,7 @@ class MCPGatewayState:
                 }, None
 
             mt, ct = self._make_toolsets()
-            registry = ToolRegistry([*mt.tools(), *ct.tools(), *self._calendar_tools])
+            registry = ToolRegistry([*mt.tools(), *ct.tools(), *self._make_link_tools(), *self._calendar_tools])
             prepared = registry.prepare(
                 {
                     "function": {
@@ -1301,6 +1451,83 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 while not st.stop_event.wait(timeout=15.0):
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        if path.startswith("/dl/"):
+            token = path[len("/dl/") :].strip("/")
+            if not token or "/" in token:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "invalid download link"})
+                return
+            rec, reason = st.acquire_download_link(token)
+            if rec is None:
+                status = HTTPStatus.GONE if reason in ("expired", "revoked", "exhausted") else HTTPStatus.NOT_FOUND
+                self._send_json(status, {"error": f"download link {reason}"}, headers={"Cache-Control": "no-store"})
+                return
+
+            wid = rec["worker_id"]
+            fpath = rec["path"]
+            fname = rec["filename"]
+            try:
+                first = st.hub.run_readonly_task(
+                    wid,
+                    "file_chunk_read",
+                    {"path": fpath, "offset": 0, "max_bytes": MAX_TRANSFER_CHUNK_BYTES},
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"upstream worker error: {exc}"})
+                return
+            if first.get("status") != "completed":
+                self._send_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": str(first.get("error") or first.get("status") or "upstream read failed")},
+                )
+                return
+
+            first_res = first.get("result") or {}
+            total_size = int(first_res.get("total_size", 0))
+            mime_type = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+            ascii_name = re.sub(r"[^A-Za-z0-9_.-]", "_", fname) or "download.bin"
+            utf8_name = urllib.parse.quote(fname, safe="")
+
+            self._trace_request(int(HTTPStatus.OK), detail=f"dl:{rec['link_id']}")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime_type)
+            self.send_header("Content-Length", str(total_size))
+            self.send_header(
+                "Content-Disposition",
+                f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}",
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+
+            try:
+                chunk_b64 = str(first_res.get("data_b64") or "")
+                raw = base64.b64decode(chunk_b64.encode("ascii")) if chunk_b64 else b""
+                if raw:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                offset = len(raw)
+                eof = bool(first_res.get("eof", False))
+                while not eof and offset < total_size:
+                    nxt = st.hub.run_readonly_task(
+                        wid,
+                        "file_chunk_read",
+                        {"path": fpath, "offset": offset, "max_bytes": MAX_TRANSFER_CHUNK_BYTES},
+                    )
+                    if nxt.get("status") != "completed":
+                        break
+                    n_res = nxt.get("result") or {}
+                    n_b64 = str(n_res.get("data_b64") or "")
+                    n_raw = base64.b64decode(n_b64.encode("ascii")) if n_b64 else b""
+                    if not n_raw:
+                        break
+                    self.wfile.write(n_raw)
+                    self.wfile.flush()
+                    offset += len(n_raw)
+                    eof = bool(n_res.get("eof", False))
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             return
