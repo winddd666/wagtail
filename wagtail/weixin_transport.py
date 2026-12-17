@@ -51,6 +51,7 @@ CHANNEL_VERSION = "1.0.2"
 
 ITEM_TEXT = 1
 ITEM_IMAGE = 2
+ITEM_VOICE = 3
 ITEM_FILE = 4
 UPLOAD_MEDIA_IMAGE = 1
 UPLOAD_MEDIA_FILE = 3
@@ -695,18 +696,32 @@ class WeixinStateStore:
             self._write("push_count.json", {"day": today, "count": n})
             return n
 
-    def enqueue_outbox(self, text: str, *, to_user_id: str = "") -> pathlib.Path:
+    def enqueue_outbox(
+        self,
+        text: str,
+        *,
+        to_user_id: str = "",
+        file_path: str = "",
+        image_path: str = "",
+    ) -> pathlib.Path:
         clean = (text or "").strip()
-        if not clean:
-            raise ValueError("outbox message text must be non-empty")
+        clean_file = (file_path or "").strip()
+        clean_img = (image_path or "").strip()
+        if not clean and not clean_file and not clean_img:
+            raise ValueError("outbox message text, file_path, or image_path must be non-empty")
         outbox = self.dir / "outbox"
         outbox.mkdir(parents=True, exist_ok=True)
+        payload: dict = {"to": (to_user_id or "").strip(), "text": clean, "created_at": time.time()}
+        if clean_file:
+            payload["file_path"] = clean_file
+        if clean_img:
+            payload["image_path"] = clean_img
         with self._lock:
             self._outbox_seq = (self._outbox_seq + 1) % 1_000_000
             seq = self._outbox_seq
             fname = f"{time.time_ns():020d}-{seq:06d}-{uuid.uuid4().hex[:6]}.json"
             target = outbox / fname
-            _atomic_write_json(target, {"to": (to_user_id or "").strip(), "text": clean, "created_at": time.time()}, mode=0o600)
+            _atomic_write_json(target, payload, mode=0o600)
         return target
 
     @contextmanager
@@ -804,9 +819,27 @@ def extract_image_items(message: dict) -> list[dict]:
     return found
 
 
+def extract_voice_items(message: dict) -> list[dict]:
+    """Extract inbound ``ITEM_VOICE`` (type=3) descriptors from a Weixin iLink message."""
+    found: list[dict] = []
+    for item in message.get("item_list") or []:
+        if not isinstance(item, dict) or item.get("type") != ITEM_VOICE:
+            continue
+        v_item = item.get("voice_item") or {}
+        if not isinstance(v_item, dict):
+            continue
+        media = v_item.get("media")
+        if isinstance(media, dict) and (media.get("full_url") or media.get("encrypt_query_param")):
+            copied = dict(v_item)
+            copied["media_kind"] = "voice"
+            copied.setdefault("file_name", "voice.silk")
+            found.append(copied)
+    return found
+
+
 def extract_media_items(message: dict) -> list[dict]:
-    """Extract both file and image attachments from an inbound iLink message."""
-    return [*extract_image_items(message), *extract_file_items(message)]
+    """Extract image, voice, and file attachments from an inbound iLink message."""
+    return [*extract_image_items(message), *extract_voice_items(message), *extract_file_items(message)]
 
 
 def safe_filename(value: str | None) -> str:
@@ -1276,10 +1309,15 @@ class WeixinTransport:
                 except (OSError, json.JSONDecodeError):
                     continue
 
+                file_path = str(obj.get("file_path") or "").strip() if isinstance(obj, dict) else ""
+                image_path = str(obj.get("image_path") or "").strip() if isinstance(obj, dict) else ""
+
                 if isinstance(saved_bubbles, list) and all(isinstance(b, str) and b.strip() for b in saved_bubbles):
                     bubbles = list(saved_bubbles)
                 elif body:
                     bubbles = split_weixin_bubbles(format_for_weixin(body), limit=self.max_msg_chars)
+                elif file_path or image_path:
+                    bubbles = []
                 else:
                     p.unlink(missing_ok=True)
                     continue
@@ -1316,6 +1354,10 @@ class WeixinTransport:
                     for idx, chunk in enumerate(bubbles):
                         self._send_chunk_safe(target, ctx_tok, chunk)
                         sent_idx = idx + 1
+                    if image_path and pathlib.Path(image_path).is_file():
+                        self._call_with_relogin(lambda: self.media.send_image(target, ctx_tok, image_path))
+                    if file_path and pathlib.Path(file_path).is_file():
+                        self._call_with_relogin(lambda: self.media.send_file(target, ctx_tok, file_path))
                     self.state.bump_push_count()
                     p.unlink(missing_ok=True)
                     delivered += 1

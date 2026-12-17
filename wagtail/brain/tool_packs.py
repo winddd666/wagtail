@@ -75,6 +75,10 @@ TOOL_PACKS: dict[str, frozenset[str]] = {
         "config_manage",
         "task_manage",
     }),
+    "web": frozenset({
+        "web_fetch",
+        "web_search",
+    }),
 }
 
 TOOL_PACK_DESCRIPTIONS: dict[str, str] = {
@@ -84,6 +88,7 @@ TOOL_PACK_DESCRIPTIONS: dict[str, str] = {
     "watch": "主动雷达规则（GitHub/RSS/网页/集群）与简报管理",
     "worker_bus": "外部 QBot/Dot 审查派单与 ACK 状态查询",
     "autonomous": "后台定时任务、0-LLM 轮询守卫与运行期热配置（runtime_config）管理",
+    "web": "联网搜索（web_search）与公网网页正文抓取（web_fetch）",
 }
 
 SKILL_TO_PACKS: dict[str, tuple[str, ...]] = {
@@ -115,6 +120,10 @@ _PACK_ROUTE_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "autonomous": re.compile(
         r"(定时|周期|每隔|每周|每天|cron|轮询|盯住|守卫|热配置|回滚配置|自主任务|后台任务|/tasks|autonomous|task_manage|config_manage|runtime_config)",
+        re.IGNORECASE,
+    ),
+    "web": re.compile(
+        r"(https?://|搜一下|查一下|网上查|联网|查资料|总结这[个篇]链接|读一下这[个篇]|web_search|web_fetch|论文|文档链接)",
         re.IGNORECASE,
     ),
 }

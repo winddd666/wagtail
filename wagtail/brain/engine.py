@@ -28,6 +28,7 @@ from ..session import MemoryStore, SessionStore  # noqa: E402
 from ..skills import SkillStore  # noqa: E402
 from ..watch_tools import WatchTools  # noqa: E402
 from ..watcher import UnifiedWatcher, WatchStore  # noqa: E402
+from ..web_tools import WebTools  # noqa: E402
 from ..worker_tools import ExternalWorkerTools  # noqa: E402
 from .approvals import BrainApprovalsMixin  # noqa: E402
 from .guards import (  # noqa: E402
@@ -209,12 +210,14 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         )
         watch_tools = WatchTools(self.watcher)
         auto_tools = AutonomousTools(self.core, actor="wagtail-brain")
+        web_tools = WebTools()
         calendar_tools = configured_calendar_tools() if allow_calendar else []
         all_tools = [
             *mm_tools.tools(),
             *core_tools.tools(),
             *watch_tools.tools(),
             *auto_tools.tools(),
+            *web_tools.tools(),
             *worker_tools.tools(),
             *calendar_tools,
             *self.skills.tools(),
