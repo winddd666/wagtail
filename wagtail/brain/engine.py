@@ -238,6 +238,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         allow_calendar: bool = True,
         max_calls_override: int | None = None,
         granted_scopes: list[str] | None = None,
+        image_urls: list[str] | None = None,
     ) -> BrainReply:
         eff_tier = tier
         eff_text = user_text
@@ -247,9 +248,19 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
                 eff_text = eff_text[len(prefix):].strip()
                 break
 
+        clean_images = [
+            str(u).strip()
+            for u in (image_urls or [])
+            if isinstance(u, str) and str(u).strip().startswith(("data:image/", "https://"))
+        ][:4]
+
         state = self.sessions.load(session_id)
         sid = state["session_id"]
-        self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
+        # Never persist raw base64 image payloads into session history; keep compact text summary only
+        history_text = (
+            f"{eff_text}\n[附 {len(clean_images)} 张图片]".strip() if clean_images else eff_text
+        )
+        self.sessions.append_raw_event(sid, "user", {"content": history_text, "tier": eff_tier})
 
         ctx = RequestContext(self.tool_output_chars)
         use_progressive = self.progressive_tools and not readonly_ops and granted_scopes is None
@@ -270,6 +281,15 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
 
         on_demand_ctx = self._load_on_demand_routine_context(eff_text)
         tool_pack_hint = format_tool_pack_catalog_hint(active_packs) if use_progressive else ""
+        user_message_content: str | list[dict]
+        if clean_images:
+            user_message_content = [
+                {"type": "text", "text": eff_text or "请查看图片并回复。"},
+                *[{"type": "image_url", "image_url": {"url": url}} for url in clean_images],
+            ]
+        else:
+            user_message_content = eff_text
+
         messages: list[dict] = [
             {
                 "role": "system",
@@ -281,7 +301,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
                 ),
             },
             *list(state.get("recent_turns") or []),
-            {"role": "user", "content": eff_text},
+            {"role": "user", "content": user_message_content},
         ]
 
         tool_trace: list[dict] = []

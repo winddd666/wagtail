@@ -11,15 +11,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hmac
 import http.server
+import inspect
 import json
+import re
 import ssl
 import threading
 import time
 from typing import Callable
 
 
-MAX_CHANNEL_TURN_BODY_BYTES = 64 * 1024
+MAX_CHANNEL_TURN_BODY_BYTES = 6 * 1024 * 1024
+MAX_IMAGE_ATTACHMENTS = 4
+MAX_IMAGE_DATA_URI_CHARS = 3_000_000
 ALLOWED_CHANNELS = frozenset({"weixin", "telegram", "qq"})
+_IMAGE_DATA_URI_RE = re.compile(r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$")
 
 
 @dataclass(frozen=True)
@@ -90,17 +95,27 @@ class WeixinChannelBridgeHandler:
         if not isinstance(raw_att, list) or len(raw_att) > 16:
             raise ValueError("attachments must be a list of at most 16 items")
         clean_att: list[dict] = []
+        image_count = 0
         for item in raw_att:
             if not isinstance(item, dict):
                 raise ValueError("each attachment must be a JSON object")
-            clean_att.append(
-                {
-                    "name": str(item.get("name") or "")[:160],
-                    "path": str(item.get("path") or "")[:512],
-                    "size": int(item.get("size") or 0),
-                    "sha256": str(item.get("sha256") or "")[:64],
-                }
-            )
+            entry = {
+                "name": str(item.get("name") or "")[:160],
+                "path": str(item.get("path") or "")[:512],
+                "size": int(item.get("size") or 0),
+                "sha256": str(item.get("sha256") or "")[:64],
+                "media_kind": str(item.get("media_kind") or "file")[:16],
+                "mime_type": str(item.get("mime_type") or "")[:64],
+            }
+            raw_uri = str(item.get("image_data_uri") or "").strip()
+            if raw_uri:
+                if image_count >= MAX_IMAGE_ATTACHMENTS:
+                    raise ValueError(f"at most {MAX_IMAGE_ATTACHMENTS} image attachments are allowed per turn")
+                if len(raw_uri) > MAX_IMAGE_DATA_URI_CHARS or not _IMAGE_DATA_URI_RE.match(raw_uri):
+                    raise ValueError("invalid or oversized image_data_uri")
+                entry["image_data_uri"] = raw_uri
+                image_count += 1
+            clean_att.append(entry)
         if not text and not clean_att:
             raise ValueError("either text or attachments must be non-empty")
 
@@ -270,17 +285,156 @@ def parse_bridge_listen(listen_addr: str, *, has_tls: bool) -> tuple[str, int]:
     return host, port
 
 
+class WeixinOutboxRelay:
+    """Thread-safe central notification queue polled by edge WeChat daemons over HTTPS."""
+
+    def __init__(self, auth_token: str, *, max_items: int = 100):
+        clean_tok = (auth_token or "").strip()
+        if not clean_tok:
+            raise ValueError("WeixinOutboxRelay requires a non-empty auth_token")
+        self._auth_token = clean_tok
+        self._max_items = max(10, int(max_items))
+        self._lock = threading.Lock()
+        self._items: list[dict] = []
+
+    def verify_bearer(self, authorization_header: str | None) -> bool:
+        raw = (authorization_header or "").strip()
+        if not raw.lower().startswith("bearer "):
+            return False
+        presented = raw[7:].strip()
+        return bool(presented) and hmac.compare_digest(presented, self._auth_token)
+
+    def enqueue(
+        self,
+        text: str,
+        *,
+        to: str | None = None,
+        priority: str = "normal",
+        file_path: str | None = None,
+        image_path: str | None = None,
+    ) -> dict:
+        clean_text = str(text or "").strip()
+        if not clean_text and not file_path and not image_path:
+            raise ValueError("outbox notification requires text, file_path, or image_path")
+        item: dict = {
+            "text": clean_text,
+            "priority": str(priority or "normal")[:16],
+            "created_at": time.time(),
+        }
+        if to:
+            item["to"] = str(to).strip()[:128]
+        if file_path:
+            item["file_path"] = str(file_path).strip()[:512]
+        if image_path:
+            item["image_path"] = str(image_path).strip()[:512]
+        with self._lock:
+            if len(self._items) >= self._max_items:
+                self._items.pop(0)
+            self._items.append(item)
+        return item
+
+    def pull(self, *, limit: int = 10) -> list[dict]:
+        cap = max(1, min(50, int(limit)))
+        with self._lock:
+            pulled = self._items[:cap]
+            self._items = self._items[cap:]
+        return pulled
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    def handle_http_pull(self, authorization_header: str | None, raw_body: bytes) -> tuple[int, dict]:
+        if not self.verify_bearer(authorization_header):
+            return 401, {"ok": False, "error": "unauthorized"}
+        limit = 10
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("limit") is not None:
+                    limit = int(parsed["limit"])
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+                return 400, {"ok": False, "error": "invalid pull request body"}
+        items = self.pull(limit=limit)
+        return 200, {"ok": True, "items": items, "remaining": self.pending_count()}
+
+
+def _format_weixin_sessions_cmd(brain) -> str:
+    store = getattr(brain, "core", None) or getattr(brain, "core_store", None)
+    if store is None:
+        return "当前未启用 Logical Session 状态库。"
+    active = store.list_sessions(status="active", limit=12)
+    paused = store.list_sessions(status="paused", limit=6)
+    lines = ["【Logical Sessions】"]
+    if not active and not paused:
+        return "当前没有活跃或暂停的 Logical Session。"
+    for s in active:
+        proj = f"[{s['project_slug']}] " if s.get("project_slug") else ""
+        phase = f" — {s['current_phase']}" if s.get("current_phase") else ""
+        lines.append(f"• {s['session_id']} {proj}{s['title']}{phase}")
+    if paused:
+        lines.append("\n[已暂停]")
+        for s in paused:
+            proj = f"[{s['project_slug']}] " if s.get("project_slug") else ""
+            lines.append(f"• {s['session_id']} {proj}{s['title']}")
+    return "\n".join(lines)
+
+
+def _format_weixin_tasks_cmd(brain) -> str:
+    store = getattr(brain, "core", None) or getattr(brain, "core_store", None)
+    if store is None or not hasattr(store, "list_autonomous_tasks"):
+        return "当前未启用自主任务引擎。"
+    tasks = store.list_autonomous_tasks(limit=15)
+    active = [t for t in tasks if t.get("status") in ("active", "paused")]
+    if not active:
+        return "当前没有活跃或暂停的自主任务。"
+    lines = ["【自主任务列表】"]
+    for t in active:
+        lines.append(f"• {t['task_id']} [{t['kind']}/{t['status']}] {t['title']}")
+    return "\n".join(lines)
+
+
+def _format_weixin_brief_cmd(brain) -> str:
+    lines = ["【Wagtail 实时简报】"]
+    hub = getattr(brain, "hub", None)
+    if hub is not None and hasattr(hub, "list_workers"):
+        try:
+            workers = hub.list_workers() or []
+            online = [w["worker_id"] for w in workers if isinstance(w, dict) and w.get("online")]
+            lines.append(f"集群节点: {len(online)}/{len(workers)} 在线 ({', '.join(online) or '无'})")
+        except Exception:
+            lines.append("集群节点: 查询暂不可用")
+    store = getattr(brain, "core", None) or getattr(brain, "core_store", None)
+    if store is not None:
+        active_s = store.list_sessions(status="active", limit=6)
+        lines.append(f"活跃会话: {len(active_s)} 个")
+        for s in active_s[:5]:
+            proj = f"[{s['project_slug']}] " if s.get("project_slug") else ""
+            lines.append(f"  - {proj}{s['title']} ({s.get('current_phase') or '-'})")
+        if hasattr(store, "list_autonomous_tasks"):
+            active_t = [t for t in store.list_autonomous_tasks(limit=20) if t.get("status") == "active"]
+            lines.append(f"运行中自主任务: {len(active_t)} 个")
+    return "\n".join(lines)
+
+
 def make_brain_turn_handler(brain) -> Callable[[ChannelTurnRequest], str]:
     """Adapt a resident ``WagtailBrain`` instance to ``WeixinChannelBridgeHandler``."""
 
     def _handle(req: ChannelTurnRequest) -> str:
         clean = (req.text or "").strip()
         lower = clean.lower()
+        cmd = lower.split(" ", 1)[0] if lower else ""
 
-        if lower == "/new":
+        if cmd == "/new":
             if hasattr(brain, "sessions") and hasattr(brain.sessions, "reset"):
                 brain.sessions.reset(req.session_id)
             return "已清空当前渠道短对话上下文（长期记忆与 Logical Session 不受影响）。"
+        if cmd == "/sessions":
+            return _format_weixin_sessions_cmd(brain)
+        if cmd == "/tasks":
+            return _format_weixin_tasks_cmd(brain)
+        if cmd == "/brief":
+            return _format_weixin_brief_cmd(brain)
 
         # Check pending HITL approval resolution via plain-text reply ("ok" / "批准" / "取消")
         if hasattr(brain, "sessions") and hasattr(brain, "resolve_approval"):
@@ -297,15 +451,37 @@ def make_brain_turn_handler(brain) -> Callable[[ChannelTurnRequest], str]:
                 return str(getattr(res, "text", res) or "(已取消待审批操作)")
 
         eff_text = clean
-        if req.attachments:
+        image_urls: list[str] = []
+        non_image_atts: list[dict] = []
+        for a in req.attachments:
+            uri = str(a.get("image_data_uri") or "").strip()
+            if uri:
+                image_urls.append(uri)
+            else:
+                non_image_atts.append(a)
+
+        if non_image_atts:
             att_lines = [
                 f"- {a.get('name', 'file')} ({a.get('size', 0)}B, sha256={str(a.get('sha256', ''))[:12]}, edge_path={a.get('path', '')})"
-                for a in req.attachments
+                for a in non_image_atts
             ]
             att_block = "[渠道附件已解密落盘于边缘节点]\n" + "\n".join(att_lines)
             eff_text = f"{eff_text}\n\n{att_block}".strip() if eff_text else att_block
+        if image_urls and not eff_text:
+            eff_text = f"[用户发送了 {len(image_urls)} 张图片，请结合图片内容直接回复]"
 
-        reply = brain.turn(req.session_id, eff_text)
+        turn_kwargs: dict = {}
+        if image_urls:
+            try:
+                sig = inspect.signature(brain.turn)
+                if "image_urls" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    turn_kwargs["image_urls"] = image_urls
+            except (TypeError, ValueError):
+                pass
+
+        reply = brain.turn(req.session_id, eff_text, **turn_kwargs)
         reply_text = str(getattr(reply, "text", reply) or "").strip() or "(空回复)"
         if getattr(reply, "pending_approval", None):
             reply_text += "\n\n（回复 ok 批准执行，或回复 取消 放弃）"
