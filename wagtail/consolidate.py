@@ -11,11 +11,13 @@ Key guarantees:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import pathlib
 import re
 import sys
+import time
 
 from .core_state import (
     WagtailCoreStore,
@@ -25,6 +27,11 @@ from .core_state import (
     utc_now,
 )
 from .llm import LLMProfile, OpenAICompatClient, resolve_llm_profile
+from .memory_v2 import (
+    DEFAULT_STALE_CONFIDENCE_THRESHOLD,
+    archive_cold_episodes,
+    sync_markdown_back,
+)
 
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -100,6 +107,9 @@ def _build_consolidation_prompt(projects: list[dict], sessions: list[dict], memo
                 "scope_id": m["scope_id"],
                 "title": m["title"],
                 "content": m["content"],
+                "effective_confidence": m.get("effective_confidence", m.get("confidence", 0.9)),
+                "verify_count": m.get("verify_count", 1),
+                "verified_at": m.get("verified_at", m["updated_at"]),
                 "updated_at": m["updated_at"],
             }
             for m in memories
@@ -113,7 +123,7 @@ def _build_consolidation_prompt(projects: list[dict], sessions: list[dict], memo
         '2. "supersede": [{"old_id": str, "replacement": {"kind": "fact|preference|incident|checkpoint", '
         '"scope": "global|project|session", "scope_id": str, "title": str, "content": str}}] — only when merging '
         "redundant pull_only items.\n"
-        '3. "archive_ids": [str] — pull_only IDs clearly obsolete.\n'
+        '3. "archive_ids": [str] — pull_only IDs clearly obsolete or decayed (low effective_confidence and superseded by newer project state).\n'
         "NEVER reference or touch rules/always policies. Omit fields that need no changes."
     )
     return [
@@ -130,11 +140,52 @@ def consolidate_store(
     export_dir: str | pathlib.Path | None = None,
     force: bool = False,
     dry_run: bool = False,
+    cool_project_days: int = 14,
+    archive_candidate_days: int = 30,
+    stale_confidence_threshold: float = DEFAULT_STALE_CONFIDENCE_THRESHOLD,
+    sync_markdown: bool = False,
+    archive_cold_days: int | None = None,
+    archive_dir: str | pathlib.Path | None = None,
+    rclone_remote: str | None = None,
+    now_ts: float | None = None,
 ) -> dict:
-    """Run deterministic deduplication + optional LLM rollup with event-watermark skipping."""
+    """Run deterministic deduplication, lifecycle cooling, optional Markdown sync/cold archival, and LLM rollup."""
+    now_epoch = float(now_ts) if now_ts is not None else time.time()
+    now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+
+    markdown_sync_res = None
+    if sync_markdown:
+        md_dir = export_dir if export_dir is not None else (store.state_dir / "markdown-view" if store.state_dir else None)
+        if md_dir is not None:
+            markdown_sync_res = sync_markdown_back(store, md_dir, actor="consolidate", dry_run=dry_run)
+
     latest = store.latest_event_id()
     last = int(store.get_meta("last_consolidation_event_id", "0") or 0)
-    if not force and latest <= last:
+
+    # Project cooling & stale diagnostics run even when no new events arrived if force or lifecycle maintenance applies
+    cooled_projects: list[dict] = []
+    if cool_project_days > 0 and not dry_run:
+        cool_cutoff = (now_dt - timedelta(days=int(cool_project_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cooled_projects = store.auto_cool_stale_projects(cool_cutoff, actor="consolidate")
+
+    archive_cutoff = (now_dt - timedelta(days=max(1, int(archive_candidate_days)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    archive_candidates = store.list_archive_candidate_projects(archive_cutoff)
+    stale_memories = store.list_stale_memories(threshold=stale_confidence_threshold, now_ts=now_epoch, limit=50)
+
+    cold_archive_res = None
+    if archive_cold_days is not None and int(archive_cold_days) > 0:
+        cold_archive_res = archive_cold_episodes(
+            store,
+            older_than_days=int(archive_cold_days),
+            archive_dir=archive_dir,
+            rclone_remote=rclone_remote,
+            dry_run=dry_run,
+            actor="consolidate",
+            now_ts=now_epoch,
+        )
+
+    latest_after_maint = store.latest_event_id()
+    if not force and latest_after_maint <= last and not cooled_projects:
         return {
             "ok": True,
             "skipped": True,
@@ -142,6 +193,11 @@ def consolidate_store(
             "latest_event_id": latest,
             "last_consolidation_event_id": last,
             "llm_used": False,
+            "cooled_projects": cooled_projects,
+            "archive_candidates": archive_candidates,
+            "stale_memories": [{"id": m["id"], "title": m["title"], "effective_confidence": m["effective_confidence"]} for m in stale_memories],
+            "markdown_sync": markdown_sync_res,
+            "cold_archive": cold_archive_res,
         }
 
     memories = store.list_memories(load_policy="pull_only", include_archived=False, include_superseded=False, limit=500)
@@ -289,8 +345,16 @@ def consolidate_store(
         "llm_model": llm_model,
         "duplicates_superseded": superseded_ids,
         "updated_projects": updated_projects,
+        "cooled_projects": cooled_projects,
+        "archive_candidates": archive_candidates,
+        "stale_memories": [
+            {"id": m["id"], "title": m["title"], "effective_confidence": m["effective_confidence"]}
+            for m in stale_memories
+        ],
         "merged_superseded": merged_replacements,
         "archived_ids": archived_ids,
+        "markdown_sync": markdown_sync_res,
+        "cold_archive": cold_archive_res,
         "exported_to": exported_path,
         "last_consolidation_event_id": int(store.get_meta("last_consolidation_event_id", "0") or 0),
     }
@@ -305,6 +369,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--export-dir", default=None)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--cool-project-days", type=int, default=14)
+    parser.add_argument("--sync-markdown", action="store_true")
+    parser.add_argument("--archive-days", type=int, default=None)
+    parser.add_argument("--archive-dir", default=None)
+    parser.add_argument("--rclone-remote", default=None)
     args = parser.parse_args(argv)
 
     store = WagtailCoreStore(args.state_dir)
@@ -314,6 +383,11 @@ def main(argv: list[str] | None = None) -> int:
             export_dir=args.export_dir,
             force=bool(args.force),
             dry_run=bool(args.dry_run),
+            cool_project_days=int(args.cool_project_days),
+            sync_markdown=bool(args.sync_markdown),
+            archive_cold_days=args.archive_days,
+            archive_dir=args.archive_dir,
+            rclone_remote=args.rclone_remote,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0

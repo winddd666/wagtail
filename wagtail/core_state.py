@@ -33,7 +33,7 @@ MAX_EPISODE_SUMMARY_CHARS = 800
 MAX_EPISODE_DIALOGUE_CHARS = 16000
 MAX_ACTIVE_BINDINGS = 8
 
-VALID_PROJECT_STATUSES = ("active", "paused", "archived")
+VALID_PROJECT_STATUSES = ("active", "paused", "dormant", "archived")
 VALID_SESSION_STATUSES = ("active", "paused", "closed", "archived")
 VALID_MEMORY_KINDS = ("rule", "preference", "fact", "incident", "checkpoint")
 VALID_MEMORY_SCOPES = ("global", "project", "session")
@@ -1160,6 +1160,11 @@ class WagtailCoreStore:
             self._ensure_column(conn, "projects", "local_paths_json", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "logical_sessions", "standing_context_md", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "logical_sessions", "active_bindings_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "memory_items", "verified_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "memory_items", "verify_count", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "memory_items", "embedding_json", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "memory_items", "embedding_model", "TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE memory_items SET verified_at = updated_at WHERE verified_at = ''")
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('last_consolidation_event_id', '0')"
             )
@@ -1298,6 +1303,13 @@ class WagtailCoreStore:
 
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> dict:
+        from .memory_v2 import effective_confidence
+
+        keys = row.keys()
+        verified_at = (row["verified_at"] if "verified_at" in keys else "") or row["updated_at"]
+        verify_count = int(row["verify_count"]) if "verify_count" in keys and row["verify_count"] is not None else 1
+        embedding_model = row["embedding_model"] if "embedding_model" in keys else ""
+        base_conf = float(row["confidence"])
         return {
             "id": row["id"],
             "kind": row["kind"],
@@ -1308,7 +1320,17 @@ class WagtailCoreStore:
             "content": row["content"],
             "tags": _json_loads(row["tags_json"], []),
             "source": row["source"],
-            "confidence": float(row["confidence"]),
+            "confidence": base_conf,
+            "verified_at": verified_at,
+            "verify_count": verify_count,
+            "effective_confidence": effective_confidence(
+                base_conf,
+                verified_at,
+                verify_count=verify_count,
+                kind=row["kind"],
+                load_policy=row["load_policy"],
+            ),
+            "embedding_model": embedding_model,
             "superseded_by": row["superseded_by"],
             "version": int(row["version"]),
             "created_at": row["created_at"],
@@ -1696,6 +1718,154 @@ class WagtailCoreStore:
                 )
         return paused_ids
 
+    def auto_cool_stale_projects(
+        self,
+        stale_before_iso: str,
+        *,
+        actor: str = "consolidate",
+    ) -> list[dict]:
+        """Transition ``active`` projects with no active sessions and no activity since ``stale_before_iso`` to ``dormant``."""
+        cutoff = str(stale_before_iso).strip()
+        cooled: list[dict] = []
+        now = utc_now()
+        with self._tx() as conn:
+            active_projects = conn.execute(
+                "SELECT * FROM projects WHERE status = 'active' ORDER BY updated_at ASC"
+            ).fetchall()
+            for p in active_projects:
+                slug = p["slug"]
+                active_sess_cnt = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM logical_sessions WHERE project_slug = ? AND status = 'active'",
+                    (slug,),
+                ).fetchone()["cnt"]
+                if int(active_sess_cnt) > 0:
+                    continue
+                last_sess_ts = conn.execute(
+                    "SELECT COALESCE(MAX(updated_at), '') AS ts FROM logical_sessions WHERE project_slug = ?",
+                    (slug,),
+                ).fetchone()["ts"]
+                last_ep_ts = conn.execute(
+                    "SELECT COALESCE(MAX(created_at), '') AS ts FROM session_episodes WHERE project_slug = ?",
+                    (slug,),
+                ).fetchone()["ts"]
+                latest_activity = max(str(p["updated_at"] or ""), str(last_sess_ts or ""), str(last_ep_ts or ""))
+                if latest_activity and latest_activity >= cutoff:
+                    continue
+                conn.execute(
+                    "UPDATE projects SET status = 'dormant', updated_at = ? WHERE slug = ?",
+                    (now, slug),
+                )
+                self._append_event(
+                    conn,
+                    actor,
+                    "project.auto_cooled",
+                    "project",
+                    slug,
+                    {"prev_status": "active", "status": "dormant", "last_activity_at": latest_activity},
+                )
+                cooled.append({"slug": slug, "name": p["name"], "last_activity_at": latest_activity})
+        return cooled
+
+    def list_archive_candidate_projects(self, archive_before_iso: str) -> list[dict]:
+        """Return ``dormant``/``paused`` projects ready for user review to archive."""
+        cutoff = str(archive_before_iso).strip()
+        candidates: list[dict] = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM projects WHERE status IN ('dormant', 'paused') ORDER BY updated_at ASC"
+            ).fetchall()
+            for p in rows:
+                slug = p["slug"]
+                sess_rows = self._conn.execute(
+                    "SELECT status, updated_at FROM logical_sessions WHERE project_slug = ?",
+                    (slug,),
+                ).fetchall()
+                if any(r["status"] == "active" for r in sess_rows):
+                    continue
+                last_sess_ts = max((str(r["updated_at"] or "") for r in sess_rows), default="")
+                last_ep_ts = str(
+                    self._conn.execute(
+                        "SELECT COALESCE(MAX(created_at), '') AS ts FROM session_episodes WHERE project_slug = ?",
+                        (slug,),
+                    ).fetchone()["ts"]
+                    or ""
+                )
+                latest_activity = max(str(p["updated_at"] or ""), last_sess_ts, last_ep_ts)
+                all_closed = bool(sess_rows) and all(r["status"] in ("closed", "archived") for r in sess_rows)
+                if all_closed or (latest_activity and latest_activity < cutoff):
+                    candidates.append(
+                        {
+                            "slug": slug,
+                            "name": p["name"],
+                            "status": p["status"],
+                            "last_activity_at": latest_activity,
+                            "session_count": len(sess_rows),
+                            "all_sessions_closed": all_closed,
+                        }
+                    )
+        return candidates
+
+    def rebind_session_project(
+        self,
+        session_id: str,
+        project_slug: str,
+        *,
+        expected_version: int | None = None,
+        warm_dormant_project: bool = True,
+        actor: str = "agent",
+    ) -> dict:
+        """Rebind (or unbind with ``""``) a Logical Session and its episodes to ``project_slug``."""
+        sid = str(session_id or "").strip()
+        new_slug = _clean_slug(project_slug) if (project_slug or "").strip() else ""
+        now = utc_now()
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown logical session: {sid}")
+            cur_ver = int(row["version"])
+            if expected_version is not None and cur_ver != int(expected_version):
+                raise ConflictError(
+                    f"session {sid} version mismatch: expected {expected_version}, actual {cur_ver}"
+                )
+            if new_slug:
+                proj = conn.execute("SELECT slug, status FROM projects WHERE slug = ?", (new_slug,)).fetchone()
+                if proj is None:
+                    raise KeyError(f"unknown project slug: {new_slug}")
+                if warm_dormant_project and proj["status"] == "dormant":
+                    conn.execute("UPDATE projects SET status = 'active', updated_at = ? WHERE slug = ?", (now, new_slug))
+                    self._append_event(
+                        conn,
+                        actor,
+                        "project.auto_warmed",
+                        "project",
+                        new_slug,
+                        {"prev_status": "dormant", "status": "active", "trigger_session": sid},
+                    )
+            old_slug = row["project_slug"]
+            conn.execute(
+                "UPDATE logical_sessions SET project_slug = ?, version = ?, updated_at = ? WHERE session_id = ?",
+                (new_slug, cur_ver + 1, now, sid),
+            )
+            conn.execute(
+                "UPDATE session_episodes SET project_slug = ? WHERE session_id = ?",
+                (new_slug, sid),
+            )
+            conn.execute(
+                "UPDATE transcript_cursors SET project_slug = ? WHERE session_id = ?",
+                (new_slug, sid),
+            )
+            updated = conn.execute("SELECT * FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
+            self._sync_session_fts(conn, updated)
+            self._append_event(
+                conn,
+                actor,
+                "session.rebound_project",
+                "logical_session",
+                sid,
+                {"old_project_slug": old_slug, "new_project_slug": new_slug, "version": cur_ver + 1},
+            )
+            return self._row_to_session(updated)
+
     def list_sessions(
         self,
         *,
@@ -1910,6 +2080,69 @@ class WagtailCoreStore:
                 (str(episode_id or "").strip(),),
             ).fetchone()
             return self._row_to_episode(row, include_dialogue=include_dialogue) if row else None
+
+    def list_cold_archivable_episodes(
+        self,
+        *,
+        older_than_iso: str,
+        session_statuses: tuple[str, ...] = ("closed", "archived"),
+        limit: int = 500,
+    ) -> list[dict]:
+        """List aged episodes with non-empty hot ``dialogue_md`` ready for cold archival."""
+        statuses = [s for s in session_statuses if s in VALID_SESSION_STATUSES]
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT e.*
+                FROM session_episodes e
+                JOIN logical_sessions s ON s.session_id = e.session_id
+                WHERE s.status IN ({placeholders})
+                  AND e.created_at < ?
+                  AND e.archive_uri = ''
+                  AND e.dialogue_md != ''
+                ORDER BY e.created_at ASC
+                LIMIT ?
+                """,
+                (*statuses, str(older_than_iso).strip(), int(limit)),
+            ).fetchall()
+            return [self._row_to_episode(r, include_dialogue=True) for r in rows]
+
+    def mark_episode_archived(
+        self,
+        episode_id: str,
+        archive_uri: str,
+        *,
+        clear_dialogue: bool = True,
+        actor: str = "cold_archive",
+    ) -> dict:
+        """Record cold ``archive_uri`` on an episode and optionally clear hot ``dialogue_md``."""
+        eid = str(episode_id or "").strip()
+        uri = str(archive_uri or "").strip()[:500]
+        if not uri:
+            raise ValueError("archive_uri must be non-empty")
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown session episode: {eid}")
+            new_dialogue = "" if clear_dialogue else row["dialogue_md"]
+            conn.execute(
+                "UPDATE session_episodes SET archive_uri = ?, dialogue_md = ? WHERE episode_id = ?",
+                (uri, new_dialogue, eid),
+            )
+            updated = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
+            self._sync_episode_fts(conn, updated)
+            self._append_event(
+                conn,
+                actor,
+                "episode.archived",
+                "session_episode",
+                eid,
+                {"session_id": row["session_id"], "archive_uri": uri, "cleared_dialogue": bool(clear_dialogue)},
+            )
+            return self._row_to_episode(updated, include_dialogue=False)
 
     def list_episodes(
         self,
@@ -2178,9 +2411,10 @@ class WagtailCoreStore:
                 """
                 INSERT INTO memory_items(
                     id, kind, scope, scope_id, load_policy, title, content,
-                    tags_json, source, confidence, superseded_by, version, created_at, updated_at
+                    tags_json, source, confidence, verified_at, verify_count,
+                    superseded_by, version, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 1, ?, ?)
                 """,
                 (
                     mid,
@@ -2193,6 +2427,7 @@ class WagtailCoreStore:
                     _json_dumps(_normalize_str_list(tags)),
                     (source or "agent").strip(),
                     float(confidence),
+                    now,
                     now,
                     now,
                 ),
@@ -2332,6 +2567,147 @@ class WagtailCoreStore:
             ).fetchall()
             return [self._row_to_memory(r) for r in rows]
 
+    def verify_memory(
+        self,
+        memory_id: str,
+        *,
+        confidence: float | None = None,
+        actor: str = "agent",
+    ) -> dict:
+        """Refresh ``verified_at`` and increment ``verify_count`` to slow confidence decay."""
+        mid = str(memory_id or "").strip()
+        now = utc_now()
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown memory_id: {mid}")
+            eff_conf = max(0.0, min(1.0, float(confidence))) if confidence is not None else float(row["confidence"])
+            new_vcount = int(row["verify_count"] or 1) + 1
+            new_ver = int(row["version"]) + 1
+            conn.execute(
+                """
+                UPDATE memory_items
+                SET confidence = ?, verified_at = ?, verify_count = ?, version = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (eff_conf, now, new_vcount, new_ver, now, mid),
+            )
+            updated = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            self._append_event(
+                conn,
+                actor,
+                "memory.verified",
+                "memory_item",
+                mid,
+                {"verify_count": new_vcount, "confidence": eff_conf, "version": new_ver},
+            )
+            return self._row_to_memory(updated)
+
+    def update_memory_content(
+        self,
+        memory_id: str,
+        *,
+        title: str | None = None,
+        content: str | None = None,
+        expected_version: int | None = None,
+        actor: str = "markdown_sync",
+    ) -> dict:
+        """Update title/content of a non-always memory item with optimistic version checking."""
+        mid = str(memory_id or "").strip()
+        now = utc_now()
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown memory_id: {mid}")
+            if row["load_policy"] == "always" or row["kind"] == "rule":
+                raise PolicyViolationError("cannot modify 'always' rules via update_memory_content")
+            cur_ver = int(row["version"])
+            if expected_version is not None and cur_ver != int(expected_version):
+                raise ConflictError(
+                    f"memory {mid} version mismatch: expected {expected_version}, actual {cur_ver}"
+                )
+            eff_title = str(title).strip() if title is not None else row["title"]
+            eff_content = str(content).strip() if content is not None else row["content"]
+            if not eff_title or not eff_content:
+                raise ValueError("memory title and content must be non-empty")
+            new_ver = cur_ver + 1
+            conn.execute(
+                """
+                UPDATE memory_items
+                SET title = ?, content = ?, verified_at = ?, version = ?, updated_at = ?,
+                    embedding_json = '', embedding_model = ''
+                WHERE id = ?
+                """,
+                (eff_title, eff_content, now, new_ver, now, mid),
+            )
+            updated = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            self._sync_memory_fts(conn, updated)
+            self._append_event(
+                conn,
+                actor,
+                "memory.updated",
+                "memory_item",
+                mid,
+                {"version": new_ver, "title": eff_title[:80]},
+            )
+            return self._row_to_memory(updated)
+
+    def set_memory_embedding(
+        self,
+        memory_id: str,
+        embedding: list[float],
+        *,
+        model: str = "",
+    ) -> None:
+        """Store a dense float embedding vector for a memory item."""
+        mid = str(memory_id or "").strip()
+        vec = [float(x) for x in embedding]
+        if not vec:
+            raise ValueError("embedding must be non-empty")
+        with self._tx() as conn:
+            row = conn.execute("SELECT id FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown memory_id: {mid}")
+            conn.execute(
+                "UPDATE memory_items SET embedding_json = ?, embedding_model = ? WHERE id = ?",
+                (_json_dumps(vec), str(model or "").strip()[:120], mid),
+            )
+
+    def list_stale_memories(
+        self,
+        *,
+        threshold: float = 0.35,
+        now_ts: float | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """List active ``pull_only`` memories whose decayed ``effective_confidence`` is below ``threshold``."""
+        from .memory_v2 import effective_confidence
+
+        items = self.list_memories(
+            load_policy="pull_only",
+            include_archived=False,
+            include_superseded=False,
+            limit=500,
+        )
+        stale: list[dict] = []
+        for m in items:
+            if m["kind"] == "rule":
+                continue
+            eff = effective_confidence(
+                float(m["confidence"]),
+                m.get("verified_at") or m.get("updated_at"),
+                verify_count=int(m.get("verify_count") or 1),
+                kind=m["kind"],
+                load_policy=m["load_policy"],
+                now_ts=now_ts,
+            )
+            if eff < float(threshold):
+                copy = dict(m)
+                copy["effective_confidence"] = eff
+                stale.append(copy)
+        stale.sort(key=lambda x: (x["effective_confidence"], x["updated_at"]))
+        return stale[: max(1, int(limit))]
+
     def search_memories(
         self,
         query: str,
@@ -2342,7 +2718,12 @@ class WagtailCoreStore:
         include_archived: bool = False,
         include_superseded: bool = False,
         limit: int = 10,
+        hybrid: bool = True,
+        query_embedding: list[float] | None = None,
+        now_ts: float | None = None,
     ) -> list[dict]:
+        from .memory_v2 import hybrid_rank_memories
+
         q = (query or "").strip()
         if not q:
             return self.list_memories(
@@ -2373,7 +2754,7 @@ class WagtailCoreStore:
                         clauses.append("m.load_policy != 'archived'")
                     if not include_superseded:
                         clauses.append("m.superseded_by IS NULL")
-                    args.append(int(limit))
+                    args.append(max(int(limit) * 3, 25))
                     rows = self._conn.execute(
                         f"""
                         SELECT m.*
@@ -2410,12 +2791,58 @@ class WagtailCoreStore:
                 if not include_superseded:
                     clauses.append("superseded_by IS NULL")
                 where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-                args.append(int(limit))
+                args.append(max(int(limit) * 3, 25))
                 rows = self._conn.execute(
                     f"SELECT * FROM memory_items {where} ORDER BY updated_at DESC LIMIT ?",
                     args,
                 ).fetchall()
-            return [self._row_to_memory(r) for r in rows]
+
+            fts_items = [self._row_to_memory(r) for r in rows]
+            if not hybrid:
+                return fts_items[: int(limit)]
+
+            # Pull bounded candidate pool for semantic (embedding / n-gram) hybrid fusion
+            pool_clauses: list[str] = []
+            pool_args: list = []
+            if scope:
+                pool_clauses.append("scope = ?")
+                pool_args.append(scope)
+            if scope_id:
+                pool_clauses.append("scope_id = ?")
+                pool_args.append(scope_id)
+            if kind:
+                pool_clauses.append("kind = ?")
+                pool_args.append(kind)
+            if not include_archived:
+                pool_clauses.append("load_policy != 'archived'")
+            if not include_superseded:
+                pool_clauses.append("superseded_by IS NULL")
+            pool_where = f"WHERE {' AND '.join(pool_clauses)}" if pool_clauses else ""
+            pool_args.append(400)
+            pool_rows = self._conn.execute(
+                f"SELECT * FROM memory_items {pool_where} ORDER BY updated_at DESC LIMIT ?",
+                pool_args,
+            ).fetchall()
+
+            cand_items: list[dict] = []
+            embeddings_by_id: dict[str, list[float]] = {}
+            for pr in pool_rows:
+                cand_items.append(self._row_to_memory(pr))
+                raw_emb = pr["embedding_json"] if "embedding_json" in pr.keys() else ""
+                if raw_emb:
+                    vec = _json_loads(raw_emb, None)
+                    if isinstance(vec, list) and vec:
+                        embeddings_by_id[pr["id"]] = vec
+
+            return hybrid_rank_memories(
+                q,
+                fts_items,
+                cand_items,
+                embeddings_by_id=embeddings_by_id,
+                query_embedding=query_embedding,
+                now_ts=now_ts,
+                limit=int(limit),
+            )
 
     # ------------------------------------------------------------------
     # Prompt loading & Light Metadata Index
@@ -2703,13 +3130,17 @@ class WagtailCoreStore:
             ]
             (sessions_dir / f"{s['session_id']}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+        from .memory_v2 import format_memory_anchor
+
         mem_lines = ["# Active Memories", ""]
         for m in memories:
             mem_lines.extend(
                 [
                     f"## {m['title']} (`{m['id']}`)",
+                    format_memory_anchor(m["id"], m["version"]),
                     "",
                     f"- Kind: `{m['kind']}` | Policy: `{m['load_policy']}` | Scope: `{m['scope']}` (`{m['scope_id'] or '-'}`)",
+                    f"- Confidence: `{m['confidence']:.2f}` (effective `{m.get('effective_confidence', m['confidence']):.2f}`, verified `{m.get('verify_count', 1)}x` @ `{m.get('verified_at', m['updated_at'])}`)",
                     f"- Tags: `{', '.join(m['tags']) or '-'}` | Source: `{m['source']}` | Updated: `{m['updated_at']}`",
                     "",
                     m["content"],
