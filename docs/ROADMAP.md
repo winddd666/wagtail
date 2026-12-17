@@ -91,14 +91,14 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 4. **LLM Schedule Alignment**:
    - Switched `QODER_OFFPEAK_PRESET` daytime slots from `MiniMax-M4` (`qoder-team/mmodel_latest`) to `DeepSeek-Flash` (`qoder-team/dfmodel`).
 
-### `v3.1.0` — Web Agent Execution & File Transfer Suite (Replacing LSM) + External MCP Hardening
+### `v3.1.0` — Web Agent Execution, File Transfer & Session Safety Net (Done)
 
 Enable web MCP clients (e.g., Gemini Custom Connected Apps / Task mode) to directly code, run long builds, and transfer files on local SSDs across enrolled machines, fully replacing `local-shell-mcp` and legacy `sshfs` mounts:
 
-1. **Native File Write / Patch & Paged Read**: Add `remote_write_file`, `remote_edit_file` (exact search/replace with diff preview), `remote_tree`, and `start_line`/`end_line` pagination for `remote_read_file` under `allowed_roots` + audit logging.
-2. **Resilient Execution (`persist_on_timeout` & Idempotency)**: Extend `remote_shell` with `persist_on_timeout=true` (promote >30s commands into tracked background jobs returning `job_id`, reusing `remote_job_status`/`remote_job_logs`/`cancel_remote_job`) and `idempotency_key` deduplication.
-3. **Cross-Machine File Transfer & Revocable Download Links**: Extend `worker_py`, Hub, and MCP with bounded, approval-gated file transfer primitives (`remote_transfer` streaming upload/download with SHA-256 verification, size caps, and `allowed_roots` enforcement beyond the 64 KB `read_file` limit) plus TTL-bounded revocable HTTPS download links (`link_create`), paired with async sync (Syncthing / Git / `rclone`) when offline or GPU hosts need eventual copies.
-4. **External MCP Security Hardening (from Issue #5 Group B)**: OAuth 2.1 fine-grained scopes (`read` / `write` / `exec` / `transfer`), DCR `/oauth/register` abuse protection, constant-time `ingest.token` & `channel_bridge.token` checks, and lightweight `secret_scan`.
+1. **Native File Write / Patch, Paged Read, Tree & Secret Scan (`PR #27`)**: Added `remote_write_file`, `remote_edit_file` (exact search/replace, multi-edit, optimistic `expected_sha256` lock, unified diff preview), `remote_tree`, `remote_secret_scan` (redacted preview only), and `start_line`/`end_line` pagination for `remote_read_file` under `allowed_roots` + strict security walls.
+2. **Resilient Execution (`PR #28`)**: Extended `remote_shell` / `shell_exec` with `persist_on_timeout=true` (promote long commands into tracked background jobs returning `job_id`, reusing `remote_job_status`/`remote_job_logs`/`cancel_remote_job`) and bounded LRU+TTL `idempotency_key` deduplication.
+3. **Cross-Machine File Transfer & Revocable Download Links (`PR #29`)**: Added chunked streaming `file_chunk_read`/`file_chunk_write` (256 KiB chunks, 50 MiB cap, streaming SHA-256 verification), `remote_transfer`, and `link_create`/`link_revoke` + `GET /dl/<token>` revocable HTTPS download links.
+4. **Web MCP Session Auto-Binding & Activity Safety Net (`PR #30`)**: Auto-binds `mcp_session_id -> logical_session_id`, logs secret-free summaries of mutating tools into `session_activities`, surfaces `recent_unfolded_activities` on `session_manage(resume)`, and folds them automatically on `plan_manage` checkpoints.
 
 ### `v3.2.0` — Autonomous Task Engine + Remaining Security Hardening
 
@@ -107,10 +107,10 @@ Approved Autonomous Engine specification: [docs/AUTONOMOUS-TASK-ENGINE.md](./AUT
 1. **PR-3.2A — Hot Runtime Config + Schedule & 0-LLM Poll Kernel**: SQLite `runtime_config` (`config_manage` with instant reload & 1-step rollback), `autonomous_tasks` / `autonomous_task_runs` with atomic leases & crash recovery, `schedule` (`once` / `cron` / `misfire` policies) + `poll` (built-in probes + `remote_cmd_probe`), creation-time Preflight `recipe_json`, code-enforced `granted_scopes`, `task_manage` tool, and Telegram `/tasks` control panel.
 2. **PR-3.2B — Unified `EventBus` & Trigger Engine**: Route `watcher.*`, `channel.*.attachment`, `worker.*`, and `webhook.*` events through 0-LLM filters, `dedup_key` idempotency, `cooldown_s`, and hourly circuit breakers.
 3. **PR-3.2C — `worker_agent` Headless CLI Delegation**: Let `WagtailBrain` delegate heavy multi-file engineering/research tasks to isolated `codexp` / `agyp` runs on primary dev hosts and auto-poll until completion.
-4. **Remaining Security Hardening**: SSRF egress guardrails, `script` watcher sandboxing, and Hub metadata/response size caps.
+4. **Security Hardening (Deferred from Issue #5 Group B)**: OAuth 2.1 fine-grained scopes, DCR `/oauth/register` abuse protection, constant-time `ingest.token` & `channel_bridge.token` checks, SSRF egress guardrails, `script` watcher sandboxing, and Hub metadata/response size caps.
 
-### `v3.3.0` — WeChat Multimodal Pipeline, Memory Kernel v2 & UX Polish (Phase 3 Closure)
+### `v3.3.0` — WeChat Channel Expansion, Qoder Multimodal & Memory Kernel v2 (Phase 3 Closure)
 
-1. **WeChat Claw Deep Integration & Multimodal Pipeline**: Build on top of the merged Phase 2 WeChat transport (`PR #12`) to add outbound file replies, VLM/OCR/ASR multimodal ingestion (shared with Telegram / Memos on `nju-beast` GPU), and automated inbox workflows.
+1. **WeChat Channel Expansion & Qoder Vision Multimodal**: Build on top of `PR #12` to expand WeChat commands (`/new`, `/sessions`, notifications/outbox), pass inbound images directly to Qoder native multimodal models (`qfmodel` / `dfmodel` / `qmodel_latest`, zero local VLM deployment needed), and connect inbound/outbound file workflows via `remote_transfer` & `link_create`.
 2. **Memory Kernel v2 & Cold Archival (Issue #10)**: Hybrid retrieval (FTS5 + embeddings), confidence decay, bidirectional Markdown sync, and `.jsonl.gz` cold transcript archival via `rclone copy`.
 3. **Polish & UX (Issue #8)**: Brief card typography, message tone/copy, and quick `/snooze` / `/defer` controls.
