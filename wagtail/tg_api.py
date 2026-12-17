@@ -128,6 +128,7 @@ DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "send", "description": "向绑定窗格直接发送一行指令或 prompt"},
     {"command": "key", "description": "向绑定窗格发送按键（Enter / Escape / C-c / BTab 等）"},
     {"command": "watch", "description": "查看后台 0-LLM 雷达规则"},
+    {"command": "tasks", "description": "查看自主任务面板与后台定时/轮询队列"},
     {"command": "brief", "description": "预览早报（支持 midday / evening）"},
     {"command": "drill", "description": "五机只读体检与运维会诊"},
     {"command": "sessions", "description": "查看活跃工作会话"},

@@ -14,6 +14,11 @@ from events import EventSink  # noqa: E402
 from scheduler import ToolScheduler  # noqa: E402
 from tool_registry import ToolRegistry  # noqa: E402
 
+from ..autonomous import (  # noqa: E402
+    AutonomousScheduler,
+    AutonomousTools,
+    filter_tools_by_granted_scopes,
+)
 from ..calendar_tools import configured_calendar_tools  # noqa: E402
 from ..core_state import WagtailCoreStore  # noqa: E402
 from ..core_tools import CoreStateTools  # noqa: E402
@@ -150,6 +155,34 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         return "\n".join(parts)
 
 
+    def make_autonomous_scheduler(
+        self,
+        *,
+        notify_fn=None,
+        http_fetch=None,
+        lease_owner: str | None = None,
+    ) -> AutonomousScheduler:
+        """Build an AutonomousScheduler wired to this WagtailBrain's core store, hub, and scoped turn()."""
+
+        def _brain_turn_fn(sid: str, prompt: str, scopes: list[str]) -> tuple[str, int, dict | None]:
+            reply = self.turn(
+                sid,
+                prompt,
+                tier="resident",
+                allow_calendar=True,
+                granted_scopes=scopes,
+            )
+            return reply.text, reply.model_calls, reply.pending_approval
+
+        return AutonomousScheduler(
+            self.core,
+            hub=self.hub,
+            brain_turn_fn=_brain_turn_fn,
+            notify_fn=notify_fn,
+            http_fetch=http_fetch,
+            lease_owner=lease_owner,
+        )
+
     def _build_registry(
         self,
         ctx: RequestContext,
@@ -157,6 +190,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         readonly_ops: bool = False,
         allow_calendar: bool = True,
         active_packs: set[str] | None = None,
+        granted_scopes: list[str] | None = None,
     ) -> tuple[ToolRegistry, MultiMachineTools, ExternalWorkerTools]:
         mm_tools = MultiMachineTools(
             self.hub,
@@ -174,18 +208,22 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
             sync_chat_fn=self.smart_chat_fn or self.chat_fn,
         )
         watch_tools = WatchTools(self.watcher)
+        auto_tools = AutonomousTools(self.core, actor="wagtail-brain")
         calendar_tools = configured_calendar_tools() if allow_calendar else []
         all_tools = [
             *mm_tools.tools(),
             *core_tools.tools(),
             *watch_tools.tools(),
+            *auto_tools.tools(),
             *worker_tools.tools(),
             *calendar_tools,
             *self.skills.tools(),
             *(self.memory.tools() if self.expose_legacy_memory_tools else ()),
             ctx.result_tool(),
         ]
-        if self.progressive_tools and active_packs is not None:
+        if granted_scopes is not None:
+            all_tools = filter_tools_by_granted_scopes(all_tools, granted_scopes)
+        elif self.progressive_tools and active_packs is not None:
             available_names = {t.name for t in all_tools}
             all_tools.append(make_tool_pack_loader_tool(active_packs, available_names))
         return ToolRegistry(all_tools), mm_tools, worker_tools
@@ -199,6 +237,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         readonly_ops: bool = False,
         allow_calendar: bool = True,
         max_calls_override: int | None = None,
+        granted_scopes: list[str] | None = None,
     ) -> BrainReply:
         eff_tier = tier
         eff_text = user_text
@@ -213,7 +252,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         self.sessions.append_raw_event(sid, "user", {"content": eff_text, "tier": eff_tier})
 
         ctx = RequestContext(self.tool_output_chars)
-        use_progressive = self.progressive_tools and not readonly_ops
+        use_progressive = self.progressive_tools and not readonly_ops and granted_scopes is None
         active_packs: set[str] = (
             route_initial_tool_packs(eff_text, bound_tmux=state.get("bound_tmux"))
             if use_progressive
@@ -224,6 +263,7 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
             readonly_ops=readonly_ops,
             allow_calendar=allow_calendar,
             active_packs=active_packs if use_progressive else None,
+            granted_scopes=granted_scopes,
         )
         all_schemas = registry.schemas()
         events = EventSink()
