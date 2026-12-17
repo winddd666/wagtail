@@ -301,6 +301,18 @@ class CoreStateTools:
                     blocking=True,
                 )
 
+            if act == "rebind":
+                if not session_id:
+                    raise ValueError("session_id is required when action='rebind'")
+                sess = self.store.rebind_session_project(
+                    session_id,
+                    project_slug or "",
+                    expected_version=expected_version,
+                    actor=self.actor,
+                )
+                self._maybe_export()
+                return {"ok": True, "session": sess}
+
             if act in ("pause", "close", "archive"):
                 if not session_id:
                     raise ValueError(f"session_id is required when action={act!r}")
@@ -321,7 +333,7 @@ class CoreStateTools:
                 return {"ok": True, "session": sess}
 
             raise ValueError(
-                f"unknown action {action!r}; expected one of list, create, resume, fork, expand, sync, pause, close, archive"
+                f"unknown action {action!r}; expected one of list, create, resume, fork, expand, sync, rebind, pause, close, archive"
             )
 
         return self._run_json(_op)
@@ -440,6 +452,39 @@ class CoreStateTools:
                 self._maybe_export()
                 return {"ok": True, "memory": mem}
 
+            if act == "verify":
+                if not memory_id:
+                    raise ValueError("memory_id is required when action='verify'")
+                mem = self.store.verify_memory(memory_id, actor=self.actor)
+                self._maybe_export()
+                return {"ok": True, "memory": mem}
+
+            if act == "project_health":
+                from datetime import datetime, timedelta, timezone
+
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                projects = self.store.list_projects()
+                by_status: dict[str, list[str]] = {}
+                for p in projects:
+                    by_status.setdefault(p["status"], []).append(p["slug"])
+                return {
+                    "ok": True,
+                    "projects_by_status": by_status,
+                    "archive_candidates": self.store.list_archive_candidate_projects(cutoff),
+                    "stale_memories": self.store.list_stale_memories(limit=limit or 20),
+                }
+
+            if act == "sync_markdown":
+                from .memory_v2 import sync_markdown_back
+
+                md_dir = self.export_dir or (self.store.state_dir / "markdown-view" if self.store.state_dir else None)
+                if md_dir is None:
+                    raise ValueError("no markdown export directory configured")
+                res = sync_markdown_back(self.store, md_dir, actor=self.actor)
+                if res.get("updated"):
+                    self._maybe_export()
+                return res
+
             if act == "upsert_project":
                 slug = project_slug or scope_id
                 if not slug:
@@ -459,7 +504,7 @@ class CoreStateTools:
                 return {"ok": True, "project": proj}
 
             raise ValueError(
-                f"unknown action {action!r}; expected one of search, list, remember, forget, upsert_project"
+                f"unknown action {action!r}; expected one of search, list, remember, forget, verify, project_health, sync_markdown, upsert_project"
             )
 
         return self._run_json(_op)
@@ -483,14 +528,15 @@ class CoreStateTools:
             Tool(
                 name="session_manage",
                 description=(
-                    "Manage Logical Sessions across clients (action: list, create, resume, fork, expand, sync, pause, close, archive). "
+                    "Manage Logical Sessions across clients (action: list, create, resume, fork, expand, sync, rebind, pause, close, archive). "
                     "'resume' loads Layer-1 standing consensus + Layer-2 recent context + Layer-3 collapsed episodes_toc "
                     "(with silent framing) and a 2s bounded live Hub probe. 'fork' clones an existing session's Layer-1/2 context "
-                    "into a new parallel session under the same project without overwriting the parent track. 'expand' retrieves full "
+                    "into a new parallel session under the same project without overwriting the parent track. 'rebind' fixes a session's "
+                    "project_slug (pass '' to unbind an ad-hoc/temporary session). 'expand' retrieves full "
                     "denoised dialogue of a collapsed historical chapter by episode_id or query. 'sync' pulls fresh agyp/codexp deltas from online dev hosts."
                 ),
                 parameters={
-                    "action": Parameter("Action: list, create, resume, fork, expand, sync, pause, close, archive.", required=True),
+                    "action": Parameter("Action: list, create, resume, fork, expand, sync, rebind, pause, close, archive.", required=True),
                     "session_id": Parameter("Logical session ID.", required=False),
                     "episode_id": Parameter("Historical episode ID for action='expand'.", required=False),
                     "project_slug": Parameter("Project slug (e.g. wagtail, qqbot).", required=False),
@@ -534,13 +580,13 @@ class CoreStateTools:
             Tool(
                 name="memory_manage",
                 description=(
-                    "Search, list, store, forget memories or upsert project metadata "
-                    "(action: search, list, remember, forget, upsert_project). "
+                    "Search, list, store, verify, forget memories, check project lifecycle health, sync Markdown edits, or upsert project metadata "
+                    "(action: search, list, remember, verify, forget, project_health, sync_markdown, upsert_project). "
                     "Facts/preferences/incidents/checkpoints default to pull_only. Modifying 'always' rules or "
                     "calling 'forget' requires user_explicit_confirm=True."
                 ),
                 parameters={
-                    "action": Parameter("Action: search, list, remember, forget, upsert_project.", required=True),
+                    "action": Parameter("Action: search, list, remember, verify, forget, project_health, sync_markdown, upsert_project.", required=True),
                     "query": Parameter("Search query for action='search'.", required=False),
                     "kind": Parameter("Memory kind: rule, preference, fact, incident, checkpoint.", required=False),
                     "scope": Parameter("Memory scope: global, project, session.", required=False),
@@ -556,7 +602,7 @@ class CoreStateTools:
                     "user_explicit_confirm": Parameter("Explicit user confirmation flag required for always-rules or forget.", kind="boolean", required=False),
                     "project_slug": Parameter("Project slug for action='upsert_project'.", required=False),
                     "project_name": Parameter("Project display name for action='upsert_project'.", required=False),
-                    "project_status": Parameter("Project status: active, paused, archived.", required=False),
+                    "project_status": Parameter("Project status: active, paused, dormant, archived.", required=False),
                     "summary_md": Parameter("Project summary_md (<= 1500 chars) for action='upsert_project'.", required=False),
                     "primary_machine": Parameter("Primary worker ID for action='upsert_project'.", required=False),
                     "repo_url": Parameter("Repo URL or path for action='upsert_project'.", required=False),
