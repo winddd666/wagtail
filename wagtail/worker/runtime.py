@@ -166,7 +166,62 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
                 return True, read_host_metrics(include_gpu=(self.tier == "tier2")), ""
 
             if ttype == "read_file":
-                return True, self._safe_read_file(params["path"], params.get("max_bytes", 16384)), ""
+                return (
+                    True,
+                    self._safe_read_file(
+                        params["path"],
+                        params.get("max_bytes", 16384),
+                        start_line=params.get("start_line"),
+                        end_line=params.get("end_line"),
+                    ),
+                    "",
+                )
+
+            if ttype == "write_file":
+                return (
+                    True,
+                    self._safe_write_file(
+                        params["path"],
+                        params["content"],
+                        overwrite=bool(params.get("overwrite", False)),
+                        append=bool(params.get("append", False)),
+                        create_dirs=bool(params.get("create_dirs", True)),
+                    ),
+                    "",
+                )
+
+            if ttype == "edit_file":
+                return (
+                    True,
+                    self._safe_edit_file(
+                        params["path"],
+                        params["edits"],
+                        replace_all=bool(params.get("replace_all", False)),
+                        expected_sha256=params.get("expected_sha256"),
+                    ),
+                    "",
+                )
+
+            if ttype == "tree_files":
+                return (
+                    True,
+                    self._safe_tree_files(
+                        params.get("path", "."),
+                        params.get("max_depth", 3),
+                        params.get("max_entries", 200),
+                    ),
+                    "",
+                )
+
+            if ttype == "secret_scan":
+                return (
+                    True,
+                    self._safe_secret_scan(
+                        params.get("path", "."),
+                        params.get("max_results", 50),
+                    ),
+                    "",
+                )
 
             if ttype == "list_files":
                 return (
@@ -358,11 +413,13 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
     def register(self) -> None:
         caps = ["host_metrics", "job_status", "job_logs", "job_inspect"]
         if self.allowed_roots:
-            caps.extend(["read_file", "list_files", "grep_files"])
+            caps.extend(["read_file", "list_files", "tree_files", "grep_files", "secret_scan"])
         if self.policy_mode != "observe_only":
             caps.extend(["job_start", "job_cancel"])
         if self.policy_mode == "sandbox_exec":
             caps.extend(["shell_exec", "transcript_scan"])
+            if self.allowed_roots:
+                caps.extend(["write_file", "edit_file"])
             if self.enable_tmux and shutil.which("tmux"):
                 caps.extend([
                     "tmux_list",

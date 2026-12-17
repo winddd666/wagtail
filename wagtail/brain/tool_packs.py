@@ -35,8 +35,12 @@ TOOL_PACKS: dict[str, frozenset[str]] = {
     "cluster": frozenset({
         "host_metrics",
         "remote_read_file",
+        "remote_write_file",
+        "remote_edit_file",
         "remote_list_files",
+        "remote_tree",
         "remote_grep",
+        "remote_secret_scan",
         "remote_job_status",
         "remote_job_logs",
         "remote_job_inspect",
