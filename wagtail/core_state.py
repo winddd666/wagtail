@@ -861,8 +861,8 @@ class WagtailCoreStore:
         cutoff = float(now_ts) - max(1.0, float(ttl_s))
         with self._tx() as conn:
             conn.execute(
-                "DELETE FROM autonomous_event_dedup WHERE seen_at < ?",
-                (cutoff,),
+                "DELETE FROM autonomous_event_dedup WHERE task_id = ? AND seen_at < ?",
+                (tid, cutoff),
             )
             cur = conn.execute(
                 """
@@ -870,6 +870,22 @@ class WagtailCoreStore:
                 VALUES (?, ?, ?)
                 """,
                 (tid, dkey, float(now_ts)),
+            )
+            return cur.rowcount == 1
+
+    def release_autonomous_task_lease(self, task_id: str, *, lease_owner: str) -> bool:
+        """Conditionally release a running lease back to active without clobbering user pause/cancel."""
+        tid = (task_id or "").strip()
+        if not tid:
+            return False
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE autonomous_tasks
+                SET status = 'active', lease_owner = '', lease_until = NULL, updated_at = ?
+                WHERE task_id = ? AND status = 'running' AND lease_owner = ?
+                """,
+                (utc_now(), tid, lease_owner),
             )
             return cur.rowcount == 1
 

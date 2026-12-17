@@ -167,6 +167,58 @@ class TriggerDispatchProtectionTests(unittest.TestCase):
         bus.publish(event_from_webhook("other", {}))
         self.assertEqual(seen, ["nju-beast"])
 
+    def test_real_watcher_row_rule_kind_and_fields(self):
+        # Regression (P1-1): real watch_events row has no 'kind' field; rule_kind resolves topic
+        real_row = {
+            "id": "wev-99",
+            "rule_id": "gh-wagtail-prs",
+            "dedup_key": "pr:32:abc",
+            "priority": "urgent",
+            "title": "PR #32 opened",
+            "summary": "EventBus PR",
+            "url": "https://github.com/winddd666/wagtail/pull/32",
+            "payload": {"repo": "winddd666/wagtail"},
+            "delivery_status": "pending_immediate",
+        }
+        ev = event_from_watcher(real_row, rule_kind="github_pr", now_ts=2000.0)
+        self.assertEqual(ev["topic"], "watcher.github_pr")
+        self.assertEqual(ev["dedup_key"], "pr:32:abc")
+        self.assertEqual(ev["payload"]["priority"], "urgent")
+        self.assertEqual(ev["payload"]["summary"], "EventBus PR")
+
+    def test_dedup_ttl_isolation_across_tasks(self):
+        # Regression (P1-2): short-TTL task A must not purge long-TTL task B's dedup records
+        self.assertTrue(self.store.record_event_dedup("task-long", "k-shared", 1000.0, ttl_s=86400.0))
+        self.assertTrue(self.store.record_event_dedup("task-short", "k-other", 1100.0, ttl_s=10.0))
+        # task-long's record from t=1000 must still be present at t=1100
+        self.assertFalse(self.store.record_event_dedup("task-long", "k-shared", 1100.0, ttl_s=86400.0))
+
+    def test_invalid_regex_and_failing_subscriber_isolation(self):
+        # Regression (P1-3 & P2): bad regex in one trigger and failing subscriber must not block other triggers
+        notified: list[str] = []
+        sched = AutonomousScheduler(self.store, notify_fn=lambda ch, txt, prio: notified.append(txt))
+        bus = EventBus(scheduler=sched)
+        bus.subscribe("webhook.*", lambda ev: (_ for _ in ()).throw(RuntimeError("boom")))
+
+        self.store.create_autonomous_task(
+            title="坏正则触发器",
+            kind="trigger",
+            executor="direct_nudge",
+            goal_prompt="should not match",
+            trigger_spec={"topic": "webhook.ci", "where": {"msg": {"regex": "[unclosed"}}},
+        )
+        self.store.create_autonomous_task(
+            title="正常触发器",
+            kind="trigger",
+            executor="direct_nudge",
+            goal_prompt="good trigger fired",
+            trigger_spec={"topic": "webhook.ci", "where": {"msg": {"contains": "build"}}},
+        )
+        res = bus.publish(event_from_webhook("ci", {"msg": "build failed"}, dedup_key="ci-1", now_ts=3000.0), now_ts=3000.0)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["outcome"], "succeeded")
+        self.assertEqual(notified, ["good trigger fired"])
+
 
 if __name__ == "__main__":
     unittest.main()

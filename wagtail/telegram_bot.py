@@ -1095,10 +1095,15 @@ class WagtailTelegramBot:
 
         # Publish newly captured watcher events to unified EventBus for kind="trigger" tasks
         trigger_dispatched = 0
+        rule_kind_cache: dict[str, str | None] = {}
         for ev in [*(res.get("immediate") or []), *(res.get("queued") or [])]:
             try:
+                rid = str(ev.get("rule_id") or "").strip()
+                if rid and rid not in rule_kind_cache:
+                    rule_obj = watcher.store.get_rule(rid)
+                    rule_kind_cache[rid] = str(rule_obj.get("kind") or "").strip() if isinstance(rule_obj, dict) else None
                 trig_res = self.event_bus.publish(
-                    event_from_watcher(ev, now_ts=eff_now_ts),
+                    event_from_watcher(ev, rule_kind=rule_kind_cache.get(rid), now_ts=eff_now_ts),
                     now_ts=eff_now_ts,
                 )
                 trigger_dispatched += sum(1 for r in trig_res if r.get("outcome") in ("succeeded", "failed"))

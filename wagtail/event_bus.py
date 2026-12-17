@@ -71,26 +71,42 @@ def make_event(
     }
 
 
-def event_from_watcher(ev: dict, *, now_ts: float | None = None) -> dict:
+def event_from_watcher(
+    ev: dict,
+    *,
+    rule_kind: str | None = None,
+    now_ts: float | None = None,
+) -> dict:
     """Adapt a UnifiedWatcher event row into a ``watcher.<kind>`` EventBus envelope."""
-    kind = str(ev.get("kind") or ev.get("rule_kind") or "generic").strip().lower()
+    payload = dict(ev.get("payload") or {}) if isinstance(ev.get("payload"), dict) else {}
+    kind = str(
+        rule_kind
+        or ev.get("kind")
+        or ev.get("rule_kind")
+        or payload.get("kind")
+        or "generic"
+    ).strip().lower()
     eid = str(ev.get("id") or ev.get("event_id") or "").strip()
     rule_id = str(ev.get("rule_id") or "").strip()
-    payload = dict(ev.get("payload") or {}) if isinstance(ev.get("payload"), dict) else {}
+    ev_dedup = str(ev.get("dedup_key") or "").strip()
     merged = {
         **payload,
         "watcher_event_id": eid,
         "rule_id": rule_id,
+        "kind": kind,
+        "priority": ev.get("priority") or payload.get("priority") or "",
         "title": ev.get("title") or payload.get("title") or "",
+        "summary": ev.get("summary") or payload.get("summary") or "",
         "url": ev.get("url") or payload.get("url") or "",
-        "score": ev.get("score"),
-        "urgency": ev.get("urgency") or "",
+        "delivery_status": ev.get("delivery_status") or "",
     }
+    if ev.get("score") is not None and "score" not in merged:
+        merged["score"] = ev.get("score")
     return make_event(
         topic=f"watcher.{kind}",
         source=f"watcher:{rule_id or kind}",
         payload=merged,
-        dedup_key=eid or None,
+        dedup_key=ev_dedup or eid or None,
         ts=now_ts,
     )
 
@@ -196,7 +212,10 @@ def _eval_predicate(found: bool, actual: Any, expected: Any) -> bool:
                 if str(target) not in str(actual or ""):
                     return False
             elif op == "regex":
-                if not re.search(str(target), str(actual or "")):
+                try:
+                    if not re.search(str(target), str(actual or "")):
+                        return False
+                except re.error:
                     return False
             elif op in ("gte", "lte", "gt", "lt"):
                 try:
@@ -282,7 +301,10 @@ class EventBus:
         topic = str(event.get("topic") or "").strip()
         for pat, fn in list(self._subscribers):
             if _topic_matches(topic, pat):
-                fn(event)
+                try:
+                    fn(event)
+                except Exception:
+                    pass
         if self.scheduler is not None and hasattr(self.scheduler, "dispatch_event"):
             return self.scheduler.dispatch_event(event, now_ts=now_ts)
         return []

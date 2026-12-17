@@ -758,12 +758,12 @@ class AutonomousScheduler:
         for task in candidates:
             tid = task["task_id"]
             tspec = task["trigger_spec"] or {}
-            matched, reason = match_filter_spec(event, tspec)
-            if not matched:
-                continue
-
             claimed = None
             try:
+                matched, reason = match_filter_spec(event, tspec)
+                if not matched:
+                    continue
+
                 # 1. TTL check
                 if task["expires_at"] is not None and ts >= float(task["expires_at"]):
                     self.store.update_autonomous_task(tid, status="expired", lease_owner="", lease_until=None)
@@ -811,7 +811,7 @@ class AutonomousScheduler:
                 raw_dedup_ttl = tspec.get("dedup_ttl_s")
                 dedup_ttl = float(DEFAULT_TRIGGER_DEDUP_TTL_S if raw_dedup_ttl is None else raw_dedup_ttl)
                 if dedup_key and not self.store.record_event_dedup(tid, dedup_key, ts, ttl_s=dedup_ttl):
-                    self.store.update_autonomous_task(tid, status="active", lease_owner="", lease_until=None)
+                    self.store.release_autonomous_task_lease(tid, lease_owner=self.lease_owner)
                     results.append({"task_id": tid, "outcome": "dedup_skipped"})
                     continue
 
