@@ -1,14 +1,20 @@
 """Safe file reading, directory listing, ripgrep search, and sandboxed shell execution mixin."""
 from __future__ import annotations
 
+import collections
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 from ..protocol import MAX_LOG_READ_BYTES
+from ..ring_buffer import RingBuffer
+
+_IDEMPOTENCY_CACHE_MAX = 256
+_IDEMPOTENCY_TTL_S = 3600.0
 
 _BLOCKED_BASENAMES = frozenset({
     ".env",
@@ -323,13 +329,7 @@ class FsShellWorkerMixin:
             "engine": "python",
         }
 
-    def _safe_shell_exec(
-        self,
-        command: str,
-        cwd: str | None,
-        timeout_s: int,
-        max_bytes: int,
-    ) -> dict:
+    def _validate_shell_exec(self, command: str, cwd: str | None) -> tuple[list[str], pathlib.Path]:
         if self.policy_mode != "sandbox_exec":
             raise PermissionError("policy_denied: shell_exec requires sandbox_exec policy_mode")
         for pat in _DANGEROUS_SHELL_RES:
@@ -351,39 +351,189 @@ class FsShellWorkerMixin:
 
         bash_bin = shutil.which("bash") or "/bin/bash"
         argv = [bash_bin, "-lc", command] if pathlib.Path(bash_bin).exists() else ["/bin/sh", "-c", command]
-        t0 = time.monotonic()
-        timed_out = False
-        try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(run_cwd),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=float(timeout_s),
-                check=False,
-            )
-            exit_code = int(proc.returncode)
-            out_b = proc.stdout or b""
-            err_b = proc.stderr or b""
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = -1
-            out_b = exc.stdout or b""
-            err_b = exc.stderr or b""
+        return argv, run_cwd
 
-        dur_ms = round((time.monotonic() - t0) * 1000)
-        limit = min(int(max_bytes), MAX_LOG_READ_BYTES)
-        truncated = (len(out_b) + len(err_b)) > limit
-        out_slice = out_b[:limit]
-        rem = max(0, limit - len(out_slice))
-        err_slice = err_b[:rem]
-        return {
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "stdout": out_slice.decode("utf-8", errors="replace"),
-            "stderr": err_slice.decode("utf-8", errors="replace"),
-            "truncated": truncated,
-            "cwd": str(run_cwd),
-            "duration_ms": dur_ms,
-        }
+    def _run_persisted_shell_exec(
+        self,
+        command: str,
+        argv: list[str],
+        run_cwd: pathlib.Path,
+        timeout_s: int,
+        max_bytes: int,
+    ) -> dict:
+        t0 = time.monotonic()
+        label_cmd = " ".join(command.split())[:48]
+        label = f"shell:{label_cmd}" if label_cmd else "shell"
+        with self._job_lock:
+            job_id = self.jobs.start(argv, label=label, cwd=run_cwd)
+            self._rings[job_id] = RingBuffer(self.ring_bytes)
+            self._file_pos[job_id] = 0
+
+        deadline = t0 + float(timeout_s)
+        while True:
+            with self._job_lock:
+                self.jobs.poll()
+                rec = self.jobs.records[job_id]
+                status = rec["status"]
+                if status != "running":
+                    ring = self._sync_ring_locked(job_id)
+                    snap = self.jobs.snapshot(job_id)
+                    limit = min(int(max_bytes), MAX_LOG_READ_BYTES)
+                    log_data = ring.read_from(0, limit)
+                    dur_ms = round((time.monotonic() - t0) * 1000)
+                    truncated = bool(log_data.get("dropped_bytes", 0)) or (
+                        log_data.get("next_offset", 0) < log_data.get("total_bytes", 0)
+                    )
+                    return {
+                        "exit_code": snap.get("exit_code"),
+                        "timed_out": False,
+                        "persisted": False,
+                        "job_id": job_id,
+                        "status": status,
+                        "stdout": log_data.get("chunk", ""),
+                        "stderr": "",
+                        "truncated": truncated,
+                        "cwd": str(run_cwd),
+                        "duration_ms": dur_ms,
+                    }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
+        with self._job_lock:
+            self.jobs.poll()
+            rec = self.jobs.records[job_id]
+            status = rec["status"]
+            ring = self._sync_ring_locked(job_id)
+            snap = self.jobs.snapshot(job_id)
+            limit = min(int(max_bytes), MAX_LOG_READ_BYTES)
+            log_data = ring.read_from(0, limit)
+            dur_ms = round((time.monotonic() - t0) * 1000)
+            truncated = bool(log_data.get("dropped_bytes", 0)) or (
+                log_data.get("next_offset", 0) < log_data.get("total_bytes", 0)
+            )
+            still_running = status == "running"
+            return {
+                "exit_code": None if still_running else snap.get("exit_code"),
+                "timed_out": still_running,
+                "persisted": still_running,
+                "job_id": job_id,
+                "status": status,
+                "stdout": log_data.get("chunk", ""),
+                "stderr": "",
+                "truncated": truncated,
+                "cwd": str(run_cwd),
+                "duration_ms": dur_ms,
+            }
+
+    def _safe_shell_exec(
+        self,
+        command: str,
+        cwd: str | None,
+        timeout_s: int,
+        max_bytes: int,
+        *,
+        persist_on_timeout: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict:
+        argv, run_cwd = self._validate_shell_exec(command, cwd)
+
+        clean_key = (idempotency_key or "").strip() or None
+        idem_lock = getattr(self, "_idem_lock", None)
+        if idem_lock is None:
+            idem_lock = threading.Lock()
+            self._idem_lock = idem_lock
+            self._idem_inflight: dict[str, threading.Event] = {}
+            self._idem_cache: collections.OrderedDict[str, tuple[float, dict]] = collections.OrderedDict()
+
+        owner_event: threading.Event | None = None
+        if clean_key is not None:
+            while True:
+                now = time.monotonic()
+                wait_ev: threading.Event | None = None
+                with idem_lock:
+                    # Prune expired entries
+                    while self._idem_cache:
+                        oldest_k, (ts, _) = next(iter(self._idem_cache.items()))
+                        if now - ts > _IDEMPOTENCY_TTL_S:
+                            self._idem_cache.pop(oldest_k, None)
+                        else:
+                            break
+                    hit = self._idem_cache.get(clean_key)
+                    if hit is not None:
+                        _, cached_res = hit
+                        self._idem_cache.move_to_end(clean_key)
+                        out = dict(cached_res)
+                        out["deduplicated"] = True
+                        jid = out.get("job_id")
+                        if out.get("persisted") and jid and hasattr(self, "_job_lock"):
+                            with self._job_lock:
+                                self.jobs.poll()
+                                if jid in self.jobs.records:
+                                    snap = self.jobs.snapshot(jid)
+                                    out["status"] = snap.get("status")
+                                    if snap.get("status") != "running":
+                                        out["exit_code"] = snap.get("exit_code")
+                        return out
+                    wait_ev = self._idem_inflight.get(clean_key)
+                    if wait_ev is None:
+                        owner_event = threading.Event()
+                        self._idem_inflight[clean_key] = owner_event
+                        break
+                wait_ev.wait(timeout=float(timeout_s) + 5.0)
+
+        try:
+            if persist_on_timeout:
+                result = self._run_persisted_shell_exec(command, argv, run_cwd, timeout_s, max_bytes)
+            else:
+                t0 = time.monotonic()
+                timed_out = False
+                try:
+                    proc = subprocess.run(
+                        argv,
+                        cwd=str(run_cwd),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=float(timeout_s),
+                        check=False,
+                    )
+                    exit_code = int(proc.returncode)
+                    out_b = proc.stdout or b""
+                    err_b = proc.stderr or b""
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    exit_code = -1
+                    out_b = exc.stdout or b""
+                    err_b = exc.stderr or b""
+
+                dur_ms = round((time.monotonic() - t0) * 1000)
+                limit = min(int(max_bytes), MAX_LOG_READ_BYTES)
+                truncated = (len(out_b) + len(err_b)) > limit
+                out_slice = out_b[:limit]
+                rem = max(0, limit - len(out_slice))
+                err_slice = err_b[:rem]
+                result = {
+                    "exit_code": exit_code,
+                    "timed_out": timed_out,
+                    "persisted": False,
+                    "stdout": out_slice.decode("utf-8", errors="replace"),
+                    "stderr": err_slice.decode("utf-8", errors="replace"),
+                    "truncated": truncated,
+                    "cwd": str(run_cwd),
+                    "duration_ms": dur_ms,
+                }
+
+            if clean_key is not None:
+                with idem_lock:
+                    self._idem_cache[clean_key] = (time.monotonic(), dict(result))
+                    self._idem_cache.move_to_end(clean_key)
+                    while len(self._idem_cache) > _IDEMPOTENCY_CACHE_MAX:
+                        self._idem_cache.popitem(last=False)
+            return result
+        finally:
+            if clean_key is not None and owner_event is not None:
+                with idem_lock:
+                    self._idem_inflight.pop(clean_key, None)
+                    owner_event.set()
 

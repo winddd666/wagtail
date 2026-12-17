@@ -308,6 +308,8 @@ class MultiMachineTools:
         cwd: str | None = None,
         timeout_s: int = 15,
         max_bytes: int = 32768,
+        persist_on_timeout: bool = False,
+        idempotency_key: str | None = None,
     ) -> str:
         clean_cmd = (command or "").strip()
         if not clean_cmd:
@@ -316,9 +318,12 @@ class MultiMachineTools:
             "command": command,
             "timeout_s": max(1, min(30, int(timeout_s))),
             "max_bytes": max(1, min(65536, int(max_bytes))),
+            "persist_on_timeout": bool(persist_on_timeout),
         }
         if cwd and cwd.strip():
             params["cwd"] = cwd.strip()
+        if idempotency_key and idempotency_key.strip():
+            params["idempotency_key"] = idempotency_key.strip()
         try:
             res = self.hub.run_approved_task(
                 worker_id,
@@ -744,13 +749,15 @@ class MultiMachineTools:
                 ),
                 Tool(
                     "remote_shell",
-                    "在策略为 sandbox_exec 的机器（如 nju-beast WSL、laptop-arch）上直接执行短 shell 命令查看进程/端口/服务/tmux/Git/脚本并同步返回 stdout/stderr；小型 VPS 会遵循策略拒绝。",
+                    "在策略为 sandbox_exec 的机器（如 nju-beast WSL、laptop-arch）上直接执行 shell 命令并同步返回 stdout/stderr；支持 persist_on_timeout=true（超时不杀进程，自动转为后台 tracked job 返回 job_id，配合 remote_job_status/remote_job_logs/cancel_remote_job 追进度）与 idempotency_key 防重试重复执行；小型 VPS 会遵循策略拒绝。",
                     {
                         "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
                         "command": Parameter("要执行的 shell 命令。"),
                         "cwd": Parameter("可选工作目录。", required=False),
                         "timeout_s": Parameter("超时秒数（1..30，默认 15）。", "integer", required=False),
                         "max_bytes": Parameter("返回输出最大字节数（1..65536，默认 32768）。", "integer", required=False),
+                        "persist_on_timeout": Parameter("超时后是否保留进程并转为后台 job 返回 job_id（默认 false）。", "boolean", required=False),
+                        "idempotency_key": Parameter("可选幂等键（1..128 字符，[A-Za-z0-9_.:-]），重试相同键直接返回原结果或原 job_id，避免重复执行。", required=False),
                     },
                     self._remote_shell,
                     concurrency="exclusive",
