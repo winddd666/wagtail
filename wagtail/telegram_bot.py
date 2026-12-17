@@ -24,6 +24,7 @@ import uuid
 
 from .autonomous import format_tasks_panel
 from .brain import WagtailBrain
+from .event_bus import EventBus, event_from_watcher
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
 from .protocol import TMUX_INTERRUPT_KEYS, TMUX_TARGET_RE, load_token_file
@@ -79,6 +80,7 @@ class WagtailTelegramBot:
         self.autonomous_scheduler = self.brain.make_autonomous_scheduler(
             notify_fn=self._deliver_autonomous_notification,
         )
+        self.event_bus = EventBus(scheduler=self.autonomous_scheduler)
 
     def _deliver_autonomous_notification(
         self,
@@ -1091,6 +1093,18 @@ class WagtailTelegramBot:
                     _bg_session_sync()
                 session_sync_dispatched = True
 
+        # Publish newly captured watcher events to unified EventBus for kind="trigger" tasks
+        trigger_dispatched = 0
+        for ev in [*(res.get("immediate") or []), *(res.get("queued") or [])]:
+            try:
+                trig_res = self.event_bus.publish(
+                    event_from_watcher(ev, now_ts=eff_now_ts),
+                    now_ts=eff_now_ts,
+                )
+                trigger_dispatched += sum(1 for r in trig_res if r.get("outcome") in ("succeeded", "failed"))
+            except Exception as exc:
+                print(f"[telegram_bot] event_bus publish error: {exc}", file=sys.stderr, flush=True)
+
         auto_results: list[dict] = []
         try:
             auto_results = self.autonomous_scheduler.tick(now_ts=now_ts)
@@ -1102,6 +1116,7 @@ class WagtailTelegramBot:
             "sent_immediate": sent_immediate,
             "ops_dispatched_async": ops_dispatched_async,
             "auto_dispatched": len(auto_dispatched),
+            "trigger_dispatched": trigger_dispatched,
             "autonomous_tasks": len(auto_results),
             "session_sync_dispatched": session_sync_dispatched,
             "sent_brief": "morning" in sent_slots,

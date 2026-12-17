@@ -833,6 +833,78 @@ class WagtailCoreStore:
             ).fetchone()
         return int(row["cnt"] if row else 0)
 
+    def count_recent_task_runs(self, task_id: str, since_iso: str) -> int:
+        """Count executed runs for a task since an ISO-8601 UTC timestamp (for rate-limit circuit breaker)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM autonomous_task_runs
+                WHERE task_id = ? AND started_at >= ? AND status IN ('succeeded', 'failed')
+                """,
+                ((task_id or "").strip(), (since_iso or "").strip()),
+            ).fetchone()
+        return int(row["cnt"] if row else 0)
+
+    def record_event_dedup(
+        self,
+        task_id: str,
+        dedup_key: str,
+        now_ts: float,
+        *,
+        ttl_s: float = 86400.0,
+    ) -> bool:
+        """Atomically record `(task_id, dedup_key)` if unseen or expired. Returns True if newly accepted."""
+        tid = (task_id or "").strip()
+        dkey = (dedup_key or "").strip()[:160]
+        if not tid or not dkey:
+            return True
+        cutoff = float(now_ts) - max(1.0, float(ttl_s))
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM autonomous_event_dedup WHERE seen_at < ?",
+                (cutoff,),
+            )
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO autonomous_event_dedup(task_id, dedup_key, seen_at)
+                VALUES (?, ?, ?)
+                """,
+                (tid, dkey, float(now_ts)),
+            )
+            return cur.rowcount == 1
+
+    def claim_trigger_autonomous_task(
+        self,
+        task_id: str,
+        now_ts: float,
+        *,
+        lease_owner: str,
+        lease_s: float = 120.0,
+    ) -> dict | None:
+        """Atomically claim a specific active `trigger` task if not in cooldown."""
+        tid = (task_id or "").strip()
+        if not tid:
+            return None
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE autonomous_tasks
+                SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+                WHERE task_id = ?
+                  AND kind = 'trigger'
+                  AND status = 'active'
+                  AND (cooldown_until IS NULL OR cooldown_until <= ?)
+                """,
+                (lease_owner, float(now_ts) + float(lease_s), utc_now(), tid, float(now_ts)),
+            )
+            if cur.rowcount != 1:
+                return None
+            claimed = conn.execute(
+                "SELECT * FROM autonomous_tasks WHERE task_id = ?",
+                (tid,),
+            ).fetchone()
+        return self._row_to_auto_task(claimed) if claimed is not None else None
+
     @contextmanager
     def _tx(self):
         with self._lock:
@@ -997,6 +1069,16 @@ class WagtailCoreStore:
 
                 CREATE INDEX IF NOT EXISTS idx_auto_runs_task
                     ON autonomous_task_runs(task_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS autonomous_event_dedup (
+                    task_id     TEXT NOT NULL,
+                    dedup_key   TEXT NOT NULL,
+                    seen_at     REAL NOT NULL,
+                    PRIMARY KEY (task_id, dedup_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auto_dedup_seen
+                    ON autonomous_event_dedup(seen_at);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                     id UNINDEXED,

@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from tool_registry import Parameter, Tool
 
 from .core_state import WagtailCoreStore, utc_now
+from .event_bus import match_filter_spec
 
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_MISFIRE_GRACE_S = 3600
@@ -33,6 +34,8 @@ DEFAULT_POLL_TTL_S = 24 * 3600
 MAX_POLL_TTL_S = 7 * 24 * 3600
 DEFAULT_MAX_PROBE_ERRORS = 5
 DEFAULT_DAILY_BRAIN_BUDGET = 30
+DEFAULT_MAX_FIRES_PER_HOUR = 6
+DEFAULT_TRIGGER_DEDUP_TTL_S = 86400.0
 MAX_BACKOFF_S = 900
 
 _DOW_MAP = {
@@ -745,6 +748,128 @@ class AutonomousScheduler:
         )
         return {"task_id": tid, "outcome": run_status, "next_status": new_status}
 
+    def dispatch_event(self, event: dict, *, now_ts: float | None = None) -> list[dict]:
+        """Match an EventBus envelope against active ``kind='trigger'`` tasks (0-LLM filter + dedup/cooldown/rate-limit)."""
+        ts = time.time() if now_ts is None else float(now_ts)
+        results: list[dict] = []
+        candidates = self.store.list_autonomous_tasks(status="active", kind="trigger", limit=200)
+        one_hour_ago_iso = datetime.fromtimestamp(ts - 3600.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for task in candidates:
+            tid = task["task_id"]
+            tspec = task["trigger_spec"] or {}
+            matched, reason = match_filter_spec(event, tspec)
+            if not matched:
+                continue
+
+            claimed = None
+            try:
+                # 1. TTL check
+                if task["expires_at"] is not None and ts >= float(task["expires_at"]):
+                    self.store.update_autonomous_task(tid, status="expired", lease_owner="", lease_until=None)
+                    results.append({"task_id": tid, "outcome": "expired"})
+                    continue
+
+                # 2. Cooldown check
+                if task["cooldown_until"] is not None and ts < float(task["cooldown_until"]):
+                    results.append({"task_id": tid, "outcome": "cooldown_skipped"})
+                    continue
+
+                # 3. Rate-limit circuit breaker (max_fires_per_hour)
+                raw_mph = tspec.get("max_fires_per_hour")
+                max_per_hour = max(1, int(DEFAULT_MAX_FIRES_PER_HOUR if raw_mph is None else raw_mph))
+                recent_cnt = self.store.count_recent_task_runs(tid, one_hour_ago_iso)
+                if recent_cnt >= max_per_hour:
+                    self.store.update_autonomous_task(
+                        tid,
+                        status="paused",
+                        lease_owner="",
+                        lease_until=None,
+                        last_result_md=f"速率熔断：过去 1 小时已触发 {recent_cnt}/{max_per_hour} 次，已自动暂停",
+                    )
+                    self._notify(
+                        task["notify_channel"],
+                        f"⚠️ 触发器速率熔断已暂停 [{task['title']}]（{recent_cnt}/{max_per_hour} 次/小时）",
+                        "urgent",
+                    )
+                    results.append({"task_id": tid, "outcome": "rate_limited_paused"})
+                    continue
+
+                # 4. Atomic lease claim BEFORE consuming dedup_key so failed claims never drop events
+                claimed = self.store.claim_trigger_autonomous_task(
+                    tid,
+                    ts,
+                    lease_owner=self.lease_owner,
+                    lease_s=self.lease_s,
+                )
+                if claimed is None:
+                    results.append({"task_id": tid, "outcome": "claim_skipped"})
+                    continue
+
+                # 5. Idempotent dedup check (release lease back to active if duplicate)
+                dedup_key = str(event.get("dedup_key") or event.get("event_id") or "").strip()
+                raw_dedup_ttl = tspec.get("dedup_ttl_s")
+                dedup_ttl = float(DEFAULT_TRIGGER_DEDUP_TTL_S if raw_dedup_ttl is None else raw_dedup_ttl)
+                if dedup_key and not self.store.record_event_dedup(tid, dedup_key, ts, ttl_s=dedup_ttl):
+                    self.store.update_autonomous_task(tid, status="active", lease_owner="", lease_until=None)
+                    results.append({"task_id": tid, "outcome": "dedup_skipped"})
+                    continue
+
+                started = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                try:
+                    out_md, calls, err = self._dispatch_executor(claimed, reason, event)
+                except Exception as exc:
+                    out_md, calls, err = "", 0, f"{type(exc).__name__}: {exc}"
+
+                run_status = "failed" if err else "succeeded"
+                self.store.record_autonomous_task_run(
+                    task_id=tid,
+                    trigger_reason=reason,
+                    status=run_status,
+                    input_snapshot=event,
+                    model_calls=calls,
+                    output_md=out_md,
+                    error_text=err,
+                    started_at=started,
+                    finished_at=utc_now(),
+                )
+                new_fires = int(claimed["fire_count"]) + (0 if err else 1)
+                reached_max = int(claimed["max_fires"]) > 0 and new_fires >= int(claimed["max_fires"])
+                new_status = "completed" if reached_max else "active"
+                raw_cd = tspec.get("cooldown_s")
+                cooldown_s = max(0.0, float(0.0 if raw_cd is None else raw_cd))
+                next_cooldown = (ts + cooldown_s) if (cooldown_s > 0 and new_status == "active") else None
+                self.store.update_autonomous_task(
+                    tid,
+                    status=new_status,
+                    cooldown_until=next_cooldown,
+                    fire_count=new_fires,
+                    error_streak=int(claimed["error_streak"]) + 1 if err else 0,
+                    last_result_md=err or out_md,
+                    lease_owner="",
+                    lease_until=None,
+                )
+                results.append({"task_id": tid, "outcome": run_status, "next_status": new_status})
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                if claimed is not None:
+                    self.store.record_autonomous_task_run(
+                        task_id=tid,
+                        trigger_reason="trigger_error",
+                        status="failed",
+                        error_text=err_msg,
+                    )
+                    self.store.update_autonomous_task(
+                        tid,
+                        status="failed",
+                        lease_owner="",
+                        lease_until=None,
+                        last_result_md=err_msg,
+                    )
+                results.append({"task_id": tid, "outcome": "failed", "error": err_msg})
+
+        return results
+
     def tick(self, now_ts: float | None = None, *, max_tasks: int = 10) -> list[dict]:
         ts = time.time() if now_ts is None else float(now_ts)
         results: list[dict] = []
@@ -853,6 +978,7 @@ class AutonomousTools:
         executor: str = "brain_turn",
         schedule_spec_json: str | None = None,
         probe_spec_json: str | None = None,
+        trigger_spec_json: str | None = None,
         recipe_json: str | None = None,
         granted_scopes: list[str] | None = None,
         goal_prompt: str = "",
@@ -891,6 +1017,7 @@ class AutonomousTools:
                 now_ts = time.time()
                 sched = json.loads(schedule_spec_json) if schedule_spec_json else {}
                 probe = json.loads(probe_spec_json) if probe_spec_json else {}
+                trig = json.loads(trigger_spec_json) if trigger_spec_json else {}
                 recipe = json.loads(recipe_json) if recipe_json else {}
                 next_run: float | None = None
                 expires_at: float | None = None
@@ -911,6 +1038,13 @@ class AutonomousTools:
                     expires_at = now_ts + eff_ttl
                     if eff_max_fires is None:
                         eff_max_fires = 1 if str(probe.get("trigger_mode", "until_match")).lower() == "until_match" else 0
+                elif kind == "trigger":
+                    if not (isinstance(trig, dict) and (trig.get("topic") or trig.get("topics"))):
+                        return json.dumps({"ok": False, "error": "trigger_spec_json requires topic or topics"}, ensure_ascii=False)
+                    if ttl_s is not None and int(ttl_s) > 0:
+                        expires_at = now_ts + int(ttl_s)
+                    if eff_max_fires is None:
+                        eff_max_fires = 0
                 else:
                     if eff_max_fires is None:
                         eff_max_fires = 0
@@ -922,6 +1056,7 @@ class AutonomousTools:
                     granted_scopes=granted_scopes or [],
                     schedule_spec=sched,
                     probe_spec=probe,
+                    trigger_spec=trig,
                     recipe=recipe,
                     goal_prompt=goal_prompt,
                     notify_channel=notify_channel,
@@ -958,10 +1093,11 @@ class AutonomousTools:
                     "action": Parameter("操作类型：create、list、get、pause、resume、cancel 或 runs。"),
                     "task_id": Parameter("目标任务 ID（get/pause/resume/cancel/runs 时必填）。", required=False),
                     "title": Parameter("任务标题（create 时必填）。", required=False),
-                    "kind": Parameter("任务类型：schedule（定时）或 poll（0-LLM 轮询）。", required=False),
+                    "kind": Parameter("任务类型：schedule（定时）、poll（0-LLM 轮询）或 trigger（EventBus 事件触发）。", required=False),
                     "executor": Parameter("执行器：direct_nudge（0-LLM 直推）或 brain_turn（大脑自驱回合，默认）。", required=False),
                     "schedule_spec_json": Parameter("schedule 配置 JSON，如 {\"mode\":\"once\",\"run_at\":\"...\"} 或 {\"mode\":\"cron\",\"expr\":\"daily@09:50\"}。", required=False),
                     "probe_spec_json": Parameter("poll 0-LLM 探针配置 JSON（hub_job / tmux_pane / http_check / remote_cmd_probe）。", required=False),
+                    "trigger_spec_json": Parameter("trigger 0-LLM 事件过滤配置 JSON（topic/topics、where、cooldown_s、max_fires_per_hour）。", required=False),
                     "recipe_json": Parameter("接单期 Preflight 验证固化的执行配方 JSON。", required=False),
                     "granted_scopes": Parameter("委托权限令牌列表（空=L0只读，propose:*=L1提案，config:<prefix>/calendar:personal/named_task:w:t=L2）。", "string_array", required=False),
                     "goal_prompt": Parameter("唤醒后的任务目标或提醒文案。", required=False),
