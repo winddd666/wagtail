@@ -381,6 +381,75 @@ class TestMemoryV2AndLifecycle(unittest.TestCase):
         self.assertIn("Keep hot", reloaded_active["dialogue_md"])
         self.assertEqual(reloaded_active["archive_uri"], "")
 
+    def test_p1_regressions_slug_traversal_blocked_and_cross_connection_atomic_locks(self) -> None:
+        from wagtail.core_state import ConflictError
+
+        # 1. _clean_slug rejects "." / ".." / path traversal
+        with self.assertRaises(ValueError):
+            self.store.upsert_project("..", name="Bad")
+        with self.assertRaises(ValueError):
+            self.store.upsert_project("a..b", name="Bad2")
+
+        # Even if a legacy DB row somehow contains project_slug="..", cold archival stays contained inside archive_dir
+        now = datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc)
+        old_45d = (now - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        s_bad = self.store.create_session(project_slug="", title="Legacy dirty slug", status="closed")
+        ep_bad = self.store.add_episode(
+            session_id=s_bad["session_id"],
+            project_slug="",
+            title="Dirty ep",
+            summary_md="sum",
+            dialogue_md="[User]\nhi",
+        )
+        with self.store._tx() as conn:
+            conn.execute(
+                "UPDATE session_episodes SET project_slug = '..', created_at = ? WHERE episode_id = ?",
+                (old_45d, ep_bad["episode_id"]),
+            )
+        archive_dir = self.state_dir / "cold-archive-safe"
+        arch_res = archive_cold_episodes(
+            self.store,
+            older_than_days=30,
+            archive_dir=archive_dir,
+            now_ts=now.timestamp(),
+        )
+        self.assertEqual(arch_res["archived_episodes"], 1)
+        written = pathlib.Path(arch_res["bundles"][0]["local_path"]).resolve()
+        self.assertTrue(written.is_relative_to(archive_dir.resolve()))
+        self.assertTrue(written.is_file())
+
+        # 2. Cross-connection optimistic locks & atomic verify_memory
+        store2 = WagtailCoreStore(self.state_dir)
+        try:
+            m = self.store.add_memory(
+                kind="fact",
+                scope="global",
+                title="Lock test",
+                content="v1 content",
+            )
+            # Connection 2 updates v1 -> v2
+            store2.update_memory_content(m["id"], content="v2 from B", expected_version=1)
+            # Connection 1 attempting stale expected_version=1 must raise ConflictError
+            with self.assertRaises(ConflictError):
+                self.store.update_memory_content(m["id"], content="v2 from A", expected_version=1)
+            self.assertEqual(self.store.get_memory(m["id"])["content"], "v2 from B")
+
+            # Two back-to-back cross-connection verifies preserve both increments (1 -> 2 -> 3)
+            self.store.verify_memory(m["id"])
+            v_final = store2.verify_memory(m["id"])
+            self.assertEqual(v_final["verify_count"], 3)
+
+            # Cross-connection rebind_session_project optimistic lock
+            self.store.upsert_project("p1", name="P1", status="active")
+            self.store.upsert_project("p2", name="P2", status="active")
+            sess = self.store.create_session(project_slug="", title="Race sess", status="active")
+            store2.rebind_session_project(sess["session_id"], "p1", expected_version=1)
+            with self.assertRaises(ConflictError):
+                self.store.rebind_session_project(sess["session_id"], "p2", expected_version=1)
+            self.assertEqual(self.store.get_session(sess["session_id"])["project_slug"], "p1")
+        finally:
+            store2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -466,12 +466,15 @@ def archive_cold_episodes(
     bundles: list[dict] = []
     archived_count = 0
 
+    resolved_base = base_dir.resolve()
     for (proj, sid), eps in sorted(grouped.items()):
-        safe_proj = re.sub(r"[^A-Za-z0-9._-]+", "_", proj)
-        safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", sid)
+        safe_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", proj).strip("._-") or "_unscoped"
+        safe_sid = re.sub(r"[^A-Za-z0-9_-]+", "_", sid).strip("._-") or "session"
         rel_dir = pathlib.Path(safe_proj)
         fname = f"{safe_sid}-{stamp}.jsonl.gz"
-        local_path = base_dir / rel_dir / fname
+        local_path = (base_dir / rel_dir / fname).resolve()
+        if not local_path.is_relative_to(resolved_base):
+            raise ValueError(f"archive path escapes archive_dir: {local_path}")
 
         if rclone_remote:
             clean_remote = rclone_remote.rstrip("/")

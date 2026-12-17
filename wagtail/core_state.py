@@ -192,9 +192,9 @@ def _normalize_bindings(items) -> list[dict]:
 
 
 def _clean_slug(slug: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(slug or "").strip().lower()).strip("-")
-    if not cleaned:
-        raise ValueError("slug must be a non-empty identifier")
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(slug or "").strip().lower()).strip("-.")
+    if not cleaned or ".." in cleaned:
+        raise ValueError("slug must be a non-empty safe identifier")
     return cleaned
 
 
@@ -1819,6 +1819,8 @@ class WagtailCoreStore:
         new_slug = _clean_slug(project_slug) if (project_slug or "").strip() else ""
         now = utc_now()
         with self._tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
             if row is None:
                 raise KeyError(f"unknown logical session: {sid}")
@@ -1842,10 +1844,12 @@ class WagtailCoreStore:
                         {"prev_status": "dormant", "status": "active", "trigger_session": sid},
                     )
             old_slug = row["project_slug"]
-            conn.execute(
-                "UPDATE logical_sessions SET project_slug = ?, version = ?, updated_at = ? WHERE session_id = ?",
-                (new_slug, cur_ver + 1, now, sid),
+            cur = conn.execute(
+                "UPDATE logical_sessions SET project_slug = ?, version = ?, updated_at = ? WHERE session_id = ? AND version = ?",
+                (new_slug, cur_ver + 1, now, sid, cur_ver),
             )
+            if cur.rowcount != 1:
+                raise ConflictError(f"session {sid} modified concurrently during rebind (version {cur_ver})")
             conn.execute(
                 "UPDATE session_episodes SET project_slug = ? WHERE session_id = ?",
                 (new_slug, sid),
@@ -2578,20 +2582,25 @@ class WagtailCoreStore:
         mid = str(memory_id or "").strip()
         now = utc_now()
         with self._tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
             if row is None:
                 raise KeyError(f"unknown memory_id: {mid}")
             eff_conf = max(0.0, min(1.0, float(confidence))) if confidence is not None else float(row["confidence"])
+            cur_ver = int(row["version"])
             new_vcount = int(row["verify_count"] or 1) + 1
-            new_ver = int(row["version"]) + 1
-            conn.execute(
+            new_ver = cur_ver + 1
+            cur = conn.execute(
                 """
                 UPDATE memory_items
                 SET confidence = ?, verified_at = ?, verify_count = ?, version = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND version = ?
                 """,
-                (eff_conf, now, new_vcount, new_ver, now, mid),
+                (eff_conf, now, new_vcount, new_ver, now, mid, cur_ver),
             )
+            if cur.rowcount != 1:
+                raise ConflictError(f"memory {mid} modified concurrently during verify (version {cur_ver})")
             updated = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
             self._append_event(
                 conn,
@@ -2616,6 +2625,8 @@ class WagtailCoreStore:
         mid = str(memory_id or "").strip()
         now = utc_now()
         with self._tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
             if row is None:
                 raise KeyError(f"unknown memory_id: {mid}")
@@ -2631,15 +2642,17 @@ class WagtailCoreStore:
             if not eff_title or not eff_content:
                 raise ValueError("memory title and content must be non-empty")
             new_ver = cur_ver + 1
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE memory_items
                 SET title = ?, content = ?, verified_at = ?, version = ?, updated_at = ?,
                     embedding_json = '', embedding_model = ''
-                WHERE id = ?
+                WHERE id = ? AND version = ?
                 """,
-                (eff_title, eff_content, now, new_ver, now, mid),
+                (eff_title, eff_content, now, new_ver, now, mid, cur_ver),
             )
+            if cur.rowcount != 1:
+                raise ConflictError(f"memory {mid} modified concurrently during update (version {cur_ver})")
             updated = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
             self._sync_memory_fts(conn, updated)
             self._append_event(
