@@ -939,14 +939,21 @@ class WagtailTelegramBot:
             return
         sid = self._session_id_for_chat(chat_id)
         try:
-            st = self.brain.sessions.load(sid)
-            turns = list(st.get("recent_turns") or [])
             snippet = clean[:2000] + ("..." if len(clean) > 2000 else "")
-            turns.append({"role": "assistant", "content": f"[后台监控/通知推送] {snippet}"})
-            if len(turns) > 24:
-                turns = turns[-24:]
-            st["recent_turns"] = turns
-            self.brain.sessions.save(st)
+
+            def _append_notice(st: dict) -> None:
+                turns = list(st.get("recent_turns") or [])
+                turns.append({"role": "assistant", "content": f"[后台监控/通知推送] {snippet}"})
+                if len(turns) > 24:
+                    turns = turns[-24:]
+                st["recent_turns"] = turns
+
+            if hasattr(self.brain.sessions, "mutate"):
+                self.brain.sessions.mutate(sid, _append_notice)
+            else:
+                st = self.brain.sessions.load(sid)
+                _append_notice(st)
+                self.brain.sessions.save(st)
             if hasattr(self.brain.sessions, "append_raw_event"):
                 self.brain.sessions.append_raw_event(
                     sid,

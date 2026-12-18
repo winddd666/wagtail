@@ -31,7 +31,14 @@ class SourceWatchersMixin:
             wid = str(w.get("worker_id") or "")
             if not wid or wid in ignored:
                 continue
-            jobs = sorted(str(j) for j in (w.get("active_jobs") or []))
+            jobs = sorted(
+                jid
+                for j in (w.get("active_jobs") or [])
+                for jid in (
+                    [str(j.get("job_id") or "").strip()] if isinstance(j, dict) else [str(j or "").strip()]
+                )
+                if jid
+            )
             current[wid] = {
                 "online": bool(w.get("online")),
                 "active_jobs": jobs,
@@ -137,7 +144,7 @@ class SourceWatchersMixin:
                         job_status not in ("succeeded", "cancelled", "")
                     )
                     should_investigate = bool(rule.get("investigate_on_alert")) and (
-                        is_failure or (not job_status and not old_online)
+                        is_failure or not job_status
                     )
                     if job_status == "succeeded":
                         title = f"[集群] {wid} 后台任务已完成"

@@ -1505,20 +1505,28 @@ class TestUnifiedWatcher(unittest.TestCase):
         }
 
         class _JobStatusHub:
-            def __init__(self, active: list[str]):
+            def __init__(self, active: list[dict]):
                 self.active = list(active)
+                self.probed_ids: list[str] = []
 
             def list_workers(self):
                 return [{"worker_id": "nju-beast", "online": True, "active_jobs": list(self.active)}]
 
             def run_readonly_task(self, _wid: str, task_type: str, payload: dict, **_kw):
                 if task_type == "job_status":
-                    return {"status": "completed", "result": job_states[payload["job_id"]]}
+                    jid = payload["job_id"]
+                    self.probed_ids.append(jid)
+                    if jid in job_states:
+                        return {"status": "completed", "result": job_states[jid]}
                 return {"status": "failed"}
 
         with tempfile.TemporaryDirectory() as td:
             st = WatchStore(td)
-            hub = _JobStatusHub(["job-cancel", "job-short", "job-long-ok", "job-fail"])
+            # Use realistic dict-shaped active_jobs as emitted by worker/control_plane
+            hub = _JobStatusHub([
+                {"job_id": jid, "label": info["label"], "status": "running"}
+                for jid, info in job_states.items()
+            ])
             w = UnifiedWatcher(st, hub=hub)  # type: ignore[arg-type]
             try:
                 st.upsert_rule(
@@ -1548,10 +1556,13 @@ class TestUnifiedWatcher(unittest.TestCase):
                 # Failed job alerts AND triggers ops investigation
                 self.assertIn("job-fail", ev_by_job)
                 self.assertTrue(ev_by_job["job-fail"]["payload"]["investigate"])
+                self.assertEqual(sorted(hub.probed_ids), sorted(job_states.keys()))
             finally:
                 st.close()
 
     def test_proactive_watcher_delivery_is_recorded_in_chat_session_context(self) -> None:
+        import threading
+
         class _MiniTG:
             def __init__(self) -> None:
                 self.sent: list[tuple[int, str]] = []
@@ -1561,10 +1572,18 @@ class TestUnifiedWatcher(unittest.TestCase):
                 return {"message_id": len(self.sent)}
 
         with tempfile.TemporaryDirectory() as td:
+            entered_llm = threading.Event()
+            release_llm = threading.Event()
+
+            def _slow_chat(_m, tools=None):
+                entered_llm.set()
+                release_llm.wait(timeout=3.0)
+                return {"role": "assistant", "content": "前台回复已完成"}
+
             brain = WagtailBrain(
                 hub=_FakeHub([]),  # type: ignore[arg-type]
                 state_dir=td,
-                chat_fn=lambda _m, tools=None: {"role": "assistant", "content": "ok"},
+                chat_fn=_slow_chat,
             )
             api = _MiniTG()
             bot = WagtailTelegramBot(
@@ -1572,13 +1591,22 @@ class TestUnifiedWatcher(unittest.TestCase):
                 enable_watcher=False, polish_notifications=False,
             )  # type: ignore[arg-type]
             try:
+                # Start a foreground turn while a background watcher notice commits concurrently
+                t_fg = threading.Thread(target=lambda: brain.turn("tg-1001", "帮我看一下状态"))
+                t_fg.start()
+                self.assertTrue(entered_llm.wait(timeout=3.0))
                 ok = bot._deliver_batch_to_chats("alert:test-ctx-1", "🚨 节点 nju-beast 显存告警：98%")
                 self.assertTrue(ok)
+                release_llm.set()
+                t_fg.join(timeout=5.0)
+
                 st = brain.sessions.load("tg-1001")
                 turns = st.get("recent_turns") or []
-                self.assertEqual(len(turns), 1)
-                self.assertEqual(turns[0]["role"], "assistant")
-                self.assertIn("nju-beast 显存告警", turns[0]["content"])
+                joined = "\n".join(str(x.get("content") or "") for x in turns)
+                # Both the proactive notice AND the foreground user/assistant turn must survive!
+                self.assertIn("nju-beast 显存告警", joined)
+                self.assertIn("帮我看一下状态", joined)
+                self.assertIn("前台回复已完成", joined)
             finally:
                 brain.close()
 
