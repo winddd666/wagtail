@@ -1551,6 +1551,37 @@ class TestUnifiedWatcher(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_proactive_watcher_delivery_is_recorded_in_chat_session_context(self) -> None:
+        class _MiniTG:
+            def __init__(self) -> None:
+                self.sent: list[tuple[int, str]] = []
+
+            def send_message(self, chat_id: int, text: str, **_kw):
+                self.sent.append((chat_id, text))
+                return {"message_id": len(self.sent)}
+
+        with tempfile.TemporaryDirectory() as td:
+            brain = WagtailBrain(
+                hub=_FakeHub([]),  # type: ignore[arg-type]
+                state_dir=td,
+                chat_fn=lambda _m, tools=None: {"role": "assistant", "content": "ok"},
+            )
+            api = _MiniTG()
+            bot = WagtailTelegramBot(
+                api, brain, allowed_user_ids={1001}, notify_chat_ids={1001},
+                enable_watcher=False, polish_notifications=False,
+            )  # type: ignore[arg-type]
+            try:
+                ok = bot._deliver_batch_to_chats("alert:test-ctx-1", "🚨 节点 nju-beast 显存告警：98%")
+                self.assertTrue(ok)
+                st = brain.sessions.load("tg-1001")
+                turns = st.get("recent_turns") or []
+                self.assertEqual(len(turns), 1)
+                self.assertEqual(turns[0]["role"], "assistant")
+                self.assertIn("nju-beast 显存告警", turns[0]["content"])
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

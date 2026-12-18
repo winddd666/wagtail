@@ -932,6 +932,30 @@ class WagtailTelegramBot:
             return None
         return None
 
+    def _record_outbound_notice_to_session(self, chat_id: int, batch_key: str, text: str) -> None:
+        """Persist proactive watcher/brief/autonomous notices into the chat's short-term context."""
+        clean = (text or "").strip()
+        if not clean or not hasattr(self.brain, "sessions"):
+            return
+        sid = self._session_id_for_chat(chat_id)
+        try:
+            st = self.brain.sessions.load(sid)
+            turns = list(st.get("recent_turns") or [])
+            snippet = clean[:2000] + ("..." if len(clean) > 2000 else "")
+            turns.append({"role": "assistant", "content": f"[后台监控/通知推送] {snippet}"})
+            if len(turns) > 24:
+                turns = turns[-24:]
+            st["recent_turns"] = turns
+            self.brain.sessions.save(st)
+            if hasattr(self.brain.sessions, "append_raw_event"):
+                self.brain.sessions.append_raw_event(
+                    sid,
+                    "assistant",
+                    {"content": snippet, "source": "proactive_notice", "batch_key": batch_key},
+                )
+        except Exception:
+            pass
+
     def _deliver_batch_to_chats(
         self,
         batch_key: str,
@@ -956,6 +980,7 @@ class WagtailTelegramBot:
                 continue
             try:
                 self._send_reply(cid, text, pending_approval=pending_approval)
+                self._record_outbound_notice_to_session(cid, batch_key, text)
                 done_ids.add(cid)
             except Exception as exc:
                 all_ok = False
