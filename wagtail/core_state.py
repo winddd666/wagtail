@@ -922,14 +922,36 @@ class WagtailCoreStore:
         return self._row_to_auto_task(claimed) if claimed is not None else None
 
     @contextmanager
-    def _tx(self):
+    def _tx(self, *, immediate: bool = False):
         with self._lock:
+            if self._conn.in_transaction:
+                # Public store methods may be composed inside a transcript
+                # batch. Releasing a savepoint never commits the outer write.
+                self._conn.execute("SAVEPOINT wagtail_nested_write")
+                try:
+                    yield self._conn
+                except BaseException:
+                    # A fatal SQLite write error can roll back the whole
+                    # transaction itself, including the savepoint.
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK TO wagtail_nested_write")
+                        self._conn.execute("RELEASE wagtail_nested_write")
+                    raise
+                else:
+                    self._conn.execute("RELEASE wagtail_nested_write")
+                return
             try:
+                if immediate:
+                    self._conn.execute("BEGIN IMMEDIATE")
                 yield self._conn
                 self._conn.commit()
-            except Exception:
+            except BaseException:
                 self._conn.rollback()
                 raise
+
+    def transcript_write_batch(self):
+        """Commit one accepted digest and its cursor together, or roll both back."""
+        return self._tx(immediate=True)
 
     def _init_schema(self) -> None:
         with self._tx() as conn:
