@@ -426,6 +426,8 @@ def archive_cold_episodes(
 
     Preserves hot SQLite L3 TOC (``title`` + ``summary_md``) while clearing ``dialogue_md``
     and storing ``archive_uri`` once the archive file is safely persisted.
+    Bundles list the exported snapshots; only unchanged, still-eligible rows
+    are finalized. Deferred rows retain their current SQLite state.
     """
     now_epoch = float(now_ts) if now_ts is not None else time.time()
     cutoff_iso = (
@@ -444,6 +446,7 @@ def archive_cold_episodes(
             "dry_run": bool(dry_run),
             "cutoff_iso": cutoff_iso,
             "archived_episodes": 0,
+            "deferred_episode_ids": [],
             "bundles": [],
             "rclone_remote": rclone_remote or "",
         }
@@ -466,6 +469,7 @@ def archive_cold_episodes(
     runner = run_cmd or (lambda cmd: subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120))
     bundles: list[dict] = []
     archived_count = 0
+    deferred_episode_ids: list[str] = []
 
     resolved_base = base_dir.resolve()
     for (proj, sid), eps in sorted(grouped.items()):
@@ -523,14 +527,21 @@ def archive_cold_episodes(
                     result.check_returncode()
 
             for ep in eps:
-                store.mark_episode_archived(
+                archived = store.mark_episode_archived(
                     ep["episode_id"],
                     archive_uri,
                     clear_dialogue=True,
                     actor=actor,
+                    expected_snapshot=ep,
+                    session_statuses=allowed_statuses,
                 )
+                if archived is None:
+                    deferred_episode_ids.append(ep["episode_id"])
+                else:
+                    archived_count += 1
+        else:
+            archived_count += len(eps)
 
-        archived_count += len(eps)
         bundles.append(
             {
                 "project_slug": proj,
@@ -547,6 +558,7 @@ def archive_cold_episodes(
         "dry_run": bool(dry_run),
         "cutoff_iso": cutoff_iso,
         "archived_episodes": archived_count,
+        "deferred_episode_ids": deferred_episode_ids,
         "bundles": bundles,
         "rclone_remote": rclone_remote or "",
     }

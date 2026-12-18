@@ -96,3 +96,68 @@ class ColdArchiveIdentityTests(unittest.TestCase):
         self.assertEqual(self.store.get_episode(ep, include_dialogue=True)["dialogue_md"],
                          "recoverable local failure")
         self.assertEqual([p for p in self.archive_root.rglob("*") if p.is_file()], [])
+
+    def other_store(self):
+        peer = WagtailCoreStore(self.root / "state")
+        self.addCleanup(peer.close)
+        return peer
+
+    def test_late_append_is_not_cleared_and_can_be_archived_on_retry(self):
+        sid = self.store.create_session(title="Test", status="closed")["session_id"]
+        changed = self.episode(sid, "old text")
+        unchanged = self.episode(sid, "steady text")
+        peer = self.other_store()
+
+        def copy(cmd):
+            peer.update_episode(changed, append_dialogue_md="new turn")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        result = self.archive(rclone_remote="example:archives", run_cmd=copy)
+        hot = self.store.get_episode(changed)
+        self.assertIn("new turn", hot["dialogue_md"])
+        self.assertEqual(hot["archive_uri"], "")
+        self.assertEqual(result["archived_episodes"], 1)
+        self.assertEqual(result["deferred_episode_ids"], [changed])
+        self.assertTrue(self.store.get_episode(unchanged)["archive_uri"])
+        self.assertEqual(self.archive()["archived_episodes"], 1)
+        self.assert_archived(changed, hot["dialogue_md"])
+
+    def test_session_reopened_during_copy_is_still_hot(self):
+        sid = self.store.create_session(title="Test", status="closed")["session_id"]
+        eid = self.episode(sid, "keep when active")
+        peer = self.other_store()
+
+        def copy(cmd):
+            peer.update_session(sid, status="active")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        result = self.archive(rclone_remote="example:archives", run_cmd=copy)
+        hot = self.store.get_episode(eid)
+        self.assertEqual((hot["dialogue_md"], hot["archive_uri"]), ("keep when active", ""))
+        self.assertEqual(result["archived_episodes"], 0)
+        self.assertEqual(result["deferred_episode_ids"], [eid])
+        self.assertEqual(self.archive()["archived_episodes"], 0)
+
+    def test_archive_completed_by_other_instance_is_not_replaced(self):
+        sid = self.store.create_session(title="Test", status="closed")["session_id"]
+        eid = self.episode(sid, "preserve the winning archive")
+        peer = self.other_store()
+
+        def copy(cmd):
+            winner = archive_cold_episodes(peer, archive_dir=self.root / "winner", now_ts=NOW)
+            self.assertEqual(winner["archived_episodes"], 1)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        result = self.archive(rclone_remote="example:archives", run_cmd=copy)
+        self.assertTrue(self.store.get_episode(eid)["archive_uri"].startswith("file://"))
+        winning_path = self.assert_archived(eid, "preserve the winning archive")
+        self.assertTrue(winning_path.is_relative_to(self.root / "winner"))
+        self.assertEqual(result["archived_episodes"], 0)
+        self.assertEqual(result["deferred_episode_ids"], [eid])
+
+    def test_paused_session_respects_the_caller_eligibility_setting(self):
+        sid = self.store.create_session(title="Test", status="paused")["session_id"]
+        eid = self.episode(sid, "paused marks")
+        self.assertEqual(self.archive()["archived_episodes"], 0)
+        self.assertEqual(self.archive(include_paused=True)["archived_episodes"], 1)
+        self.assert_archived(eid, "paused marks")
