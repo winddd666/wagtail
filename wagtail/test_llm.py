@@ -226,21 +226,21 @@ class LLMClientUnitTests(unittest.TestCase):
         self.assertEqual(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", now=night_t), "qoder-team/qfmodel")
         self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=night_t), "qoder-team/qmodel_latest")
 
-        # Weekday DeepSeek peak (Thu 10:30 & 15:30 CST): mmodel_latest + mmodel_latest
+        # Weekday DeepSeek peak (Thu 10:30 & 15:30 CST): dfmodel + dfmodel
         peak_am = datetime(2026, 12, 10, 10, 30, tzinfo=tz)
         peak_pm = datetime(2026, 12, 10, 15, 30, tzinfo=tz)
         for ts in (peak_am, peak_pm):
-            self.assertEqual(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", now=ts), "qoder-team/mmodel_latest")
-            self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=ts), "qoder-team/mmodel_latest")
+            self.assertEqual(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", now=ts), "qoder-team/dfmodel")
+            self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=ts), "qoder-team/dfmodel")
 
-        # Daytime DeepSeek off-peak (Thu 12:30, Thu 19:30, Sat 10:30): dfmodel + mmodel_latest
+        # Daytime DeepSeek off-peak (Thu 12:30, Thu 19:30, Sat 10:30): dfmodel + dfmodel
         for ts in (
             datetime(2026, 12, 10, 12, 30, tzinfo=tz),
             datetime(2026, 12, 10, 19, 30, tzinfo=tz),
             datetime(2026, 12, 12, 10, 30, tzinfo=tz),
         ):
             self.assertEqual(resolve_scheduled_model("resident", schedule_spec="qoder_offpeak", now=ts), "qoder-team/dfmodel")
-            self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=ts), "qoder-team/mmodel_latest")
+            self.assertEqual(resolve_scheduled_model("smart", schedule_spec="qoder_offpeak", now=ts), "qoder-team/dfmodel")
 
         # Env override works cleanly
         self.assertEqual(

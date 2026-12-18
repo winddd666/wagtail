@@ -75,27 +75,42 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
 
 ---
 
-## Phase 3 — Architecture Modernization, Autonomous Task Engine & Deep Integrations
+## Phase 3 — Architecture Modernization, Web Agent Suite & Autonomous Task Engine
 
-### Phase 3.0 — Architecture Decoupling, Repo Modernization & Security Hardening (First Milestone)
+> **Versioning & Deployment Policy**: `X.0.0` = architectural / breaking migration; `3.Y.0` = single-theme milestone (2–4 PRs merged to `main`, tagged and deployed across all 5 machines); `3.Y.Z` = hotfix / light operational tweak; untagged intermediate commits on `main` are not deployed.
 
-1. **Decouple `wagtail-tg-bot` God Process & Split Oversized Modules**:
-   - Split the single-process `wagtail-tg-bot` into `wagtail-core` (Brain + State + Watcher + Channel Bridge) and thin channel adapters (Telegram / WeChat), and break down monolithic files (`watcher.py`, `worker_py.py`, `brain.py`, `telegram_bot.py`) into focused subpackages.
-2. **Unify Live Service & DB Naming (`nano-jarvis-*` → `wagtail-*`)**:
-   - Migrate live systemd units, state directory (`/opt/nano-jarvis` → `/opt/wagtail`), and SQLite filenames (`jarvis_core.db` → `wagtail_core.db`) cleanly with rollback scripts.
-3. **Repository Modernization & CI**:
-   - Add `pyproject.toml`, dependency groups (CalDAV / sync / dev), and GitHub Actions CI running Python unittest + Rust `cargo test` + linting on every PR.
-4. **Progressive Tool & Skill Exposure**:
-   - Replace flat 30+ tool schemas in Brain prompts with progressive/on-demand skill & tool-pack loading to cut prompt tokens and reduce tool confusion.
-5. **Security Hardening (Deferred from Issue #5 Group B)**:
-   - OAuth 2.1 DCR `/oauth/register` abuse protection, constant-time `ingest.token` & `channel_bridge.token` checks, SSRF egress guardrails, `script` watcher sandboxing, and Hub metadata/response size caps.
+### `v3.0.0` — Architecture Decoupling, Repo Modernization & Progressive Tools (Done)
 
-### Phase 3.1+ — Autonomous Task Engine, WeChat Deep Integration & Memory v2
+1. **Repository Modernization, CI & Full Rename (`PR #16`)**:
+   - Added `pyproject.toml`, dependency groups (CalDAV / sync / dev), and GitHub Actions CI (Python 3.11/3.12 unittest, Ruff lint, Rust `cargo test` & musl static build).
+   - Unified code, Rust crate/binary, systemd units, state directory (`/opt/nano-jarvis` → `/opt/wagtail`), and SQLite filenames (`jarvis_core.db` → `wagtail_core.db`) with idempotent migration & rollback (`scripts/migrate_to_wagtail.sh`).
+2. **Decouple `wagtail-tg-bot` God Process & Split Monolithic Modules (`PR #17`)**:
+   - Split single-process `wagtail-tg-bot` into `wagtail-core` (Brain + State + Watcher + Channel Bridge) and thin channel adapters (`wagtail-tg-adapter` / WeChat), and modularized `brain/`, `watchers/`, and `worker/`.
+3. **Progressive Tool & Skill Exposure (`PR #18`)**:
+   - Replaced flat tool schemas in Brain prompts with progressive `CORE_TOOL_NAMES` + `TOOL_PACKS` + `skill_load` auto-mounting (zero-orphan invariant tested).
+4. **LLM Schedule Alignment**:
+   - Switched `QODER_OFFPEAK_PRESET` daytime slots from `MiniMax-M4` (`qoder-team/mmodel_latest`) to `DeepSeek-Flash` (`qoder-team/dfmodel`).
+
+### `v3.1.0` — Web Agent Execution, File Transfer & Session Safety Net (Done)
+
+Enable web MCP clients (e.g., Gemini Custom Connected Apps / Task mode) to directly code, run long builds, and transfer files on local SSDs across enrolled machines, fully replacing `local-shell-mcp` and legacy `sshfs` mounts:
+
+1. **Native File Write / Patch, Paged Read, Tree & Secret Scan (`PR #27`)**: Added `remote_write_file`, `remote_edit_file` (exact search/replace, multi-edit, optimistic `expected_sha256` lock, unified diff preview), `remote_tree`, `remote_secret_scan` (redacted preview only), and `start_line`/`end_line` pagination for `remote_read_file` under `allowed_roots` + strict security walls.
+2. **Resilient Execution (`PR #28`)**: Extended `remote_shell` / `shell_exec` with `persist_on_timeout=true` (promote long commands into tracked background jobs returning `job_id`, reusing `remote_job_status`/`remote_job_logs`/`cancel_remote_job`) and bounded LRU+TTL `idempotency_key` deduplication.
+3. **Cross-Machine File Transfer & Revocable Download Links (`PR #29`)**: Added chunked streaming `file_chunk_read`/`file_chunk_write` (256 KiB chunks, 50 MiB cap, streaming SHA-256 verification), `remote_transfer`, and `link_create`/`link_revoke` + `GET /dl/<token>` revocable HTTPS download links.
+4. **Web MCP Session Auto-Binding & Activity Safety Net (`PR #30`)**: Auto-binds `mcp_session_id -> logical_session_id`, logs secret-free summaries of mutating tools into `session_activities`, surfaces `recent_unfolded_activities` on `session_manage(resume)`, and folds them automatically on `plan_manage` checkpoints.
+
+### `v3.2.0` — Autonomous Task Engine (Done)
 
 Approved Autonomous Engine specification: [docs/AUTONOMOUS-TASK-ENGINE.md](./AUTONOMOUS-TASK-ENGINE.md).
 
-1. **PR-3A — Hot Runtime Config + Schedule & 0-LLM Poll Kernel**: SQLite `runtime_config` (`config_manage` with instant reload & 1-step rollback), `autonomous_tasks` / `autonomous_task_runs` with atomic leases & crash recovery, `schedule` (`once` / `cron` / `misfire` policies) + `poll` (built-in probes + `remote_cmd_probe`), creation-time Preflight `recipe_json`, code-enforced `granted_scopes`, `task_manage` tool, and Telegram `/tasks` control panel.
-2. **PR-3B — Unified `EventBus` & Trigger Engine**: Route `watcher.*`, `channel.*.attachment`, `worker.*`, and `webhook.*` events through 0-LLM filters, `dedup_key` idempotency, `cooldown_s`, and hourly circuit breakers.
-3. **PR-3C — `worker_agent` Headless CLI Delegation**: Let `WagtailBrain` delegate heavy multi-file engineering/research tasks to isolated `codexp` / `agyp` runs on primary dev hosts and auto-poll until completion.
-4. **WeChat Claw Deep Integration & Multimodal Pipeline**: Build on top of the merged Phase 2 WeChat transport (`PR #12`) to add outbound file replies, VLM/OCR/ASR multimodal ingestion (shared with Telegram / Memos on `nju-beast` GPU), and automated inbox workflows.
-5. **Memory Kernel v2 & Cold Archival (Issue #10)**: Hybrid retrieval (FTS5 + embeddings), confidence decay, bidirectional Markdown sync, and `.jsonl.gz` cold transcript archival via `rclone copy`.
+1. **Hot Runtime Config + Schedule & 0-LLM Poll Kernel (`PR #31`)**: SQLite `runtime_config` (`config_manage` with instant reload & 1-step rollback), `autonomous_tasks` / `autonomous_task_runs` with atomic leases & crash recovery, `schedule` (`once` / `cron` / `misfire` policies) + `poll` (built-in probes + `remote_cmd_probe`), creation-time Preflight `recipe_json`, code-enforced `granted_scopes`, `task_manage` tool, and Telegram `/tasks` control panel.
+2. **Unified `EventBus` & Trigger Engine (`PR #32`)**: Route `watcher.*`, `channel.*.attachment`, `worker.*`, and `webhook.*` events through 0-LLM filters, `dedup_key` idempotency, `cooldown_s`, and hourly circuit breakers.
+3. **`worker_agent` Headless CLI Delegation (`PR #33`)**: Let `WagtailBrain` delegate heavy multi-file engineering/research tasks to isolated `codexp` / `agyp` runs on primary dev hosts and auto-poll until completion.
+
+### `v3.3.0` — WeChat Channel Expansion, Qoder Multimodal, Memory Kernel v2 & Security Hardening (Phase 3 Closure)
+
+1. **WeChat Channel Expansion & Qoder Vision Multimodal**: Build on top of `PR #12` to expand WeChat commands (`/new`, `/sessions`, notifications/outbox), pass inbound images directly to Qoder native multimodal models (`qfmodel` / `dfmodel` / `qmodel_latest`, zero local VLM deployment needed), and connect inbound/outbound file workflows via `remote_transfer` & `link_create`.
+2. **Memory Kernel v2 & Cold Archival (Issue #10)**: Hybrid retrieval (FTS5 + embeddings), confidence decay, bidirectional Markdown sync, and `.jsonl.gz` cold transcript archival via `rclone copy`.
+3. **Security Hardening (Deferred from Issue #5 Group B)**: OAuth 2.1 fine-grained scopes, DCR `/oauth/register` abuse protection, constant-time `ingest.token` & `channel_bridge.token` checks, SSRF egress guardrails, `script` watcher sandboxing, and Hub metadata/response size caps.
+4. **Polish & UX (Issue #8)**: Brief card typography, message tone/copy, and quick `/snooze` / `/defer` controls.

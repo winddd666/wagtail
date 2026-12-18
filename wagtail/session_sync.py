@@ -182,7 +182,7 @@ def normalize_git_remote(url: str) -> str:
     return cleaned.lower()
 
 
-def match_project_candidates(
+def match_project_evidence(
     projects: list[dict],
     *,
     worker_id: str,
@@ -190,8 +190,14 @@ def match_project_candidates(
     git_root: str = "",
     git_remote_url: str = "",
     detected_repos: list[dict] | None = None,
-) -> tuple[list[str], list[tuple[str, str]]]:
-    """Return ``(ordered_candidate_slugs, learned_worker_paths)`` from repo/path signals."""
+) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """Return ``(strong_slugs, weak_cwd_slugs, learned_worker_paths)``.
+
+    Strong evidence comes from files/repos actively touched in the transcript
+    (``detected_repos``) or an explicit git remote URL. Startup ``cwd`` alone is
+    treated as a weak hint so ad-hoc troubleshooting launched inside a repo dir
+    does not force-bind into that project.
+    """
     by_norm_remote: dict[str, str] = {}
     by_repo_basename: dict[str, list[str]] = {}
     for p in projects:
@@ -203,33 +209,41 @@ def match_project_candidates(
             if base:
                 by_repo_basename.setdefault(base, []).append(slug)
 
-    scores: dict[str, int] = {}
+    strong_scores: dict[str, int] = {}
+    weak_scores: dict[str, int] = {}
     learned_paths: list[tuple[str, str]] = []
 
-    repos_to_check = list(detected_repos or [])
-    if git_root or git_remote_url:
+    repos_to_check: list[tuple[dict, bool]] = [(rep, True) for rep in (detected_repos or []) if isinstance(rep, dict)]
+    if git_remote_url:
         repos_to_check.insert(
             0,
-            {
-                "root": git_root,
-                "remote_url": git_remote_url,
-                "hits": 5,
-            },
+            (
+                {
+                    "root": git_root,
+                    "remote_url": git_remote_url,
+                    "hits": 5,
+                },
+                True,
+            ),
         )
+    elif git_root:
+        # git_root without detected_repos or remote_url is only a startup-directory hint
+        repos_to_check.append(({"root": git_root, "remote_url": "", "hits": 1}, False))
 
-    for idx, rep in enumerate(repos_to_check):
+    for idx, (rep, is_strong) in enumerate(repos_to_check):
+        target_scores = strong_scores if is_strong else weak_scores
         weight = max(1, 10 - idx * 2) + min(10, int(rep.get("hits") or 0))
         r_root = str(rep.get("root") or "").strip().rstrip("/")
         r_remote = normalize_git_remote(str(rep.get("remote_url") or ""))
         if r_remote and r_remote in by_norm_remote:
             slug = by_norm_remote[r_remote]
-            scores[slug] = scores.get(slug, 0) + 100 + weight
+            strong_scores[slug] = strong_scores.get(slug, 0) + 100 + weight
             if worker_id and r_root:
                 learned_paths.append((slug, f"{worker_id}:{r_root}"))
         elif r_remote:
             base = r_remote.rsplit("/", 1)[-1]
             for slug in by_repo_basename.get(base, []):
-                scores[slug] = scores.get(slug, 0) + 40 + weight
+                strong_scores[slug] = strong_scores.get(slug, 0) + 40 + weight
 
         if r_root:
             root_base = pathlib.PurePosixPath(r_root).name.lower()
@@ -241,9 +255,9 @@ def match_project_candidates(
                         lp_clean.startswith(f"{worker_id}:/")
                         and r_root.startswith(lp_clean.split(":", 1)[1] + "/")
                     ):
-                        scores[slug] = scores.get(slug, 0) + 90 + weight
+                        target_scores[slug] = target_scores.get(slug, 0) + 90 + weight
                 if slug == root_base:
-                    scores[slug] = scores.get(slug, 0) + 50 + weight
+                    target_scores[slug] = target_scores.get(slug, 0) + 50 + weight
 
     clean_cwd = (cwd or "").strip().rstrip("/")
     if clean_cwd and not _is_generic_cwd(clean_cwd):
@@ -256,12 +270,37 @@ def match_project_candidates(
                 if ":" in lp_clean and not lp_clean.startswith(f"{worker_id}:"):
                     continue
                 if raw_lp and (clean_cwd == raw_lp or clean_cwd.startswith(raw_lp + "/")):
-                    scores[slug] = scores.get(slug, 0) + 60
+                    weak_scores[slug] = weak_scores.get(slug, 0) + 60
             if slug == cwd_base:
-                scores[slug] = scores.get(slug, 0) + 25
+                weak_scores[slug] = weak_scores.get(slug, 0) + 25
 
-    ordered = [slug for slug, _ in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)]
-    return ordered[:6], learned_paths
+    strong_ordered = [slug for slug, _ in sorted(strong_scores.items(), key=lambda kv: kv[1], reverse=True)][:6]
+    strong_set = set(strong_ordered)
+    weak_ordered = [
+        slug for slug, _ in sorted(weak_scores.items(), key=lambda kv: kv[1], reverse=True) if slug not in strong_set
+    ][:4]
+    return strong_ordered, weak_ordered, learned_paths
+
+
+def match_project_candidates(
+    projects: list[dict],
+    *,
+    worker_id: str,
+    cwd: str = "",
+    git_root: str = "",
+    git_remote_url: str = "",
+    detected_repos: list[dict] | None = None,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Return ``(ordered_candidate_slugs, learned_worker_paths)`` from repo/path signals."""
+    strong, weak, learned_paths = match_project_evidence(
+        projects,
+        worker_id=worker_id,
+        cwd=cwd,
+        git_root=git_root,
+        git_remote_url=git_remote_url,
+        detected_repos=detected_repos,
+    )
+    return (strong + weak)[:6], learned_paths
 
 
 def _build_digest_prompt(
@@ -271,19 +310,26 @@ def _build_digest_prompt(
     prior_session_id: str,
     pinned_session_id: str = "",
     candidate_slugs: list[str],
+    strong_candidate_slugs: list[str] | None = None,
+    weak_cwd_slugs: list[str] | None = None,
     projects: list[dict],
     sessions: list[dict],
     episodes_by_session: dict[str, list[dict]],
 ) -> list[dict]:
     relevant_projects = []
-    cand_set = set(candidate_slugs)
+    strong_list = list(strong_candidate_slugs) if strong_candidate_slugs is not None else list(candidate_slugs)
+    weak_list = list(weak_cwd_slugs) if weak_cwd_slugs is not None else []
+    cand_set = set(candidate_slugs) | set(strong_list) | set(weak_list)
     for p in projects:
-        if p["status"] == "archived" and p["slug"] not in cand_set:
+        p_status = str(p.get("status") or "active")
+        # Exclude cold/dormant/paused/archived projects unless explicitly matched by evidence
+        if p_status in ("archived", "dormant", "paused") and p["slug"] not in cand_set:
             continue
         relevant_projects.append(
             {
                 "slug": p["slug"],
                 "name": p["name"],
+                "status": p_status,
                 "repo_url": p.get("repo_url") or "",
                 "local_paths": (p.get("local_paths") or [])[:4],
             }
@@ -342,6 +388,8 @@ def _build_digest_prompt(
         "prior_linked_session_id": prior_session_id,
         "pinned_session_id": pinned_session_id,
         "candidate_project_slugs": candidate_slugs,
+        "strong_project_candidates": strong_list,
+        "weak_cwd_hints": weak_list,
         "known_projects": relevant_projects[:30],
         "existing_sessions": session_views,
         "dialogue_delta": delta.get("dialogue_md") or "",
@@ -385,7 +433,7 @@ def _build_digest_prompt(
         "4. Use `skip` for trivial one-off Q&A, quick config checks, or casual chat without ongoing tasks.\n"
         "5. Match the user's primary language (Chinese by default, keeping identifiers/paths/PR numbers verbatim).\n"
         "6. If `pinned_session_id` is non-empty, the user EXPLICITLY launched this window bound to that Logical Session — ALWAYS set `disposition=\"update_session\"` and `target_session_id=pinned_session_id` (unless `dialogue_delta` is purely empty/trivial).\n"
-        "7. NEVER force-fit an unrelated topic (especially sessions started in generic dirs like `~/.config` or `$HOME`) into an unrelated slug from `known_projects`; set `project_slug` to `\"\"` if no existing project truly matches."
+        "7. NEVER force-fit an unrelated or ad-hoc troubleshooting topic into a slug from `weak_cwd_hints` or `known_projects` merely because the terminal happened to start in that directory; set `project_slug` to `\"\"` (or `disposition=\"skip\"` for one-off checks) unless the dialogue actually works on that project's codebase/goals."
     )
     return [
         {"role": "system", "content": system},
@@ -425,11 +473,12 @@ def sync_logical_sessions(
     max_batch_passes: int | None = None,
     max_chars_per_file: int = 12000,
     stale_days: int = 7,
+    cool_project_days: int = 14,
     export_dir: str | pathlib.Path | None = None,
     blocking: bool = True,
     now_ts: float | None = None,
 ) -> dict:
-    """Poll online dev workers, auto-pause 7d stale sessions, and digest transcript deltas."""
+    """Poll online dev workers, auto-pause 7d stale sessions, auto-cool idle projects, and digest deltas."""
     with _acquire_sync_lock(store, blocking=blocking) as acquired:
         if not acquired:
             return {
@@ -437,6 +486,7 @@ def sync_logical_sessions(
                 "skipped": True,
                 "reason": "sync_in_progress",
                 "auto_paused": [],
+                "auto_cooled_projects": [],
                 "workers_scanned": [],
                 "updated_sessions": [],
                 "created_sessions": [],
@@ -454,12 +504,18 @@ def sync_logical_sessions(
             stale_cutoff = (now_dt - timedelta(days=int(stale_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
             auto_paused = store.auto_pause_stale_sessions(stale_cutoff, actor="session_sync")
 
+        auto_cooled_projects: list[dict] = []
+        if cool_project_days > 0:
+            cool_cutoff = (now_dt - timedelta(days=int(cool_project_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+            auto_cooled_projects = store.auto_cool_stale_projects(cool_cutoff, actor="session_sync")
+
         if hub is None:
             return {
                 "ok": True,
                 "skipped": True,
                 "reason": "no_hub",
                 "auto_paused": auto_paused,
+                "auto_cooled_projects": auto_cooled_projects,
                 "workers_scanned": [],
                 "updated_sessions": [],
                 "created_sessions": [],
@@ -617,7 +673,7 @@ def sync_logical_sessions(
                         skipped_deltas += 1
                         continue
 
-                    cand_slugs, learned_paths = match_project_candidates(
+                    strong_slugs, weak_slugs, learned_paths = match_project_evidence(
                         list(known_project_map.values()),
                         worker_id=wid,
                         cwd=cwd,
@@ -625,6 +681,7 @@ def sync_logical_sessions(
                         git_remote_url=git_remote,
                         detected_repos=detected_repos,
                     )
+                    cand_slugs = (strong_slugs + weak_slugs)[:6]
                     for p_slug, w_path in learned_paths:
                         p_obj = known_project_map.get(p_slug)
                         if p_obj and w_path not in (p_obj.get("local_paths") or []):
@@ -667,11 +724,12 @@ def sync_logical_sessions(
                     if not cwd and prior_cursor and prior_cursor.get("cwd"):
                         cwd = prior_cursor["cwd"]
                         if not cand_slugs:
-                            cand_slugs, _ = match_project_candidates(
+                            strong_slugs, weak_slugs, _ = match_project_evidence(
                                 list(known_project_map.values()),
                                 worker_id=wid,
                                 cwd=cwd,
                             )
+                            cand_slugs = (strong_slugs + weak_slugs)[:6]
 
                     # Reload live active/paused sessions so sequential deltas in one run see fresh state
                     live_sessions = [
@@ -695,6 +753,8 @@ def sync_logical_sessions(
                         prior_session_id=prior_sid,
                         pinned_session_id=pinned_sid,
                         candidate_slugs=cand_slugs,
+                        strong_candidate_slugs=strong_slugs,
+                        weak_cwd_slugs=weak_slugs,
                         projects=list(known_project_map.values()),
                         sessions=live_sessions,
                         episodes_by_session=episodes_by_sid,
@@ -710,16 +770,21 @@ def sync_logical_sessions(
                         errors.append(f"{store_ckey}: digest failed: {exc}")
                         continue
 
-                    # The LLM call is already done. Persist all digest effects
-                    # and the cursor atomically, with no I/O to the worker here.
+                    # Resolve digest outside SQLite; commit the session, chapter and
+                    # cursor together. The writer lock keeps archive finalization
+                    # from racing the decision to append to a hot chapter.
                     with store.transcript_write_batch():
+                        has_proj_key = "project_slug" in parsed
                         raw_proj = str(parsed.get("project_slug") or "").strip().lower()
                         if raw_proj in known_project_map:
                             eff_proj = raw_proj
-                        elif not raw_proj and _is_generic_cwd(cwd) and not detected_repos:
+                        elif has_proj_key and raw_proj == "":
+                            # Respect explicit LLM decision that this is an unscoped/temporary conversation
+                            # rather than force-binding to weak startup cwd hints.
                             eff_proj = ""
                         else:
-                            eff_proj = cand_slugs[0] if cand_slugs else ""
+                            # Only fall back to STRONG evidence (touched repos / git remote), never weak startup cwd
+                            eff_proj = strong_slugs[0] if strong_slugs else ""
 
                         # Optional pull_only memory extraction (allowed even when disposition == 'skip')
                         mem_obj = parsed.get("memory")
@@ -815,6 +880,10 @@ def sync_logical_sessions(
                         p_next = [str(x).strip() for x in (parsed.get("next_actions") or []) if str(x).strip()][:5]
                         p_open = [str(x).strip() for x in (parsed.get("open_questions") or []) if str(x).strip()][:5]
 
+                        if eff_proj and eff_proj in known_project_map and known_project_map[eff_proj].get("status") == "dormant":
+                            warmed_p = store.upsert_project(eff_proj, status="active", actor="session_sync")
+                            known_project_map[eff_proj] = warmed_p
+
                         if disp == "update_session" and target_sess is not None:
                             merged_workers = list(dict.fromkeys([*(target_sess.get("linked_workers") or []), wid]))
                             updated_sess = store.update_session(
@@ -884,6 +953,7 @@ def sync_logical_sessions(
                             latest_ep
                             if (
                                 latest_ep is not None
+                                and not latest_ep.get("archive_uri")
                                 and latest_ep.get("worker_id") == wid
                                 and latest_ep.get("native_session_id") == native_id
                                 and int(latest_ep.get("dialogue_chars") or 0) + len(dialogue_md) <= MAX_EPISODE_DIALOGUE_CHARS - 200
@@ -922,7 +992,7 @@ def sync_logical_sessions(
                                 {"episode_id": ep_saved["episode_id"], "session_id": final_sid, "title": ep_saved["title"], "mode": "created"}
                             )
 
-                        # Include the cursor in the same commit as the session and episode.
+                        # Commit cursor advance ONLY after session + episode writes succeeded
                         store.upsert_transcript_cursor(
                             cursor_key=store_ckey,
                             worker_id=wid,
@@ -939,7 +1009,15 @@ def sync_logical_sessions(
 
             pending_workers = [w for w in eligible_workers if str(w["worker_id"]) in workers_with_more]
 
-        if export_dir and (auto_paused or updated_sessions or created_sessions or closed_sessions or episodes_recorded or memories_added):
+        if export_dir and (
+            auto_paused
+            or auto_cooled_projects
+            or updated_sessions
+            or created_sessions
+            or closed_sessions
+            or episodes_recorded
+            or memories_added
+        ):
             try:
                 store.export_markdown(export_dir)
             except Exception:
@@ -950,6 +1028,7 @@ def sync_logical_sessions(
             "skipped": False,
             "llm_model": llm_model,
             "auto_paused": auto_paused,
+            "auto_cooled_projects": auto_cooled_projects,
             "workers_scanned": workers_scanned,
             "skipped_deltas": skipped_deltas,
             "updated_sessions": updated_sessions,
@@ -974,12 +1053,13 @@ def format_sync_report(res: dict) -> str:
     updated = res.get("updated_sessions") or []
     episodes = res.get("episodes_recorded") or []
     paused = res.get("auto_paused") or []
+    cooled = res.get("auto_cooled_projects") or []
     errors = res.get("errors") or []
 
     lines = [
         f"🔄 **Logical Session 同步完成**（扫描机器：{', '.join(f'`{w}`' for w in workers) or '无在线开发机'}）"
     ]
-    if not created and not updated and not paused:
+    if not created and not updated and not paused and not cooled:
         lines.append("- 本次无新增实质对话增量（已是最新状态）。")
     for s in created:
         proj = f" (`{s['project_slug']}`)" if s.get("project_slug") else ""
@@ -993,6 +1073,9 @@ def format_sync_report(res: dict) -> str:
         lines.append(f"- 📚 历史章节：新增 {len(new_eps)} 章，续写 {len(app_eps)} 章")
     if paused:
         lines.append(f"- 💤 静默转暂停（>7天未动）：{', '.join(f'`{sid}`' for sid in paused)}")
+    if cooled:
+        cooled_str = ", ".join(f"`{c['slug']}`" for c in cooled)
+        lines.append(f"- 🧊 项目自动变冷（dormant）：{cooled_str}")
     if errors:
         lines.append(f"- ⚠️ 告警：{'; '.join(errors[:2])}")
     return "\n".join(lines)
