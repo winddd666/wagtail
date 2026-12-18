@@ -90,12 +90,63 @@ class SourceWatchersMixin:
                             "payload": {"worker_id": wid, "online": True},
                         }
                     )
-            # Report job completion: normal finish if stayed online; post-recovery notice if gone after reconnect.
+            # Report job completion with 0-LLM terminal status inspection to prevent alert storms:
+            # - User/agent-cancelled jobs (`status == "cancelled"`) are silent by default;
+            # - Short interactive `shell:` jobs that succeeded (< min_job_notify_s) are silent;
+            # - Normal `succeeded` jobs never trigger dual-model ops investigation.
             if cur_online and old_jobs:
                 cur_jobs_set = set(cur.get("active_jobs") or [])
                 finished = sorted(set(old_jobs) - cur_jobs_set)
+                notify_cancelled = bool(cfg.get("notify_cancelled_jobs", False))
+                min_shell_notify_s = float(cfg.get("min_shell_job_notify_s", 120.0))
                 for jid in finished:
-                    if old_online:
+                    job_status = ""
+                    job_label = ""
+                    job_elapsed_s: float | None = None
+                    job_exit_code = None
+                    job_reason = ""
+                    if hasattr(self.hub, "run_readonly_task"):
+                        try:
+                            resp = self.hub.run_readonly_task(wid, "job_status", {"job_id": jid}, wait_s=5.0)
+                            if isinstance(resp, dict) and resp.get("status") == "completed":
+                                info = resp.get("result") or {}
+                                if isinstance(info, dict):
+                                    job_status = str(info.get("status") or "").strip().lower()
+                                    job_label = str(info.get("label") or "").strip()
+                                    job_reason = str(info.get("reason") or "").strip().lower()
+                                    job_exit_code = info.get("exit_code")
+                                    if info.get("elapsed_s") is not None:
+                                        try:
+                                            job_elapsed_s = float(info["elapsed_s"])
+                                        except (TypeError, ValueError):
+                                            job_elapsed_s = None
+                        except Exception:
+                            pass
+
+                    if job_status == "cancelled" and not notify_cancelled:
+                        continue
+                    if (
+                        job_status == "succeeded"
+                        and job_label.startswith("shell:")
+                        and job_elapsed_s is not None
+                        and job_elapsed_s < min_shell_notify_s
+                    ):
+                        continue
+
+                    is_failure = job_status in ("failed", "timed_out", "error") or (
+                        job_status not in ("succeeded", "cancelled", "")
+                    )
+                    should_investigate = bool(rule.get("investigate_on_alert")) and (
+                        is_failure or (not job_status and not old_online)
+                    )
+                    if job_status == "succeeded":
+                        title = f"[集群] {wid} 后台任务已完成"
+                        elapsed_note = f"（耗时 {int(job_elapsed_s)}s）" if job_elapsed_s is not None else ""
+                        summary = f"任务 {jid} 已正常完成{elapsed_note}"
+                    elif is_failure:
+                        title = f"[集群] {wid} 后台任务异常结束（{job_status}）"
+                        summary = f"任务 {jid} 终态={job_status} exit_code={job_exit_code} reason={job_reason or '-'}"
+                    elif old_online:
                         title = f"[集群] {wid} 后台任务结束"
                         summary = f"任务 {jid} 已从 active_jobs 结束（可用 remote_job_status 查终态）"
                     else:
@@ -110,8 +161,9 @@ class SourceWatchersMixin:
                             "payload": {
                                 "worker_id": wid,
                                 "job_id": jid,
+                                "job_status": job_status,
                                 "recovered_from_offline": not old_online,
-                                "investigate": bool(rule.get("investigate_on_alert")),
+                                "investigate": should_investigate,
                             },
                         }
                     )

@@ -1495,6 +1495,62 @@ class TestUnifiedWatcher(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_cluster_workers_silences_cancelled_and_short_shell_jobs_and_investigates_only_failures(self) -> None:
+        daytime = dt.datetime(2026, 12, 18, 12, 0, tzinfo=SH_TZ)
+        job_states = {
+            "job-cancel": {"status": "cancelled", "exit_code": -2, "reason": "requested", "label": "shell:python exp.py", "elapsed_s": 40.0},
+            "job-short": {"status": "succeeded", "exit_code": 0, "reason": "completed", "label": "shell:python test.py", "elapsed_s": 35.0},
+            "job-long-ok": {"status": "succeeded", "exit_code": 0, "reason": "completed", "label": "shell:python train.py", "elapsed_s": 600.0},
+            "job-fail": {"status": "failed", "exit_code": 1, "reason": "error", "label": "shell:python train.py", "elapsed_s": 25.0},
+        }
+
+        class _JobStatusHub:
+            def __init__(self, active: list[str]):
+                self.active = list(active)
+
+            def list_workers(self):
+                return [{"worker_id": "nju-beast", "online": True, "active_jobs": list(self.active)}]
+
+            def run_readonly_task(self, _wid: str, task_type: str, payload: dict, **_kw):
+                if task_type == "job_status":
+                    return {"status": "completed", "result": job_states[payload["job_id"]]}
+                return {"status": "failed"}
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            hub = _JobStatusHub(["job-cancel", "job-short", "job-long-ok", "job-fail"])
+            w = UnifiedWatcher(st, hub=hub)  # type: ignore[arg-type]
+            try:
+                st.upsert_rule(
+                    rule_id="cluster-noise-test",
+                    kind="cluster_workers",
+                    name="Cluster Health",
+                    config={},
+                    interval_s=60,
+                    cooldown_s=0,
+                    priority="urgent",
+                    investigate_on_alert=True,
+                )
+                # Baseline with all 4 jobs active
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+
+                # All 4 jobs finish
+                hub.active = []
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                ev_by_job = {e["payload"]["job_id"]: e for e in r2["immediate"]}
+
+                # Cancelled & short succeeded shell jobs are silenced completely
+                self.assertNotIn("job-cancel", ev_by_job)
+                self.assertNotIn("job-short", ev_by_job)
+                # Long succeeded job notifies WITHOUT triggering ops investigation
+                self.assertIn("job-long-ok", ev_by_job)
+                self.assertFalse(ev_by_job["job-long-ok"]["payload"]["investigate"])
+                # Failed job alerts AND triggers ops investigation
+                self.assertIn("job-fail", ev_by_job)
+                self.assertTrue(ev_by_job["job-fail"]["payload"]["investigate"])
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()
