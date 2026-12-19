@@ -17,7 +17,7 @@ import urllib.request
 from typing import Any
 
 from .protocol import load_token_file
-from .tg_api import TelegramAPI
+from .tg_api import TelegramAPI, TelegramAPIError
 from .tg_format import chunk_telegram_text, markdown_to_telegram_html
 
 
@@ -114,8 +114,15 @@ class WagtailTelegramAdapter:
 
     def _send_chunk(self, chat_id: int, chunk: str) -> None:
         try:
-            self.api.send_message(chat_id, markdown_to_telegram_html(chunk), parse_mode="HTML")
+            html = markdown_to_telegram_html(chunk)
         except Exception:
+            self.api.send_message(chat_id, chunk)
+            return
+        try:
+            self.api.send_message(chat_id, html, parse_mode="HTML")
+        except TelegramAPIError as exc:
+            if not exc.rejected_markup:
+                raise
             self.api.send_message(chat_id, chunk)
 
     def _send_rendered(self, chat_id: int, text: str) -> None:
