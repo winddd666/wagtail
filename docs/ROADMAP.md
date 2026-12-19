@@ -108,9 +108,17 @@ Approved Autonomous Engine specification: [docs/AUTONOMOUS-TASK-ENGINE.md](./AUT
 2. **Unified `EventBus` & Trigger Engine (`PR #32`)**: Route `watcher.*`, `channel.*.attachment`, `worker.*`, and `webhook.*` events through 0-LLM filters, `dedup_key` idempotency, `cooldown_s`, and hourly circuit breakers.
 3. **`worker_agent` Headless CLI Delegation (`PR #33`)**: Let `WagtailBrain` delegate heavy multi-file engineering/research tasks to isolated `codexp` / `agyp` runs on primary dev hosts and auto-poll until completion.
 
-### `v3.3.0` — WeChat Channel Expansion, Qoder Multimodal, Memory Kernel v2 & Security Hardening (Phase 3 Closure)
+### `v3.3.0` — Memory Kernel v2, Mobile Multimodal & Web Tools (Done)
 
-1. **WeChat Channel Expansion & Qoder Vision Multimodal**: Build on top of `PR #12` to expand WeChat commands (`/new`, `/sessions`, notifications/outbox), pass inbound images directly to Qoder native multimodal models (`qfmodel` / `dfmodel` / `qmodel_latest`, zero local VLM deployment needed), and connect inbound/outbound file workflows via `remote_transfer` & `link_create`.
-2. **Memory Kernel v2 & Cold Archival (Issue #10)**: Hybrid retrieval (FTS5 + embeddings), confidence decay, bidirectional Markdown sync, and `.jsonl.gz` cold transcript archival via `rclone copy`.
-3. **Security Hardening (Deferred from Issue #5 Group B)**: OAuth 2.1 fine-grained scopes, DCR `/oauth/register` abuse protection, constant-time `ingest.token` & `channel_bridge.token` checks, SSRF egress guardrails, `script` watcher sandboxing, and Hub metadata/response size caps.
-4. **Polish & UX (Issue #8)**: Brief card typography, message tone/copy, and quick `/snooze` / `/defer` controls.
+1. **Memory Kernel v2, Ad-Hoc Binding Fixes & Cold Archival (`PR #34`)**: Hybrid retrieval (FTS5 + optional OpenAI-compat embeddings / zero-dependency CJK n-gram fallback via RRF), time-decayed `effective_confidence` + `verify_memory()`, strong/weak project evidence separation + `session_manage(action="rebind")`, automatic project cooling (`dormant`) & archive candidates, bidirectional anchored Markdown sync, and Issue #10 `.jsonl.gz` + `rclone copy` cold episode archival.
+2. **WeChat Multimodal Vision, Expanded Commands & Dual-Channel Relay (`PR #35`)**: Inbound/outbound `ITEM_IMAGE` encryption & Qoder native `image_url` multimodal pipeline (zero local VLM, compact text-only history), `/sessions`/`/tasks`/`/brief` commands, and cross-process file-backed `WeixinOutboxRelay` (`POST /api/v1/channel/outbox/pull`).
+3. **TG/WeChat Bidirectional Media, Voice ASR & SSRF-Safe Web Tools (`PR #36`)**: Telegram `getFile`/`download_file`/`sendPhoto`/`sendDocument` + inbound photo/document/voice handling, WeChat `ITEM_VOICE` ASR & outbound `image_path`/`file_path` outbox delivery, plus pure-stdlib `web_fetch` (per-hop IP-pinned anti-DNS-rebinding SSRF guard) & `web_search` (`web` tool pack).
+4. **Watcher Noise & Context Continuity Fixes (`PR #38`)**: 0-LLM `job_status` terminal probe silences cancelled & short interactive shell jobs (investigating failures only), and proactive watcher/brief notifications are atomically persisted into chat `recent_turns` via `SessionStore.mutate()`.
+
+---
+
+## Phase 4 — Security, Auth & Privacy Architecture (`v4.0.0`)
+
+1. **Security & Auth Hardening (Deferred from Issue #5 Group B)**: OAuth 2.1 fine-grained scopes, DCR `/oauth/register` abuse protection & client caps, strict `redirect_uri`/PKCE checks, constant-time `ingest.token` & `channel_bridge.token` enforcement, cluster-wide SSRF egress guardrails, `script` watcher env sandboxing, and Hub metadata/response caps.
+2. **Private Memory Protection**: Pre-write secret/PII scrubbing, sensitivity partitioning, and encrypted cold archival (`rclone crypt` / client-side encryption).
+3. **Polish & UX (Issue #8)** and optional browser conversation sync / MCP Client expansion.
