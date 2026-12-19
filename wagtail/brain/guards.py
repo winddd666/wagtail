@@ -28,6 +28,8 @@ _ACTION_WRITE_TOOLS: dict[str, frozenset[str]] = {
     "memory_manage": frozenset({"remember", "forget", "upsert_project"}),
     "session_manage": frozenset({"create", "fork", "pause", "close", "archive", "sync"}),
     "watch_manage": frozenset({"upsert", "enable", "disable", "delete"}),
+    "config_manage": frozenset({"set", "rollback"}),
+    "task_manage": frozenset({"create", "pause", "resume", "cancel", "run_now"}),
 }
 
 

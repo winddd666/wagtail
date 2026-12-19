@@ -10,15 +10,17 @@ import hashlib
 import hmac
 import html
 import json
+import mimetypes
 import os
 import pathlib
+import re
 import secrets
 import sys
 import threading
 import time
 import urllib.parse
 
-from tool_registry import ToolRegistry
+from tool_registry import Parameter, Tool, ToolRegistry
 
 from .calendar_tools import configured_calendar_tools
 from .core_state import WagtailCoreStore
@@ -29,6 +31,8 @@ from .watcher import WatchStore
 from .protocol import (
     APPROVAL_TTL_S,
     MAX_BODY_BYTES,
+    MAX_TRANSFER_CHUNK_BYTES,
+    MAX_TRANSFER_FILE_BYTES,
     generate_token,
     hash_token,
     load_token_file,
@@ -594,9 +598,156 @@ class MCPGatewayState:
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
+        self._session_bindings: dict[str, str] = {}
         self._pending_approvals: dict[str, dict] = {}
+        self._download_links: dict[str, dict] = {}
         self._calendar_tools = configured_calendar_tools()
         self._tool_specs = self._build_tool_specs()
+
+    def _prune_download_links_locked(self) -> None:
+        now = time.time()
+        self._download_links = {
+            tok: rec
+            for tok, rec in self._download_links.items()
+            if float(rec.get("expires_at", 0)) > now
+            and not rec.get("revoked")
+            and int(rec.get("downloads_used", 0)) < int(rec.get("max_downloads", 1))
+        }
+
+    def _link_create(
+        self,
+        worker_id: str,
+        path: str,
+        ttl_s: int = 900,
+        max_downloads: int = 1,
+        filename: str | None = None,
+    ) -> str:
+        wid = (worker_id or "").strip()
+        clean_path = (path or "").strip()
+        if not wid or not clean_path:
+            return "错误：link_create 必须提供非空 worker_id 与 path。"
+        eff_ttl = max(10, min(86400, int(ttl_s)))
+        eff_max = max(1, min(20, int(max_downloads)))
+
+        try:
+            probe = self.hub.run_readonly_task(
+                wid,
+                "file_chunk_read",
+                {"path": clean_path, "offset": 0, "max_bytes": 1},
+            )
+        except Exception as exc:
+            return f"错误：{exc}"
+        if probe.get("status") != "completed":
+            return f"错误：预检文件失败：{probe.get('error') or probe.get('status')}"
+        p_res = probe.get("result") or {}
+        total_size = int(p_res.get("total_size", 0))
+        if total_size > MAX_TRANSFER_FILE_BYTES:
+            return f"错误：文件大小 {total_size} 字节超过上限 {MAX_TRANSFER_FILE_BYTES} 字节。"
+
+        raw_name = (filename or p_res.get("filename") or pathlib.PurePosixPath(clean_path).name or "download.bin").strip()
+        safe_name = re.sub(r'[\r\n\x00/\\"]', "_", raw_name)[:180] or "download.bin"
+
+        link_id = "dl-" + secrets.token_hex(6)
+        token = secrets.token_urlsafe(24)
+        expires_at = time.time() + eff_ttl
+        rec = {
+            "link_id": link_id,
+            "token": token,
+            "worker_id": wid,
+            "path": clean_path,
+            "filename": safe_name,
+            "total_size": total_size,
+            "expires_at": expires_at,
+            "max_downloads": eff_max,
+            "downloads_used": 0,
+            "revoked": False,
+        }
+        with self._lock:
+            self._prune_download_links_locked()
+            if len(self._download_links) >= 128:
+                oldest_tok = next(iter(self._download_links))
+                self._download_links.pop(oldest_tok, None)
+            self._download_links[token] = rec
+
+        return json.dumps(
+            {
+                "ok": True,
+                "link_id": link_id,
+                "url": f"{self.public_url}/dl/{token}",
+                "worker_id": wid,
+                "path": clean_path,
+                "filename": safe_name,
+                "total_size": total_size,
+                "ttl_s": eff_ttl,
+                "expires_at": int(expires_at),
+                "max_downloads": eff_max,
+            },
+            ensure_ascii=False,
+        )
+
+    def _link_revoke(self, link_id: str) -> str:
+        target = (link_id or "").strip()
+        if not target:
+            return "错误：link_revoke 必须提供非空 link_id。"
+        revoked = False
+        with self._lock:
+            self._prune_download_links_locked()
+            for tok, rec in list(self._download_links.items()):
+                if rec.get("link_id") == target or tok == target:
+                    rec["revoked"] = True
+                    self._download_links.pop(tok, None)
+                    revoked = True
+                    break
+        return json.dumps({"ok": True, "link_id": target, "revoked": revoked}, ensure_ascii=False)
+
+    def acquire_download_link(self, token: str) -> tuple[dict | None, str]:
+        now = time.time()
+        with self._lock:
+            rec = self._download_links.get(token)
+            if rec is None:
+                return None, "not_found"
+            if rec.get("revoked"):
+                self._download_links.pop(token, None)
+                return None, "revoked"
+            if float(rec.get("expires_at", 0)) <= now:
+                self._download_links.pop(token, None)
+                return None, "expired"
+            used = int(rec.get("downloads_used", 0))
+            max_dl = int(rec.get("max_downloads", 1))
+            if used >= max_dl:
+                self._download_links.pop(token, None)
+                return None, "exhausted"
+            rec["downloads_used"] = used + 1
+            snap = dict(rec)
+            if rec["downloads_used"] >= max_dl:
+                self._download_links.pop(token, None)
+            return snap, "ok"
+
+    def _make_link_tools(self) -> list[Tool]:
+        return [
+            Tool(
+                "link_create",
+                "为受管机器 allowed_roots 内的文件生成一个带有效期、可限制次数且可随时撤销的临时 HTTPS 下载链接（支持二进制与大文件，网页端/手机可直接点击下载）。",
+                {
+                    "worker_id": Parameter("源机器 worker_id，例如 laptop-arch 或 nju-beast。"),
+                    "path": Parameter("源机器 allowed_roots 内的文件路径。"),
+                    "ttl_s": Parameter("链接有效期秒数（10..86400，默认 900 即 15 分钟）。", "integer", required=False),
+                    "max_downloads": Parameter("允许最大下载次数（1..20，默认 1 一次性链接）。", "integer", required=False),
+                    "filename": Parameter("可选下载保存文件名。", required=False),
+                },
+                self._link_create,
+                concurrency="exclusive",
+            ),
+            Tool(
+                "link_revoke",
+                "立即撤销一个通过 link_create 创建的临时下载链接。",
+                {
+                    "link_id": Parameter("link_create 返回的 link_id（如 dl-...）。"),
+                },
+                self._link_revoke,
+                concurrency="exclusive",
+            ),
+        ]
 
     def _make_toolsets(self) -> tuple[MultiMachineTools, CoreStateTools]:
         mt = MultiMachineTools(self.hub, allow_direct_named_tasks=self.allow_direct_named_tasks)
@@ -611,7 +762,7 @@ class MCPGatewayState:
     def _build_tool_specs(self) -> list[dict]:
         mt, ct = self._make_toolsets()
         specs = []
-        for tool in [*mt.tools(), *ct.tools(), *self._calendar_tools]:
+        for tool in [*mt.tools(), *ct.tools(), *self._make_link_tools(), *self._calendar_tools]:
             fn = tool.schema()["function"]
             specs.append({
                 "name": fn["name"],
@@ -635,6 +786,110 @@ class MCPGatewayState:
             return
         with self._lock:
             self._sessions.pop(sid, None)
+            self._session_bindings.pop(sid, None)
+
+    def _bind_logical_session(self, mcp_session_id: str | None, logical_session_id: str | None) -> None:
+        if not mcp_session_id:
+            return
+        with self._lock:
+            if logical_session_id:
+                self._session_bindings[mcp_session_id] = logical_session_id
+            else:
+                self._session_bindings.pop(mcp_session_id, None)
+
+    def _get_bound_logical_session(self, mcp_session_id: str | None) -> str | None:
+        if not mcp_session_id:
+            return None
+        with self._lock:
+            return self._session_bindings.get(mcp_session_id)
+
+    @staticmethod
+    def _summarize_activity(tool_name: str, arguments: dict) -> tuple[str, str]:
+        wid = str(arguments.get("worker_id") or arguments.get("dst_worker_id") or "").strip()
+        if tool_name in ("remote_write_file", "remote_edit_file"):
+            path = str(arguments.get("path") or "").strip()
+            return wid, f"{tool_name} {path}"
+        if tool_name == "remote_transfer":
+            s_w = str(arguments.get("src_worker_id") or "").strip()
+            s_p = str(arguments.get("src_path") or "").strip()
+            d_w = str(arguments.get("dst_worker_id") or "").strip()
+            d_p = str(arguments.get("dst_path") or "").strip()
+            return d_w or s_w, f"transfer {s_w}:{s_p} -> {d_w}:{d_p}"
+        if tool_name == "remote_shell":
+            cmd = " ".join(str(arguments.get("command") or "").split())[:140]
+            cwd = str(arguments.get("cwd") or "").strip()
+            prefix = f"shell({cwd}): " if cwd else "shell: "
+            return wid, f"{prefix}{cmd}"
+        if tool_name == "run_remote_task":
+            return wid, f"run_task {arguments.get('task_name') or ''}"
+        if tool_name == "cancel_remote_job":
+            return wid, f"cancel_job {arguments.get('job_id') or ''}"
+        if tool_name == "link_create":
+            return wid, f"link_create {arguments.get('path') or ''}"
+        if tool_name in ("propose_remote_action", "propose_tmux_action"):
+            return wid, f"{tool_name} {arguments.get('action') or ''}"
+        return wid, tool_name
+
+    def _track_mcp_session_activity(
+        self,
+        mcp_session_id: str | None,
+        client_id: str | None,
+        tool_name: str,
+        arguments: dict,
+        result_text: str,
+        is_error: bool,
+    ) -> None:
+        if not mcp_session_id:
+            return
+        if tool_name == "session_manage" and not is_error:
+            act = str(arguments.get("action") or "").strip().lower()
+            if act in ("create", "resume", "fork"):
+                try:
+                    parsed = json.loads(result_text)
+                    sid = str((parsed.get("session") or {}).get("session_id") or "").strip()
+                    if sid:
+                        self._bind_logical_session(mcp_session_id, sid)
+                except Exception:
+                    pass
+            elif act in ("close", "archive"):
+                self._bind_logical_session(mcp_session_id, None)
+            return
+
+        if tool_name == "plan_manage" and not is_error:
+            sid = str(arguments.get("session_id") or "").strip()
+            if sid:
+                self._bind_logical_session(mcp_session_id, sid)
+            return
+
+        _TRACKED_TOOLS = {
+            "remote_write_file",
+            "remote_edit_file",
+            "remote_shell",
+            "remote_transfer",
+            "run_remote_task",
+            "cancel_remote_job",
+            "link_create",
+            "propose_remote_action",
+            "propose_tmux_action",
+        }
+        if tool_name not in _TRACKED_TOOLS:
+            return
+
+        bound_sid = self._get_bound_logical_session(mcp_session_id)
+        if not bound_sid:
+            return
+        wid, summary = self._summarize_activity(tool_name, arguments)
+        try:
+            self.core_store.record_session_activity(
+                bound_sid,
+                tool_name=tool_name,
+                worker_id=wid,
+                summary=summary,
+                ok=not is_error,
+                source_client=str(client_id or "mcp-web"),
+            )
+        except Exception:
+            pass
 
     def _prune_approvals_locked(self) -> None:
         now = time.time()
@@ -731,7 +986,10 @@ class MCPGatewayState:
                             "role, policy_mode, capabilities, and named_tasks. On sandbox_exec compute/dev machines "
                             "(e.g. nju-beast, laptop-arch), use remote_shell, remote_list_files, remote_grep, "
                             "remote_read_file, tmux_list, and tmux_capture directly; use propose_tmux_action (HITL) "
-                            "to create/control tmux sessions. On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
+                            "to create/control tmux sessions. After finishing a milestone or before ending a web turn, "
+                            "call plan_manage to checkpoint summary/next_actions and memory_manage(remember) for durable "
+                            "facts (mutating tool actions are also auto-logged to the bound Logical Session as a safety net). "
+                            "On small Tier-0 VPS nodes (vps-dmit, vps-hytron, vps-aliyun), "
                             "use host_metrics and run_remote_task with the node's role-tailored named_tasks."
                         )
                         if self.allow_direct_named_tasks
@@ -807,7 +1065,7 @@ class MCPGatewayState:
                 }, None
 
             mt, ct = self._make_toolsets()
-            registry = ToolRegistry([*mt.tools(), *ct.tools(), *self._calendar_tools])
+            registry = ToolRegistry([*mt.tools(), *ct.tools(), *self._make_link_tools(), *self._calendar_tools])
             prepared = registry.prepare(
                 {
                     "function": {
@@ -833,12 +1091,22 @@ class MCPGatewayState:
                     f"人类审批链接（请在浏览器中打开并输入口令确认或拒绝）：\n{approval_url}"
                 )
 
+            is_err = result_text.startswith("错误：")
+            self._track_mcp_session_activity(
+                session_id,
+                client_id,
+                tool_name,
+                arguments,
+                result_text,
+                is_err,
+            )
+
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "content": [{"type": "text", "text": result_text}],
-                    "isError": result_text.startswith("错误："),
+                    "isError": is_err,
                 },
             }, None
 
@@ -1301,6 +1569,93 @@ class _MCPHandler(BaseHTTPRequestHandler):
                 while not st.stop_event.wait(timeout=15.0):
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+
+        if path.startswith("/dl/"):
+            token = path[len("/dl/") :].strip("/")
+            if not token or "/" in token:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "invalid download link"})
+                return
+            rec, reason = st.acquire_download_link(token)
+            if rec is None:
+                status = HTTPStatus.GONE if reason in ("expired", "revoked", "exhausted") else HTTPStatus.NOT_FOUND
+                self._send_json(status, {"error": f"download link {reason}"}, headers={"Cache-Control": "no-store"})
+                return
+
+            wid = rec["worker_id"]
+            fpath = rec["path"]
+            fname = rec["filename"]
+            try:
+                first = st.hub.run_readonly_task(
+                    wid,
+                    "file_chunk_read",
+                    {"path": fpath, "offset": 0, "max_bytes": MAX_TRANSFER_CHUNK_BYTES},
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"upstream worker error: {exc}"})
+                return
+            if first.get("status") != "completed":
+                self._send_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": str(first.get("error") or first.get("status") or "upstream read failed")},
+                )
+                return
+
+            first_res = first.get("result") or {}
+            total_size = int(first_res.get("total_size", 0))
+            mime_type = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+            ascii_name = re.sub(r"[^A-Za-z0-9_.-]", "_", fname) or "download.bin"
+            utf8_name = urllib.parse.quote(fname, safe="")
+
+            self._trace_request(int(HTTPStatus.OK), detail=f"dl:{rec['link_id']}")
+            self.close_connection = True
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime_type)
+            self.send_header("Content-Length", str(total_size))
+            self.send_header(
+                "Content-Disposition",
+                f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}",
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            try:
+                chunk_b64 = str(first_res.get("data_b64") or "")
+                raw = base64.b64decode(chunk_b64.encode("ascii")) if chunk_b64 else b""
+                raw = raw[:total_size]
+                if raw:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                offset = len(raw)
+                eof = bool(first_res.get("eof", False))
+                while not eof and offset < total_size:
+                    nxt = st.hub.run_readonly_task(
+                        wid,
+                        "file_chunk_read",
+                        {"path": fpath, "offset": offset, "max_bytes": MAX_TRANSFER_CHUNK_BYTES},
+                    )
+                    if nxt.get("status") != "completed":
+                        break
+                    n_res = nxt.get("result") or {}
+                    if (
+                        int(n_res.get("total_size", -1)) != total_size
+                        or int(n_res.get("offset", -1)) != offset
+                    ):
+                        break
+                    n_b64 = str(n_res.get("data_b64") or "")
+                    n_raw = base64.b64decode(n_b64.encode("ascii")) if n_b64 else b""
+                    remaining = max(0, total_size - offset)
+                    if not n_raw or remaining == 0:
+                        break
+                    n_raw = n_raw[:remaining]
+                    self.wfile.write(n_raw)
+                    self.wfile.flush()
+                    offset += len(n_raw)
+                    eof = bool(n_res.get("eof", False))
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             return

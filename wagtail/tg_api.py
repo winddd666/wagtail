@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import json
+import mimetypes
+import pathlib
 import urllib.error
 import urllib.request
+
+from .web_tools import encode_multipart_form_data
 
 TG_API_BASE = "https://api.telegram.org"
 
@@ -120,6 +124,107 @@ class TelegramAPI:
         except Exception:
             return False
 
+    def _call_multipart(
+        self,
+        method: str,
+        fields: dict[str, str],
+        files: list[tuple[str, str, bytes, str]],
+        *,
+        timeout_s: float = 45.0,
+    ) -> dict:
+        url = f"{self._api_base}/bot{self._token}/{method}"
+        body, content_type = encode_multipart_form_data(fields, files)
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore")[:240]
+            except OSError:
+                pass
+            raise RuntimeError(f"Telegram API {method} HTTP {exc.code}: {err_body}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            msg = str(exc).replace(self._token, "<REDACTED>")
+            raise RuntimeError(f"Telegram API {method} network error: {msg}") from None
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = str(data.get("description") if isinstance(data, dict) else data)[:240]
+            raise RuntimeError(f"Telegram API {method} failed: {desc}")
+        return data
+
+    def get_file(self, file_id: str) -> dict:
+        return self._call("getFile", {"file_id": str(file_id)}, timeout_s=15.0).get("result") or {}
+
+    def download_file(self, file_path: str, *, max_bytes: int = 10 * 1024 * 1024, timeout_s: float = 35.0) -> bytes:
+        clean_rel = str(file_path or "").lstrip("/")
+        if not clean_rel or ".." in pathlib.PurePosixPath(clean_rel).parts:
+            raise ValueError("invalid Telegram file_path")
+        url = f"{self._api_base}/file/bot{self._token}/{clean_rel}"
+        req = urllib.request.Request(url, method="GET")
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > int(max_bytes):
+                        raise ValueError(f"Telegram file exceeds {max_bytes} byte limit")
+                    chunks.append(chunk)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Telegram file download HTTP {exc.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            msg = str(exc).replace(self._token, "<REDACTED>")
+            raise RuntimeError(f"Telegram file download error: {msg}") from None
+        return b"".join(chunks)
+
+    def send_photo(
+        self,
+        chat_id: int,
+        photo_path: str | pathlib.Path,
+        *,
+        caption: str = "",
+        disable_notification: bool = False,
+    ) -> dict:
+        p = pathlib.Path(photo_path)
+        raw = p.read_bytes()
+        mime = mimetypes.guess_type(p.name)[0] or "image/png"
+        fields: dict[str, str] = {"chat_id": str(int(chat_id))}
+        if caption:
+            fields["caption"] = caption[:1024]
+        if disable_notification:
+            fields["disable_notification"] = "true"
+        return self._call_multipart("sendPhoto", fields, [("photo", p.name, raw, mime)]).get("result") or {}
+
+    def send_document(
+        self,
+        chat_id: int,
+        file_path: str | pathlib.Path,
+        *,
+        caption: str = "",
+        filename: str | None = None,
+        disable_notification: bool = False,
+    ) -> dict:
+        p = pathlib.Path(file_path)
+        raw = p.read_bytes()
+        name = filename or p.name
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        fields: dict[str, str] = {"chat_id": str(int(chat_id))}
+        if caption:
+            fields["caption"] = caption[:1024]
+        if disable_notification:
+            fields["disable_notification"] = "true"
+        return self._call_multipart("sendDocument", fields, [("document", name, raw, mime)]).get("result") or {}
+
 
 DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "tmux", "description": "查看主力机活跃 tmux 窗格或绑定窗格输出"},
@@ -128,6 +233,7 @@ DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "send", "description": "向绑定窗格直接发送一行指令或 prompt"},
     {"command": "key", "description": "向绑定窗格发送按键（Enter / Escape / C-c / BTab 等）"},
     {"command": "watch", "description": "查看后台 0-LLM 雷达规则"},
+    {"command": "tasks", "description": "查看自主任务面板与后台定时/轮询队列"},
     {"command": "brief", "description": "预览早报（支持 midday / evening）"},
     {"command": "drill", "description": "五机只读体检与运维会诊"},
     {"command": "sessions", "description": "查看活跃工作会话"},

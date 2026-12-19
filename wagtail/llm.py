@@ -32,11 +32,11 @@ QODER_OFFPEAK_PRESET = {
     "night_resident": "qoder-team/qfmodel",
     "night_smart": "qoder-team/qmodel_latest",
     # Weekday DeepSeek peak 09:00-12:00 & 14:00-18:00 CST
-    "peak_resident": "qoder-team/mmodel_latest",
-    "peak_smart": "qoder-team/mmodel_latest",
+    "peak_resident": "qoder-team/dfmodel",
+    "peak_smart": "qoder-team/dfmodel",
     # Daytime DeepSeek off-peak (other 08:00-22:00 CST & weekends)
     "offpeak_resident": "qoder-team/dfmodel",
-    "offpeak_smart": "qoder-team/mmodel_latest",
+    "offpeak_smart": "qoder-team/dfmodel",
 }
 
 

@@ -412,8 +412,12 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "list_workers",
                 "host_metrics",
                 "remote_read_file",
+                "remote_write_file",
+                "remote_edit_file",
                 "remote_list_files",
+                "remote_tree",
                 "remote_grep",
+                "remote_secret_scan",
                 "remote_job_status",
                 "remote_job_logs",
                 "remote_job_inspect",
@@ -421,6 +425,7 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "tmux_capture",
                 "run_remote_task",
                 "cancel_remote_job",
+                "remote_transfer",
                 "remote_shell",
                 "propose_remote_action",
                 "propose_tmux_action",
@@ -428,14 +433,20 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
                 "session_manage",
                 "plan_manage",
                 "memory_manage",
+                "link_create",
+                "link_revoke",
             },
         )
         self.assertTrue(tools["list_workers"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["remote_list_files"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["remote_tree"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["remote_grep"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["remote_secret_scan"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["tmux_list"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["tmux_capture"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["context_index"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["remote_write_file"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["remote_edit_file"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["remote_shell"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["propose_remote_action"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["propose_tmux_action"]["annotations"]["readOnlyHint"])
@@ -598,7 +609,7 @@ class MCPGatewayIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(st2, 200)
             tool_names = {t["name"] for t in r2["result"]["tools"]}
-            self.assertEqual(len(tool_names), 19)
+            self.assertEqual(len(tool_names), 26)
             self.assertIn("list_workers", tool_names)
             self.assertIn("remote_shell", tool_names)
             self.assertIn("context_index", tool_names)

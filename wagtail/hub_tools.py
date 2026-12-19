@@ -1,16 +1,27 @@
 """HTTPS Hub client and nano-agent ToolRegistry tools for the multi-machine cluster."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import pathlib
+import secrets
 import ssl
 import time
 import urllib.error
 import urllib.request
 
 from tool_registry import Parameter, Tool
-from .protocol import TMUX_AGENT_PRESETS, TMUX_INTERRUPT_KEYS, TMUX_SESSION_RE, TMUX_TARGET_RE, normalize_tmux_agent
+from .protocol import (
+    MAX_TRANSFER_CHUNK_BYTES,
+    MAX_TRANSFER_FILE_BYTES,
+    TMUX_AGENT_PRESETS,
+    TMUX_INTERRUPT_KEYS,
+    TMUX_SESSION_RE,
+    TMUX_TARGET_RE,
+    normalize_tmux_agent,
+)
 
 DEFAULT_CLUSTER_DIR = pathlib.Path.home() / ".local" / "state" / "wagtail-cluster"
 DEFAULT_HUB_URLS = ("https://127.0.0.1:18780",)
@@ -272,8 +283,119 @@ class MultiMachineTools:
             params["units"] = list(units)
         return self._call_readonly(worker_id, "host_metrics", params)
 
-    def _remote_read_file(self, worker_id: str, path: str, max_bytes: int = 16384) -> str:
-        return self._call_readonly(worker_id, "read_file", {"path": path, "max_bytes": max_bytes})
+    def _remote_read_file(
+        self,
+        worker_id: str,
+        path: str,
+        max_bytes: int = 16384,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        params: dict = {"path": path, "max_bytes": max_bytes}
+        if start_line is not None:
+            params["start_line"] = int(start_line)
+        if end_line is not None:
+            params["end_line"] = int(end_line)
+        return self._call_readonly(worker_id, "read_file", params)
+
+    def _remote_tree(
+        self,
+        worker_id: str,
+        path: str = ".",
+        max_depth: int = 3,
+        max_entries: int = 200,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "tree_files",
+            {
+                "path": path,
+                "max_depth": max(1, min(6, int(max_depth))),
+                "max_entries": max(1, min(500, int(max_entries))),
+            },
+        )
+
+    def _remote_secret_scan(
+        self,
+        worker_id: str,
+        path: str = ".",
+        max_results: int = 50,
+    ) -> str:
+        return self._call_readonly(
+            worker_id,
+            "secret_scan",
+            {"path": path, "max_results": max(1, min(200, int(max_results)))},
+        )
+
+    def _remote_write_file(
+        self,
+        worker_id: str,
+        path: str,
+        content: str,
+        overwrite: bool = False,
+        append: bool = False,
+        create_dirs: bool = True,
+    ) -> str:
+        if not path or not path.strip():
+            return "错误：remote_write_file 必须提供非空 path。"
+        if overwrite and append:
+            return "错误：overwrite 与 append 不能同时为 true。"
+        params = {
+            "path": path.strip(),
+            "content": content,
+            "overwrite": bool(overwrite),
+            "append": bool(append),
+            "create_dirs": bool(create_dirs),
+        }
+        try:
+            res = self.hub.run_approved_task(worker_id, "write_file", params)
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, "write_file", res)
+        payload = res.get("result")
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
+
+    def _remote_edit_file(
+        self,
+        worker_id: str,
+        path: str,
+        target: str | None = None,
+        replacement: str | None = None,
+        edits_json: str | None = None,
+        replace_all: bool = False,
+        expected_sha256: str | None = None,
+    ) -> str:
+        if not path or not path.strip():
+            return "错误：remote_edit_file 必须提供非空 path。"
+        params: dict = {"path": path.strip(), "replace_all": bool(replace_all)}
+        if edits_json and edits_json.strip():
+            try:
+                parsed = json.loads(edits_json)
+            except json.JSONDecodeError as exc:
+                return f"错误：edits_json 不是合法 JSON：{exc}"
+            if not isinstance(parsed, list) or not parsed:
+                return "错误：edits_json 必须是非空 JSON 数组。"
+            params["edits"] = parsed
+        else:
+            if not target:
+                return "错误：必须提供 target + replacement，或提供 edits_json。"
+            params["target"] = target
+            params["replacement"] = "" if replacement is None else replacement
+        if expected_sha256 and expected_sha256.strip():
+            params["expected_sha256"] = expected_sha256.strip()
+        try:
+            res = self.hub.run_approved_task(worker_id, "edit_file", params)
+        except Exception as exc:
+            return f"错误：{exc}"
+        if res.get("status") != "completed":
+            return self._format_task_error(worker_id, "edit_file", res)
+        payload = res.get("result")
+        if isinstance(payload, dict):
+            return json.dumps({"worker_id": worker_id, **payload}, ensure_ascii=False)
+        return json.dumps({"worker_id": worker_id, "result": payload}, ensure_ascii=False)
 
     def _remote_list_files(
         self,
@@ -301,6 +423,87 @@ class MultiMachineTools:
             {"pattern": pattern, "path": path, "max_matches": max_matches},
         )
 
+    def _remote_transfer(
+        self,
+        src_worker_id: str,
+        src_path: str,
+        dst_worker_id: str,
+        dst_path: str,
+        overwrite: bool = False,
+        max_bytes: int = MAX_TRANSFER_FILE_BYTES,
+    ) -> str:
+        s_wid = (src_worker_id or "").strip()
+        d_wid = (dst_worker_id or "").strip()
+        s_path = (src_path or "").strip()
+        d_path = (dst_path or "").strip()
+        if not s_wid or not d_wid or not s_path or not d_path:
+            return "错误：remote_transfer 必须提供 src_worker_id、src_path、dst_worker_id、dst_path。"
+        cap = max(1, min(MAX_TRANSFER_FILE_BYTES, int(max_bytes)))
+        transfer_id = "xf-" + secrets.token_hex(8)
+        hasher = hashlib.sha256()
+        offset = 0
+        total_size: int | None = None
+        chunks_sent = 0
+        final_res: dict = {}
+
+        try:
+            while True:
+                r_res = self.hub.run_readonly_task(
+                    s_wid,
+                    "file_chunk_read",
+                    {"path": s_path, "offset": offset, "max_bytes": MAX_TRANSFER_CHUNK_BYTES},
+                )
+                if r_res.get("status") != "completed":
+                    return self._format_task_error(s_wid, "file_chunk_read", r_res)
+                r_payload = r_res.get("result") or {}
+                if total_size is None:
+                    total_size = int(r_payload.get("total_size", 0))
+                    if total_size > cap:
+                        return f"错误：源文件大小 {total_size} 字节超过上限 {cap} 字节。"
+                data_b64 = str(r_payload.get("data_b64") or "")
+                raw_chunk = base64.b64decode(data_b64.encode("ascii")) if data_b64 else b""
+                hasher.update(raw_chunk)
+                eof = bool(r_payload.get("eof", False))
+
+                w_params: dict = {
+                    "path": d_path,
+                    "transfer_id": transfer_id,
+                    "offset": offset,
+                    "data_b64": data_b64,
+                    "final": eof,
+                    "overwrite": bool(overwrite),
+                    "create_dirs": True,
+                }
+                if eof:
+                    w_params["expected_sha256"] = hasher.hexdigest()
+
+                w_res = self.hub.run_approved_task(d_wid, "file_chunk_write", w_params, wait_s=30.0)
+                if w_res.get("status") != "completed":
+                    return self._format_task_error(d_wid, "file_chunk_write", w_res)
+                final_res = w_res.get("result") or {}
+                chunks_sent += 1
+                offset += len(raw_chunk)
+                if eof:
+                    break
+        except Exception as exc:
+            return f"错误：{exc}"
+
+        return json.dumps(
+            {
+                "ok": True,
+                "transfer_id": transfer_id,
+                "src_worker_id": s_wid,
+                "src_path": s_path,
+                "dst_worker_id": d_wid,
+                "dst_path": d_path,
+                "resolved_dst_path": final_res.get("resolved_path"),
+                "total_bytes": offset,
+                "chunks": chunks_sent,
+                "sha256": final_res.get("sha256") or hasher.hexdigest(),
+            },
+            ensure_ascii=False,
+        )
+
     def _remote_shell(
         self,
         worker_id: str,
@@ -308,17 +511,23 @@ class MultiMachineTools:
         cwd: str | None = None,
         timeout_s: int = 15,
         max_bytes: int = 32768,
+        persist_on_timeout: bool = False,
+        idempotency_key: str | None = None,
     ) -> str:
         clean_cmd = (command or "").strip()
         if not clean_cmd:
             return "错误：remote_shell 必须提供非空 command。"
+        max_timeout = 25 if persist_on_timeout else 30
         params: dict = {
             "command": command,
-            "timeout_s": max(1, min(30, int(timeout_s))),
+            "timeout_s": max(1, min(max_timeout, int(timeout_s))),
             "max_bytes": max(1, min(65536, int(max_bytes))),
+            "persist_on_timeout": bool(persist_on_timeout),
         }
         if cwd and cwd.strip():
             params["cwd"] = cwd.strip()
+        if idempotency_key and idempotency_key.strip():
+            params["idempotency_key"] = idempotency_key.strip()
         try:
             res = self.hub.run_approved_task(
                 worker_id,
@@ -631,18 +840,20 @@ class MultiMachineTools:
             ),
             Tool(
                 "remote_read_file",
-                "在允许读文件的机器（如 nju-beast、laptop-arch）的 allowed_roots 目录内只读读取相对或目录内文本文件。",
+                "在允许读文件的机器（如 nju-beast、laptop-arch）的 allowed_roots 目录内只读读取文本文件；支持 start_line/end_line 行号分页并返回 sha256。",
                 {
                     "worker_id": Parameter("目标 worker_id。"),
                     "path": Parameter("allowed_roots 内的相对文件路径或目录内绝对路径。"),
                     "max_bytes": Parameter("最多读取字节数（1..65536）。", "integer", required=False),
+                    "start_line": Parameter("可选起始行号（1-indexed，含）。", "integer", required=False),
+                    "end_line": Parameter("可选结束行号（1-indexed，含）。", "integer", required=False),
                 },
                 self._remote_read_file,
                 concurrency="shared",
             ),
             Tool(
                 "remote_list_files",
-                "在开启目录白名单的机器（如 nju-beast、laptop-arch）只读列出文件与目录树。",
+                "在开启目录白名单的机器（如 nju-beast、laptop-arch）只读列出文件与目录列表。",
                 {
                     "worker_id": Parameter("目标 worker_id。"),
                     "path": Parameter("起始目录（默认 '.' 列出全部白名单根目录）。", required=False),
@@ -650,6 +861,18 @@ class MultiMachineTools:
                     "max_depth": Parameter("递归深度（1..4，默认 2）。", "integer", required=False),
                 },
                 self._remote_list_files,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_tree",
+                "在开启目录白名单的机器上输出紧凑的目录树视图，便于快速浏览项目结构。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "path": Parameter("起始目录（默认 '.'）。", required=False),
+                    "max_depth": Parameter("最大递归深度（1..6，默认 3）。", "integer", required=False),
+                    "max_entries": Parameter("最多展示条目数（1..500，默认 200）。", "integer", required=False),
+                },
+                self._remote_tree,
                 concurrency="shared",
             ),
             Tool(
@@ -662,6 +885,17 @@ class MultiMachineTools:
                     "max_matches": Parameter("最多返回匹配行数（1..200，默认 50）。", "integer", required=False),
                 },
                 self._remote_grep,
+                concurrency="shared",
+            ),
+            Tool(
+                "remote_secret_scan",
+                "在白名单目录内扫描常见明文密钥/私钥/Token 泄漏风险（返回结果严格脱敏，仅含文件路径、行号、规则名与掩码片段）。",
+                {
+                    "worker_id": Parameter("目标 worker_id。"),
+                    "path": Parameter("扫描起始目录或文件（默认 '.'）。", required=False),
+                    "max_results": Parameter("最多返回命中条数（1..200，默认 50）。", "integer", required=False),
+                },
+                self._remote_secret_scan,
                 concurrency="shared",
             ),
             Tool(
@@ -743,14 +977,59 @@ class MultiMachineTools:
                     concurrency="exclusive",
                 ),
                 Tool(
+                    "remote_write_file",
+                    "在 sandbox_exec 机器的 allowed_roots 内原子新建、覆盖或追加 UTF-8 文本文件（<=256 KB，拒绝符号链接、路径穿越与敏感文件名）。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "path": Parameter("allowed_roots 内的目标文件路径。"),
+                        "content": Parameter("要写入的 UTF-8 文本内容。"),
+                        "overwrite": Parameter("若文件已存在是否覆盖（默认 false）。", "boolean", required=False),
+                        "append": Parameter("是否追加到文件末尾（默认 false，与 overwrite 互斥）。", "boolean", required=False),
+                        "create_dirs": Parameter("父目录不存在时是否自动创建（默认 true）。", "boolean", required=False),
+                    },
+                    self._remote_write_file,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "remote_edit_file",
+                    "在 sandbox_exec 机器的 allowed_roots 内对已有文本文件执行精确搜索替换（支持单处 target/replacement 或多处 edits_json、可选 expected_sha256 乐观锁），原子写回并返回 unified diff。",
+                    {
+                        "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
+                        "path": Parameter("allowed_roots 内的目标文件路径。"),
+                        "target": Parameter("单处修改时要精确匹配的原文（与 edits_json 二选一）。", required=False),
+                        "replacement": Parameter("单处修改时的替换文本（可为空字符串表示删除）。", required=False),
+                        "edits_json": Parameter("多处修改时的 JSON 数组，每项为 {\"target\": \"...\", \"replacement\": \"...\"}。", required=False),
+                        "replace_all": Parameter("当 target 出现多次时是否全部替换（默认 false，多次命中将报错防止误改）。", "boolean", required=False),
+                        "expected_sha256": Parameter("可选 64 位 sha256 乐观锁，若文件已被并发修改则拒绝写入。", required=False),
+                    },
+                    self._remote_edit_file,
+                    concurrency="exclusive",
+                ),
+                Tool(
+                    "remote_transfer",
+                    "在两台受管机器之间分块流式传输任意二进制/大文件（<=50 MiB，256 KiB/块 + 端到端 SHA-256 校验 + allowed_roots 隔离），替代 sshfs 挂载。",
+                    {
+                        "src_worker_id": Parameter("源机器 worker_id，例如 laptop-arch 或 nju-beast。"),
+                        "src_path": Parameter("源机器 allowed_roots 内的文件路径。"),
+                        "dst_worker_id": Parameter("目标机器 worker_id（需 sandbox_exec 策略）。"),
+                        "dst_path": Parameter("目标机器 allowed_roots 内的目标文件路径。"),
+                        "overwrite": Parameter("若目标文件已存在是否覆盖（默认 false）。", "boolean", required=False),
+                        "max_bytes": Parameter("单次传输允许的最大字节数（默认 52428800，即 50 MiB）。", "integer", required=False),
+                    },
+                    self._remote_transfer,
+                    concurrency="exclusive",
+                ),
+                Tool(
                     "remote_shell",
-                    "在策略为 sandbox_exec 的机器（如 nju-beast WSL、laptop-arch）上直接执行短 shell 命令查看进程/端口/服务/tmux/Git/脚本并同步返回 stdout/stderr；小型 VPS 会遵循策略拒绝。",
+                    "在策略为 sandbox_exec 的机器（如 nju-beast WSL、laptop-arch）上直接执行 shell 命令并同步返回 stdout/stderr；支持 persist_on_timeout=true（超时不杀进程，自动转为后台 tracked job 返回 job_id，配合 remote_job_status/remote_job_logs/cancel_remote_job 追进度）与 idempotency_key 防重试重复执行；小型 VPS 会遵循策略拒绝。",
                     {
                         "worker_id": Parameter("目标 worker_id，例如 nju-beast、laptop-arch。"),
                         "command": Parameter("要执行的 shell 命令。"),
                         "cwd": Parameter("可选工作目录。", required=False),
                         "timeout_s": Parameter("超时秒数（1..30，默认 15）。", "integer", required=False),
                         "max_bytes": Parameter("返回输出最大字节数（1..65536，默认 32768）。", "integer", required=False),
+                        "persist_on_timeout": Parameter("超时后是否保留进程并转为后台 job 返回 job_id（默认 false）。", "boolean", required=False),
+                        "idempotency_key": Parameter("可选幂等键（1..128 字符，[A-Za-z0-9_.:-]），重试相同键直接返回原结果或原 job_id，避免重复执行。", required=False),
                     },
                     self._remote_shell,
                     concurrency="exclusive",

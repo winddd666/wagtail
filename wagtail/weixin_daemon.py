@@ -14,6 +14,7 @@ WagtailBrain over authenticated HTTPS (`RemoteBrainHTTPBackend`), while keeping:
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 import os
 import pathlib
@@ -23,6 +24,7 @@ import threading
 import time
 from typing import Callable, Protocol
 
+from wagtail.web_tools import transcribe_audio_file
 from wagtail.weixin_transport import (
     DEFAULT_CONTEXT_TTL_S,
     DEFAULT_MAX_FILE_BYTES,
@@ -41,6 +43,10 @@ from wagtail.weixin_transport import (
 EXIT_OK = 0
 EXIT_TOKEN_EXPIRED = 14
 DEFAULT_MAX_QUEUED_PER_SENDER = 4
+MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
+# Keep cumulative raw bytes <= 4 MiB (~5.34 MiB base64) so JSON turn bodies stay safely under the 6 MiB bridge cap
+MAX_TOTAL_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_INLINE_IMAGES_PER_TURN = 4
 
 
 class WeixinTurnBackend(Protocol):
@@ -84,6 +90,7 @@ class WeixinDaemon:
         outbox_interval_s: float = 5.0,
         max_queued_per_sender: int = DEFAULT_MAX_QUEUED_PER_SENDER,
         log_fn: Callable[[str], None] | None = None,
+        asr_fn: Callable[[pathlib.Path], str | None] | None = None,
     ):
         self.transport = transport
         self.backend = backend
@@ -93,6 +100,7 @@ class WeixinDaemon:
         self.outbox_interval_s = max(0.05, float(outbox_interval_s))
         self.max_queued_per_sender = max(1, int(max_queued_per_sender))
         self._log = log_fn or (lambda line: print(f"[weixin_daemon] {line}", file=sys.stderr, flush=True))
+        self._asr_fn = asr_fn or transcribe_audio_file
 
         self.stop_event = threading.Event()
         self._stats_lock = threading.Lock()
@@ -204,26 +212,54 @@ class WeixinDaemon:
                 "【Wagtail 微信入口指令】\n"
                 "/ping — 检查边缘链路连通性与今日推送配额\n"
                 "/status — 查看守护进程状态、队列与收件箱概况\n"
+                "/brief — 查看集群节点、活跃会话与自主任务实时简报\n"
+                "/sessions — 列出当前活跃与暂停的 Logical Sessions\n"
+                "/tasks — 列出当前后台自主任务\n"
+                "/new — 清空当前渠道短对话上下文\n"
                 "/help — 显示本帮助\n"
-                "其他文字或文件附件将自动转发至中央 WagtailBrain 处理。"
+                "支持直接发送文字、图片（原生多模态视觉理解）或文件附件，均自动转发至中央 WagtailBrain。"
             )
         return None
 
     def _download_attachments(self, msg: WeixinInboundMsg) -> tuple[list[dict], list[str]]:
         downloaded: list[dict] = []
         errors: list[str] = []
+        inline_images = 0
+        inline_bytes = 0
         for item in msg.media_items:
-            fname = str(item.get("file_name") or "file.bin")
+            fname = str(item.get("file_name") or ("image" if item.get("media_kind") == "image" else "file.bin"))
             try:
                 rec = self.transport.media.download(item)
-                downloaded.append(
-                    {
-                        "name": rec.name,
-                        "path": str(rec.path),
-                        "size": rec.size,
-                        "sha256": rec.sha256,
-                    }
-                )
+                att: dict = {
+                    "name": rec.name,
+                    "path": str(rec.path),
+                    "size": rec.size,
+                    "sha256": rec.sha256,
+                    "media_kind": rec.media_kind,
+                    "mime_type": rec.mime_type,
+                }
+                if (
+                    rec.mime_type in ("image/png", "image/jpeg", "image/gif", "image/webp")
+                    and rec.size <= MAX_INLINE_IMAGE_BYTES
+                    and inline_images < MAX_INLINE_IMAGES_PER_TURN
+                    and inline_bytes + rec.size <= MAX_TOTAL_INLINE_IMAGE_BYTES
+                ):
+                    b64 = base64.b64encode(rec.path.read_bytes()).decode("ascii")
+                    att["image_data_uri"] = f"data:{rec.mime_type};base64,{b64}"
+                    inline_images += 1
+                    inline_bytes += rec.size
+                elif rec.media_kind == "voice":
+                    inline_text = str(item.get("text") or "").strip()
+                    if inline_text:
+                        att["transcript"] = inline_text
+                    else:
+                        try:
+                            tr = self._asr_fn(rec.path)
+                            if tr:
+                                att["transcript"] = str(tr).strip()
+                        except Exception as exc:
+                            errors.append(f"voice_asr: {exc}")
+                downloaded.append(att)
             except Exception as exc:
                 errors.append(f"{fname}: {exc}")
         return downloaded, errors
@@ -231,9 +267,17 @@ class WeixinDaemon:
     def _process_single_turn(self, msg: WeixinInboundMsg) -> None:
         attachments, att_errors = self._download_attachments(msg)
         eff_text = (msg.text or "").strip()
+        transcripts = [str(a.get("transcript") or "").strip() for a in attachments if a.get("transcript")]
+        if transcripts:
+            tr_block = "[语音转写] " + " ".join(transcripts)
+            eff_text = f"{eff_text}\n{tr_block}".strip() if eff_text else tr_block
         if not eff_text and attachments:
-            names = ", ".join(a["name"] for a in attachments)
-            eff_text = f"[用户发送了 {len(attachments)} 个文件: {names}]"
+            img_count = sum(1 for a in attachments if a.get("image_data_uri"))
+            if img_count == len(attachments):
+                eff_text = f"[用户发送了 {img_count} 张图片，请结合图片内容直接回复]"
+            else:
+                names = ", ".join(a["name"] for a in attachments)
+                eff_text = f"[用户发送了 {len(attachments)} 个附件: {names}]"
         if att_errors:
             err_note = "[附件下载失败: " + "; ".join(att_errors) + "]"
             eff_text = f"{eff_text}\n{err_note}".strip()
@@ -340,9 +384,33 @@ class WeixinDaemon:
                 self._idle_cond.wait(timeout=rem)
             return True
 
+    def _pull_central_outbox(self) -> int:
+        pull_fn = getattr(self.backend, "pull_outbox", None)
+        if not callable(pull_fn):
+            return 0
+        items = pull_fn(limit=10)
+        enqueued = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            to_uid = str(item.get("to") or "").strip()
+            file_path = str(item.get("file_path") or "").strip()
+            image_path = str(item.get("image_path") or "").strip()
+            if text or file_path or image_path:
+                self.transport.state.enqueue_outbox(
+                    text,
+                    to_user_id=to_uid,
+                    file_path=file_path,
+                    image_path=image_path,
+                )
+                enqueued += 1
+        return enqueued
+
     def _outbox_loop(self) -> None:
         while not self.stop_event.wait(self.outbox_interval_s):
             try:
+                self._pull_central_outbox()
                 delivered = self.transport.drain_outbox()
                 if delivered > 0:
                     with self._stats_lock:

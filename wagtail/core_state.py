@@ -33,7 +33,7 @@ MAX_EPISODE_SUMMARY_CHARS = 800
 MAX_EPISODE_DIALOGUE_CHARS = 16000
 MAX_ACTIVE_BINDINGS = 8
 
-VALID_PROJECT_STATUSES = ("active", "paused", "archived")
+VALID_PROJECT_STATUSES = ("active", "paused", "dormant", "archived")
 VALID_SESSION_STATUSES = ("active", "paused", "closed", "archived")
 VALID_MEMORY_KINDS = ("rule", "preference", "fact", "incident", "checkpoint")
 VALID_MEMORY_SCOPES = ("global", "project", "session")
@@ -192,9 +192,9 @@ def _normalize_bindings(items) -> list[dict]:
 
 
 def _clean_slug(slug: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(slug or "").strip().lower()).strip("-")
-    if not cleaned:
-        raise ValueError("slug must be a non-empty identifier")
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(slug or "").strip().lower()).strip("-.")
+    if not cleaned or ".." in cleaned:
+        raise ValueError("slug must be a non-empty safe identifier")
     return cleaned
 
 
@@ -243,6 +243,683 @@ class WagtailCoreStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def record_session_activity(
+        self,
+        session_id: str,
+        *,
+        tool_name: str,
+        worker_id: str = "",
+        summary: str = "",
+        ok: bool = True,
+        source_client: str = "",
+        max_unfolded: int = 200,
+    ) -> dict | None:
+        sid = (session_id or "").strip()
+        tname = (tool_name or "").strip()
+        if not sid or not tname:
+            return None
+        ts = utc_now()
+        clean_summary = _cap_text(summary, 240)
+        clean_worker = (worker_id or "").strip()[:64]
+        clean_client = (source_client or "").strip()[:64]
+        with self._tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM logical_sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if not exists:
+                return None
+            cur = conn.execute(
+                """
+                INSERT INTO session_activities(session_id, ts, source_client, worker_id, tool_name, summary, ok, folded)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (sid, ts, clean_client, clean_worker, tname, clean_summary, 1 if ok else 0),
+            )
+            act_id = int(cur.lastrowid)
+            conn.execute(
+                "UPDATE logical_sessions SET updated_at = ? WHERE session_id = ?",
+                (ts, sid),
+            )
+            # Keep unfolded activity list bounded per session
+            conn.execute(
+                """
+                DELETE FROM session_activities
+                WHERE session_id = ? AND folded = 0 AND id NOT IN (
+                    SELECT id FROM session_activities
+                    WHERE session_id = ? AND folded = 0
+                    ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (sid, sid, max(10, int(max_unfolded))),
+            )
+        return {
+            "id": act_id,
+            "session_id": sid,
+            "ts": ts,
+            "source_client": clean_client,
+            "worker_id": clean_worker,
+            "tool_name": tname,
+            "summary": clean_summary,
+            "ok": bool(ok),
+            "folded": False,
+        }
+
+    def list_session_activities(
+        self,
+        session_id: str,
+        *,
+        only_unfolded: bool = True,
+        limit: int = 25,
+    ) -> list[dict]:
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        cap = max(1, min(100, int(limit)))
+        with self._lock:
+            if only_unfolded:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, session_id, ts, source_client, worker_id, tool_name, summary, ok, folded
+                    FROM session_activities
+                    WHERE session_id = ? AND folded = 0
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (sid, cap),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, session_id, ts, source_client, worker_id, tool_name, summary, ok, folded
+                    FROM session_activities
+                    WHERE session_id = ?
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (sid, cap),
+                ).fetchall()
+        out = [
+            {
+                "id": int(r["id"]),
+                "session_id": r["session_id"],
+                "ts": r["ts"],
+                "source_client": r["source_client"],
+                "worker_id": r["worker_id"],
+                "tool_name": r["tool_name"],
+                "summary": r["summary"],
+                "ok": bool(r["ok"]),
+                "folded": bool(r["folded"]),
+            }
+            for r in reversed(rows)
+        ]
+        return out
+
+    def mark_session_activities_folded(self, session_id: str) -> int:
+        sid = (session_id or "").strip()
+        if not sid:
+            return 0
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE session_activities SET folded = 1 WHERE session_id = ? AND folded = 0",
+                (sid,),
+            )
+            return int(cur.rowcount or 0)
+
+    # ── Runtime Hot Config (v3.2) ───────────────────────────────────────────
+
+    def get_runtime_config(self, key: str, default=None):
+        clean = (key or "").strip()
+        if not clean:
+            return default
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM runtime_config WHERE key = ?",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return default
+        return _json_loads(row["value_json"], default)
+
+    def list_runtime_config(self, prefix: str = "") -> list[dict]:
+        p = (prefix or "").strip()
+        with self._lock:
+            if p:
+                rows = self._conn.execute(
+                    """
+                    SELECT key, value_json, prev_value_json, updated_by, reason, updated_at
+                    FROM runtime_config
+                    WHERE key LIKE ?
+                    ORDER BY key ASC
+                    """,
+                    (p + "%",),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT key, value_json, prev_value_json, updated_by, reason, updated_at
+                    FROM runtime_config
+                    ORDER BY key ASC
+                    """
+                ).fetchall()
+        return [
+            {
+                "key": r["key"],
+                "value": _json_loads(r["value_json"], None),
+                "has_prev": r["prev_value_json"] is not None,
+                "updated_by": r["updated_by"],
+                "reason": r["reason"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def set_runtime_config(
+        self,
+        key: str,
+        value,
+        *,
+        updated_by: str = "user",
+        reason: str = "",
+    ) -> dict:
+        clean = (key or "").strip()
+        if not clean or len(clean) > 128:
+            raise ValueError("runtime_config key must be 1..128 chars")
+        val_json = _json_dumps(value)
+        ts = utc_now()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM runtime_config WHERE key = ?",
+                (clean,),
+            ).fetchone()
+            prev_json = row["value_json"] if row is not None else None
+            conn.execute(
+                """
+                INSERT INTO runtime_config(key, value_json, prev_value_json, updated_by, reason, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    prev_value_json = excluded.prev_value_json,
+                    value_json = excluded.value_json,
+                    updated_by = excluded.updated_by,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (clean, val_json, prev_json, (updated_by or "user")[:64], _cap_text(reason, 200), ts),
+            )
+        return {
+            "key": clean,
+            "value": value,
+            "prev_value": _json_loads(prev_json, None) if prev_json is not None else None,
+            "updated_by": updated_by,
+            "reason": _cap_text(reason, 200),
+            "updated_at": ts,
+        }
+
+    def rollback_runtime_config(
+        self,
+        key: str,
+        *,
+        updated_by: str = "user",
+        reason: str = "rollback",
+    ) -> dict:
+        clean = (key or "").strip()
+        if not clean:
+            raise ValueError("runtime_config key is required")
+        ts = utc_now()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT value_json, prev_value_json FROM runtime_config WHERE key = ?",
+                (clean,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"unknown runtime_config key: {clean}")
+            if row["prev_value_json"] is None:
+                raise ValueError(f"runtime_config key {clean!r} has no previous value to rollback")
+            cur_json = row["value_json"]
+            prev_json = row["prev_value_json"]
+            conn.execute(
+                """
+                UPDATE runtime_config
+                SET value_json = ?, prev_value_json = ?, updated_by = ?, reason = ?, updated_at = ?
+                WHERE key = ?
+                """,
+                (prev_json, cur_json, (updated_by or "user")[:64], _cap_text(reason, 200), ts, clean),
+            )
+        return {
+            "key": clean,
+            "value": _json_loads(prev_json, None),
+            "prev_value": _json_loads(cur_json, None),
+            "updated_by": updated_by,
+            "reason": _cap_text(reason, 200),
+            "updated_at": ts,
+        }
+
+    # ── Autonomous Tasks & Lease Crash Recovery (v3.2) ──────────────────────
+
+    @staticmethod
+    def _row_to_auto_task(r: sqlite3.Row) -> dict:
+        return {
+            "task_id": r["task_id"],
+            "title": r["title"],
+            "kind": r["kind"],
+            "status": r["status"],
+            "executor": r["executor"],
+            "granted_scopes": _json_loads(r["granted_scopes_json"], []),
+            "schedule_spec": _json_loads(r["schedule_spec_json"], {}),
+            "probe_spec": _json_loads(r["probe_spec_json"], {}),
+            "trigger_spec": _json_loads(r["trigger_spec_json"], {}),
+            "recipe": _json_loads(r["recipe_json"], {}),
+            "goal_prompt": r["goal_prompt"],
+            "notify_channel": r["notify_channel"],
+            "priority": r["priority"],
+            "project_slug": r["project_slug"],
+            "session_id": r["session_id"],
+            "depth": int(r["depth"]),
+            "next_run_at": r["next_run_at"],
+            "expires_at": r["expires_at"],
+            "cooldown_until": r["cooldown_until"],
+            "lease_owner": r["lease_owner"],
+            "lease_until": r["lease_until"],
+            "fire_count": int(r["fire_count"]),
+            "max_fires": int(r["max_fires"]),
+            "error_streak": int(r["error_streak"]),
+            "last_probe_state": _json_loads(r["last_probe_state_json"], {}),
+            "last_result_md": r["last_result_md"],
+            "created_by": r["created_by"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def create_autonomous_task(
+        self,
+        *,
+        title: str,
+        kind: str,
+        executor: str = "brain_turn",
+        granted_scopes: list[str] | None = None,
+        schedule_spec: dict | None = None,
+        probe_spec: dict | None = None,
+        trigger_spec: dict | None = None,
+        recipe: dict | None = None,
+        goal_prompt: str = "",
+        notify_channel: str = "telegram",
+        priority: str = "normal",
+        project_slug: str = "",
+        session_id: str = "",
+        depth: int = 0,
+        next_run_at: float | None = None,
+        expires_at: float | None = None,
+        max_fires: int = 1,
+        created_by: str = "user",
+        task_id: str | None = None,
+    ) -> dict:
+        if kind not in ("schedule", "poll", "trigger"):
+            raise ValueError(f"invalid autonomous task kind: {kind!r}")
+        if executor not in ("direct_nudge", "brain_turn", "worker_agent"):
+            raise ValueError(f"invalid autonomous task executor: {executor!r}")
+        tid = (task_id or "").strip() or _new_id("atask")
+        ts = utc_now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO autonomous_tasks(
+                    task_id, title, kind, status, executor, granted_scopes_json,
+                    schedule_spec_json, probe_spec_json, trigger_spec_json, recipe_json,
+                    goal_prompt, notify_channel, priority, project_slug, session_id,
+                    depth, next_run_at, expires_at, cooldown_until, lease_owner, lease_until,
+                    fire_count, max_fires, error_streak, last_probe_state_json, last_result_md,
+                    created_by, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, 'active', ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, NULL, '', NULL,
+                    0, ?, 0, '{}', '',
+                    ?, ?, ?
+                )
+                """,
+                (
+                    tid,
+                    _cap_text(title, 160),
+                    kind,
+                    executor,
+                    _json_dumps(_normalize_str_list(granted_scopes)),
+                    _json_dumps(schedule_spec or {}),
+                    _json_dumps(probe_spec or {}),
+                    _json_dumps(trigger_spec or {}),
+                    _json_dumps(recipe or {}),
+                    _cap_text(goal_prompt, 4000),
+                    (notify_channel or "telegram").strip()[:32],
+                    (priority or "normal").strip()[:16],
+                    (project_slug or "").strip()[:64],
+                    (session_id or "").strip()[:64],
+                    int(depth),
+                    float(next_run_at) if next_run_at is not None else None,
+                    float(expires_at) if expires_at is not None else None,
+                    int(max_fires),
+                    (created_by or "user").strip()[:64],
+                    ts,
+                    ts,
+                ),
+            )
+        return self.get_autonomous_task(tid)
+
+    def get_autonomous_task(self, task_id: str) -> dict | None:
+        tid = (task_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM autonomous_tasks WHERE task_id = ?",
+                (tid,),
+            ).fetchone()
+        return self._row_to_auto_task(row) if row is not None else None
+
+    def list_autonomous_tasks(
+        self,
+        *,
+        status: str | None = None,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        clauses = []
+        args: list = []
+        if status:
+            clauses.append("status = ?")
+            args.append(status.strip())
+        if kind:
+            clauses.append("kind = ?")
+            args.append(kind.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.append(max(1, min(200, int(limit))))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM autonomous_tasks {where} ORDER BY COALESCE(next_run_at, 9e18) ASC, created_at DESC LIMIT ?",
+                tuple(args),
+            ).fetchall()
+        return [self._row_to_auto_task(r) for r in rows]
+
+    def update_autonomous_task(self, task_id: str, **fields) -> dict:
+        tid = (task_id or "").strip()
+        if not tid:
+            raise ValueError("task_id is required")
+        col_map = {
+            "title": ("title", lambda v: _cap_text(v, 160)),
+            "status": ("status", lambda v: str(v).strip()),
+            "next_run_at": ("next_run_at", lambda v: float(v) if v is not None else None),
+            "expires_at": ("expires_at", lambda v: float(v) if v is not None else None),
+            "cooldown_until": ("cooldown_until", lambda v: float(v) if v is not None else None),
+            "lease_owner": ("lease_owner", lambda v: str(v or "")),
+            "lease_until": ("lease_until", lambda v: float(v) if v is not None else None),
+            "fire_count": ("fire_count", int),
+            "error_streak": ("error_streak", int),
+            "last_probe_state": ("last_probe_state_json", _json_dumps),
+            "last_result_md": ("last_result_md", lambda v: _cap_text(v, 4000)),
+        }
+        sets = ["updated_at = ?"]
+        vals: list = [utc_now()]
+        for k, v in fields.items():
+            if k not in col_map:
+                raise ValueError(f"unsupported autonomous_task field: {k}")
+            col, conv = col_map[k]
+            sets.append(f"{col} = ?")
+            vals.append(conv(v))
+        vals.append(tid)
+        with self._tx() as conn:
+            cur = conn.execute(
+                f"UPDATE autonomous_tasks SET {', '.join(sets)} WHERE task_id = ?",
+                tuple(vals),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"unknown autonomous_task: {tid}")
+        return self.get_autonomous_task(tid)
+
+    def claim_due_autonomous_task(
+        self,
+        now_ts: float,
+        *,
+        lease_owner: str,
+        lease_s: float = 120.0,
+        kinds: tuple[str, ...] = ("schedule", "poll"),
+    ) -> dict | None:
+        placeholders = ",".join("?" for _ in kinds)
+        with self._tx() as conn:
+            row = conn.execute(
+                f"""
+                SELECT task_id FROM autonomous_tasks
+                WHERE status = 'active'
+                  AND kind IN ({placeholders})
+                  AND next_run_at IS NOT NULL
+                  AND next_run_at <= ?
+                  AND (cooldown_until IS NULL OR cooldown_until <= ?)
+                ORDER BY next_run_at ASC
+                LIMIT 1
+                """,
+                (*kinds, float(now_ts), float(now_ts)),
+            ).fetchone()
+            if row is None:
+                return None
+            tid = row["task_id"]
+            cur = conn.execute(
+                """
+                UPDATE autonomous_tasks
+                SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+                WHERE task_id = ? AND status = 'active'
+                """,
+                (lease_owner, float(now_ts) + float(lease_s), utc_now(), tid),
+            )
+            if cur.rowcount != 1:
+                return None
+            claimed = conn.execute("SELECT * FROM autonomous_tasks WHERE task_id = ?", (tid,)).fetchone()
+        return self._row_to_auto_task(claimed) if claimed is not None else None
+
+    def recover_expired_leases(self, now_ts: float) -> dict:
+        recovered_ids: list[str] = []
+        paused_ids: list[str] = []
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT task_id, kind, max_fires, granted_scopes_json
+                FROM autonomous_tasks
+                WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until <= ?
+                """,
+                (float(now_ts),),
+            ).fetchall()
+            ts = utc_now()
+            for r in rows:
+                tid = r["task_id"]
+                scopes = _json_loads(r["granted_scopes_json"], [])
+                has_l2 = any(not s.startswith("propose:") for s in scopes)
+                is_oneshot = r["kind"] == "schedule" and int(r["max_fires"]) == 1
+                if is_oneshot and has_l2:
+                    conn.execute(
+                        """
+                        UPDATE autonomous_tasks
+                        SET status = 'paused', lease_owner = '', lease_until = NULL,
+                            last_result_md = '中断恢复：含 L2 写权限的一次性任务已暂停待确认', updated_at = ?
+                        WHERE task_id = ?
+                        """,
+                        (ts, tid),
+                    )
+                    paused_ids.append(tid)
+                else:
+                    conn.execute(
+                        """
+                        UPDATE autonomous_tasks
+                        SET status = 'active', lease_owner = '', lease_until = NULL, updated_at = ?
+                        WHERE task_id = ?
+                        """,
+                        (ts, tid),
+                    )
+                    recovered_ids.append(tid)
+        return {"recovered": recovered_ids, "paused": paused_ids}
+
+    def record_autonomous_task_run(
+        self,
+        *,
+        task_id: str,
+        trigger_reason: str,
+        status: str,
+        input_snapshot: dict | None = None,
+        model_calls: int = 0,
+        tool_trace: list | None = None,
+        output_md: str = "",
+        error_text: str = "",
+        started_at: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict:
+        rid = _new_id("arun")
+        s_at = started_at or utc_now()
+        f_at = finished_at or utc_now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO autonomous_task_runs(
+                    run_id, task_id, trigger_reason, input_snapshot, status,
+                    model_calls, tool_trace_json, output_md, error_text, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    task_id,
+                    _cap_text(trigger_reason, 120),
+                    _json_dumps(input_snapshot or {}),
+                    status,
+                    int(model_calls),
+                    _json_dumps(tool_trace or []),
+                    _cap_text(output_md, 4000),
+                    _cap_text(error_text, 1000),
+                    s_at,
+                    f_at,
+                ),
+            )
+        return {"run_id": rid, "task_id": task_id, "status": status, "started_at": s_at, "finished_at": f_at}
+
+    def list_autonomous_task_runs(self, task_id: str, limit: int = 10) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM autonomous_task_runs
+                WHERE task_id = ?
+                ORDER BY started_at DESC LIMIT ?
+                """,
+                (task_id, max(1, min(50, int(limit)))),
+            ).fetchall()
+        return [
+            {
+                "run_id": r["run_id"],
+                "task_id": r["task_id"],
+                "trigger_reason": r["trigger_reason"],
+                "input_snapshot": _json_loads(r["input_snapshot"], {}),
+                "status": r["status"],
+                "model_calls": int(r["model_calls"]),
+                "tool_trace": _json_loads(r["tool_trace_json"], []),
+                "output_md": r["output_md"],
+                "error_text": r["error_text"],
+                "started_at": r["started_at"],
+                "finished_at": r["finished_at"],
+            }
+            for r in rows
+        ]
+
+    def count_daily_brain_runs(self, day_prefix_utc: str | None = None) -> int:
+        day = (day_prefix_utc or utc_now()[:10]).strip()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM autonomous_task_runs
+                WHERE started_at LIKE ? AND model_calls > 0
+                """,
+                (day + "%",),
+            ).fetchone()
+        return int(row["cnt"] if row else 0)
+
+    def count_recent_task_runs(self, task_id: str, since_iso: str) -> int:
+        """Count executed runs for a task since an ISO-8601 UTC timestamp (for rate-limit circuit breaker)."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM autonomous_task_runs
+                WHERE task_id = ? AND started_at >= ? AND status IN ('succeeded', 'failed')
+                """,
+                ((task_id or "").strip(), (since_iso or "").strip()),
+            ).fetchone()
+        return int(row["cnt"] if row else 0)
+
+    def record_event_dedup(
+        self,
+        task_id: str,
+        dedup_key: str,
+        now_ts: float,
+        *,
+        ttl_s: float = 86400.0,
+    ) -> bool:
+        """Atomically record `(task_id, dedup_key)` if unseen or expired. Returns True if newly accepted."""
+        tid = (task_id or "").strip()
+        dkey = (dedup_key or "").strip()[:160]
+        if not tid or not dkey:
+            return True
+        cutoff = float(now_ts) - max(1.0, float(ttl_s))
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM autonomous_event_dedup WHERE task_id = ? AND seen_at < ?",
+                (tid, cutoff),
+            )
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO autonomous_event_dedup(task_id, dedup_key, seen_at)
+                VALUES (?, ?, ?)
+                """,
+                (tid, dkey, float(now_ts)),
+            )
+            return cur.rowcount == 1
+
+    def release_autonomous_task_lease(self, task_id: str, *, lease_owner: str) -> bool:
+        """Conditionally release a running lease back to active without clobbering user pause/cancel."""
+        tid = (task_id or "").strip()
+        if not tid:
+            return False
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE autonomous_tasks
+                SET status = 'active', lease_owner = '', lease_until = NULL, updated_at = ?
+                WHERE task_id = ? AND status = 'running' AND lease_owner = ?
+                """,
+                (utc_now(), tid, lease_owner),
+            )
+            return cur.rowcount == 1
+
+    def claim_trigger_autonomous_task(
+        self,
+        task_id: str,
+        now_ts: float,
+        *,
+        lease_owner: str,
+        lease_s: float = 120.0,
+    ) -> dict | None:
+        """Atomically claim a specific active `trigger` task if not in cooldown."""
+        tid = (task_id or "").strip()
+        if not tid:
+            return None
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE autonomous_tasks
+                SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+                WHERE task_id = ?
+                  AND kind = 'trigger'
+                  AND status = 'active'
+                  AND (cooldown_until IS NULL OR cooldown_until <= ?)
+                """,
+                (lease_owner, float(now_ts) + float(lease_s), utc_now(), tid, float(now_ts)),
+            )
+            if cur.rowcount != 1:
+                return None
+            claimed = conn.execute(
+                "SELECT * FROM autonomous_tasks WHERE task_id = ?",
+                (tid,),
+            ).fetchone()
+        return self._row_to_auto_task(claimed) if claimed is not None else None
 
     @contextmanager
     def _tx(self):
@@ -331,6 +1008,94 @@ class WagtailCoreStore:
                     value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS session_activities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    ts TEXT NOT NULL,
+                    source_client TEXT NOT NULL DEFAULT '',
+                    worker_id TEXT NOT NULL DEFAULT '',
+                    tool_name TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    ok INTEGER NOT NULL DEFAULT 1,
+                    folded INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_session_activities_sid
+                    ON session_activities(session_id, folded, id);
+
+                CREATE TABLE IF NOT EXISTS runtime_config (
+                    key             TEXT PRIMARY KEY,
+                    value_json      TEXT NOT NULL,
+                    prev_value_json TEXT,
+                    updated_by      TEXT NOT NULL,
+                    reason          TEXT NOT NULL DEFAULT '',
+                    updated_at      TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS autonomous_tasks (
+                    task_id               TEXT PRIMARY KEY,
+                    title                 TEXT NOT NULL,
+                    kind                  TEXT NOT NULL,
+                    status                TEXT NOT NULL DEFAULT 'active',
+                    executor              TEXT NOT NULL DEFAULT 'brain_turn',
+                    granted_scopes_json   TEXT NOT NULL DEFAULT '[]',
+                    schedule_spec_json    TEXT NOT NULL DEFAULT '{}',
+                    probe_spec_json       TEXT NOT NULL DEFAULT '{}',
+                    trigger_spec_json     TEXT NOT NULL DEFAULT '{}',
+                    recipe_json           TEXT NOT NULL DEFAULT '{}',
+                    goal_prompt           TEXT NOT NULL DEFAULT '',
+                    notify_channel        TEXT NOT NULL DEFAULT 'telegram',
+                    priority              TEXT NOT NULL DEFAULT 'normal',
+                    project_slug          TEXT NOT NULL DEFAULT '',
+                    session_id            TEXT NOT NULL DEFAULT '',
+                    depth                 INTEGER NOT NULL DEFAULT 0,
+                    next_run_at           REAL,
+                    expires_at            REAL,
+                    cooldown_until        REAL,
+                    lease_owner           TEXT NOT NULL DEFAULT '',
+                    lease_until           REAL,
+                    fire_count            INTEGER NOT NULL DEFAULT 0,
+                    max_fires             INTEGER NOT NULL DEFAULT 1,
+                    error_streak          INTEGER NOT NULL DEFAULT 0,
+                    last_probe_state_json TEXT NOT NULL DEFAULT '{}',
+                    last_result_md        TEXT NOT NULL DEFAULT '',
+                    created_by            TEXT NOT NULL DEFAULT 'user',
+                    created_at            TEXT NOT NULL,
+                    updated_at            TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auto_tasks_due
+                    ON autonomous_tasks(status, next_run_at);
+                CREATE INDEX IF NOT EXISTS idx_auto_tasks_kind
+                    ON autonomous_tasks(status, kind);
+
+                CREATE TABLE IF NOT EXISTS autonomous_task_runs (
+                    run_id          TEXT PRIMARY KEY,
+                    task_id         TEXT NOT NULL,
+                    trigger_reason  TEXT NOT NULL,
+                    input_snapshot  TEXT NOT NULL DEFAULT '{}',
+                    status          TEXT NOT NULL,
+                    model_calls     INTEGER NOT NULL DEFAULT 0,
+                    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+                    output_md       TEXT NOT NULL DEFAULT '',
+                    error_text      TEXT NOT NULL DEFAULT '',
+                    started_at      TEXT NOT NULL,
+                    finished_at     TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auto_runs_task
+                    ON autonomous_task_runs(task_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS autonomous_event_dedup (
+                    task_id     TEXT NOT NULL,
+                    dedup_key   TEXT NOT NULL,
+                    seen_at     REAL NOT NULL,
+                    PRIMARY KEY (task_id, dedup_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auto_dedup_seen
+                    ON autonomous_event_dedup(seen_at);
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                     id UNINDEXED,
                     title,
@@ -395,6 +1160,11 @@ class WagtailCoreStore:
             self._ensure_column(conn, "projects", "local_paths_json", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "logical_sessions", "standing_context_md", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "logical_sessions", "active_bindings_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "memory_items", "verified_at", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "memory_items", "verify_count", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "memory_items", "embedding_json", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "memory_items", "embedding_model", "TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE memory_items SET verified_at = updated_at WHERE verified_at = ''")
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('last_consolidation_event_id', '0')"
             )
@@ -533,6 +1303,13 @@ class WagtailCoreStore:
 
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> dict:
+        from .memory_v2 import effective_confidence
+
+        keys = row.keys()
+        verified_at = (row["verified_at"] if "verified_at" in keys else "") or row["updated_at"]
+        verify_count = int(row["verify_count"]) if "verify_count" in keys and row["verify_count"] is not None else 1
+        embedding_model = row["embedding_model"] if "embedding_model" in keys else ""
+        base_conf = float(row["confidence"])
         return {
             "id": row["id"],
             "kind": row["kind"],
@@ -543,7 +1320,17 @@ class WagtailCoreStore:
             "content": row["content"],
             "tags": _json_loads(row["tags_json"], []),
             "source": row["source"],
-            "confidence": float(row["confidence"]),
+            "confidence": base_conf,
+            "verified_at": verified_at,
+            "verify_count": verify_count,
+            "effective_confidence": effective_confidence(
+                base_conf,
+                verified_at,
+                verify_count=verify_count,
+                kind=row["kind"],
+                load_policy=row["load_policy"],
+            ),
+            "embedding_model": embedding_model,
             "superseded_by": row["superseded_by"],
             "version": int(row["version"]),
             "created_at": row["created_at"],
@@ -931,6 +1718,158 @@ class WagtailCoreStore:
                 )
         return paused_ids
 
+    def auto_cool_stale_projects(
+        self,
+        stale_before_iso: str,
+        *,
+        actor: str = "consolidate",
+    ) -> list[dict]:
+        """Transition ``active`` projects with no active sessions and no activity since ``stale_before_iso`` to ``dormant``."""
+        cutoff = str(stale_before_iso).strip()
+        cooled: list[dict] = []
+        now = utc_now()
+        with self._tx() as conn:
+            active_projects = conn.execute(
+                "SELECT * FROM projects WHERE status = 'active' ORDER BY updated_at ASC"
+            ).fetchall()
+            for p in active_projects:
+                slug = p["slug"]
+                active_sess_cnt = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM logical_sessions WHERE project_slug = ? AND status = 'active'",
+                    (slug,),
+                ).fetchone()["cnt"]
+                if int(active_sess_cnt) > 0:
+                    continue
+                last_sess_ts = conn.execute(
+                    "SELECT COALESCE(MAX(updated_at), '') AS ts FROM logical_sessions WHERE project_slug = ?",
+                    (slug,),
+                ).fetchone()["ts"]
+                last_ep_ts = conn.execute(
+                    "SELECT COALESCE(MAX(created_at), '') AS ts FROM session_episodes WHERE project_slug = ?",
+                    (slug,),
+                ).fetchone()["ts"]
+                latest_activity = max(str(p["updated_at"] or ""), str(last_sess_ts or ""), str(last_ep_ts or ""))
+                if latest_activity and latest_activity >= cutoff:
+                    continue
+                conn.execute(
+                    "UPDATE projects SET status = 'dormant', updated_at = ? WHERE slug = ?",
+                    (now, slug),
+                )
+                self._append_event(
+                    conn,
+                    actor,
+                    "project.auto_cooled",
+                    "project",
+                    slug,
+                    {"prev_status": "active", "status": "dormant", "last_activity_at": latest_activity},
+                )
+                cooled.append({"slug": slug, "name": p["name"], "last_activity_at": latest_activity})
+        return cooled
+
+    def list_archive_candidate_projects(self, archive_before_iso: str) -> list[dict]:
+        """Return ``dormant``/``paused`` projects ready for user review to archive."""
+        cutoff = str(archive_before_iso).strip()
+        candidates: list[dict] = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM projects WHERE status IN ('dormant', 'paused') ORDER BY updated_at ASC"
+            ).fetchall()
+            for p in rows:
+                slug = p["slug"]
+                sess_rows = self._conn.execute(
+                    "SELECT status, updated_at FROM logical_sessions WHERE project_slug = ?",
+                    (slug,),
+                ).fetchall()
+                if any(r["status"] == "active" for r in sess_rows):
+                    continue
+                last_sess_ts = max((str(r["updated_at"] or "") for r in sess_rows), default="")
+                last_ep_ts = str(
+                    self._conn.execute(
+                        "SELECT COALESCE(MAX(created_at), '') AS ts FROM session_episodes WHERE project_slug = ?",
+                        (slug,),
+                    ).fetchone()["ts"]
+                    or ""
+                )
+                latest_activity = max(str(p["updated_at"] or ""), last_sess_ts, last_ep_ts)
+                all_closed = bool(sess_rows) and all(r["status"] in ("closed", "archived") for r in sess_rows)
+                if all_closed or (latest_activity and latest_activity < cutoff):
+                    candidates.append(
+                        {
+                            "slug": slug,
+                            "name": p["name"],
+                            "status": p["status"],
+                            "last_activity_at": latest_activity,
+                            "session_count": len(sess_rows),
+                            "all_sessions_closed": all_closed,
+                        }
+                    )
+        return candidates
+
+    def rebind_session_project(
+        self,
+        session_id: str,
+        project_slug: str,
+        *,
+        expected_version: int | None = None,
+        warm_dormant_project: bool = True,
+        actor: str = "agent",
+    ) -> dict:
+        """Rebind (or unbind with ``""``) a Logical Session and its episodes to ``project_slug``."""
+        sid = str(session_id or "").strip()
+        new_slug = _clean_slug(project_slug) if (project_slug or "").strip() else ""
+        now = utc_now()
+        with self._tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown logical session: {sid}")
+            cur_ver = int(row["version"])
+            if expected_version is not None and cur_ver != int(expected_version):
+                raise ConflictError(
+                    f"session {sid} version mismatch: expected {expected_version}, actual {cur_ver}"
+                )
+            if new_slug:
+                proj = conn.execute("SELECT slug, status FROM projects WHERE slug = ?", (new_slug,)).fetchone()
+                if proj is None:
+                    raise KeyError(f"unknown project slug: {new_slug}")
+                if warm_dormant_project and proj["status"] == "dormant":
+                    conn.execute("UPDATE projects SET status = 'active', updated_at = ? WHERE slug = ?", (now, new_slug))
+                    self._append_event(
+                        conn,
+                        actor,
+                        "project.auto_warmed",
+                        "project",
+                        new_slug,
+                        {"prev_status": "dormant", "status": "active", "trigger_session": sid},
+                    )
+            old_slug = row["project_slug"]
+            cur = conn.execute(
+                "UPDATE logical_sessions SET project_slug = ?, version = ?, updated_at = ? WHERE session_id = ? AND version = ?",
+                (new_slug, cur_ver + 1, now, sid, cur_ver),
+            )
+            if cur.rowcount != 1:
+                raise ConflictError(f"session {sid} modified concurrently during rebind (version {cur_ver})")
+            conn.execute(
+                "UPDATE session_episodes SET project_slug = ? WHERE session_id = ?",
+                (new_slug, sid),
+            )
+            conn.execute(
+                "UPDATE transcript_cursors SET project_slug = ? WHERE session_id = ?",
+                (new_slug, sid),
+            )
+            updated = conn.execute("SELECT * FROM logical_sessions WHERE session_id = ?", (sid,)).fetchone()
+            self._sync_session_fts(conn, updated)
+            self._append_event(
+                conn,
+                actor,
+                "session.rebound_project",
+                "logical_session",
+                sid,
+                {"old_project_slug": old_slug, "new_project_slug": new_slug, "version": cur_ver + 1},
+            )
+            return self._row_to_session(updated)
+
     def list_sessions(
         self,
         *,
@@ -1145,6 +2084,69 @@ class WagtailCoreStore:
                 (str(episode_id or "").strip(),),
             ).fetchone()
             return self._row_to_episode(row, include_dialogue=include_dialogue) if row else None
+
+    def list_cold_archivable_episodes(
+        self,
+        *,
+        older_than_iso: str,
+        session_statuses: tuple[str, ...] = ("closed", "archived"),
+        limit: int = 500,
+    ) -> list[dict]:
+        """List aged episodes with non-empty hot ``dialogue_md`` ready for cold archival."""
+        statuses = [s for s in session_statuses if s in VALID_SESSION_STATUSES]
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT e.*
+                FROM session_episodes e
+                JOIN logical_sessions s ON s.session_id = e.session_id
+                WHERE s.status IN ({placeholders})
+                  AND e.created_at < ?
+                  AND e.archive_uri = ''
+                  AND e.dialogue_md != ''
+                ORDER BY e.created_at ASC
+                LIMIT ?
+                """,
+                (*statuses, str(older_than_iso).strip(), int(limit)),
+            ).fetchall()
+            return [self._row_to_episode(r, include_dialogue=True) for r in rows]
+
+    def mark_episode_archived(
+        self,
+        episode_id: str,
+        archive_uri: str,
+        *,
+        clear_dialogue: bool = True,
+        actor: str = "cold_archive",
+    ) -> dict:
+        """Record cold ``archive_uri`` on an episode and optionally clear hot ``dialogue_md``."""
+        eid = str(episode_id or "").strip()
+        uri = str(archive_uri or "").strip()[:500]
+        if not uri:
+            raise ValueError("archive_uri must be non-empty")
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown session episode: {eid}")
+            new_dialogue = "" if clear_dialogue else row["dialogue_md"]
+            conn.execute(
+                "UPDATE session_episodes SET archive_uri = ?, dialogue_md = ? WHERE episode_id = ?",
+                (uri, new_dialogue, eid),
+            )
+            updated = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
+            self._sync_episode_fts(conn, updated)
+            self._append_event(
+                conn,
+                actor,
+                "episode.archived",
+                "session_episode",
+                eid,
+                {"session_id": row["session_id"], "archive_uri": uri, "cleared_dialogue": bool(clear_dialogue)},
+            )
+            return self._row_to_episode(updated, include_dialogue=False)
 
     def list_episodes(
         self,
@@ -1413,9 +2415,10 @@ class WagtailCoreStore:
                 """
                 INSERT INTO memory_items(
                     id, kind, scope, scope_id, load_policy, title, content,
-                    tags_json, source, confidence, superseded_by, version, created_at, updated_at
+                    tags_json, source, confidence, verified_at, verify_count,
+                    superseded_by, version, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 1, ?, ?)
                 """,
                 (
                     mid,
@@ -1428,6 +2431,7 @@ class WagtailCoreStore:
                     _json_dumps(_normalize_str_list(tags)),
                     (source or "agent").strip(),
                     float(confidence),
+                    now,
                     now,
                     now,
                 ),
@@ -1567,6 +2571,156 @@ class WagtailCoreStore:
             ).fetchall()
             return [self._row_to_memory(r) for r in rows]
 
+    def verify_memory(
+        self,
+        memory_id: str,
+        *,
+        confidence: float | None = None,
+        actor: str = "agent",
+    ) -> dict:
+        """Refresh ``verified_at`` and increment ``verify_count`` to slow confidence decay."""
+        mid = str(memory_id or "").strip()
+        now = utc_now()
+        with self._tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown memory_id: {mid}")
+            eff_conf = max(0.0, min(1.0, float(confidence))) if confidence is not None else float(row["confidence"])
+            cur_ver = int(row["version"])
+            new_vcount = int(row["verify_count"] or 1) + 1
+            new_ver = cur_ver + 1
+            cur = conn.execute(
+                """
+                UPDATE memory_items
+                SET confidence = ?, verified_at = ?, verify_count = ?, version = ?, updated_at = ?
+                WHERE id = ? AND version = ?
+                """,
+                (eff_conf, now, new_vcount, new_ver, now, mid, cur_ver),
+            )
+            if cur.rowcount != 1:
+                raise ConflictError(f"memory {mid} modified concurrently during verify (version {cur_ver})")
+            updated = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            self._append_event(
+                conn,
+                actor,
+                "memory.verified",
+                "memory_item",
+                mid,
+                {"verify_count": new_vcount, "confidence": eff_conf, "version": new_ver},
+            )
+            return self._row_to_memory(updated)
+
+    def update_memory_content(
+        self,
+        memory_id: str,
+        *,
+        title: str | None = None,
+        content: str | None = None,
+        expected_version: int | None = None,
+        actor: str = "markdown_sync",
+    ) -> dict:
+        """Update title/content of a non-always memory item with optimistic version checking."""
+        mid = str(memory_id or "").strip()
+        now = utc_now()
+        with self._tx() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown memory_id: {mid}")
+            if row["load_policy"] == "always" or row["kind"] == "rule":
+                raise PolicyViolationError("cannot modify 'always' rules via update_memory_content")
+            cur_ver = int(row["version"])
+            if expected_version is not None and cur_ver != int(expected_version):
+                raise ConflictError(
+                    f"memory {mid} version mismatch: expected {expected_version}, actual {cur_ver}"
+                )
+            eff_title = str(title).strip() if title is not None else row["title"]
+            eff_content = str(content).strip() if content is not None else row["content"]
+            if not eff_title or not eff_content:
+                raise ValueError("memory title and content must be non-empty")
+            new_ver = cur_ver + 1
+            cur = conn.execute(
+                """
+                UPDATE memory_items
+                SET title = ?, content = ?, verified_at = ?, version = ?, updated_at = ?,
+                    embedding_json = '', embedding_model = ''
+                WHERE id = ? AND version = ?
+                """,
+                (eff_title, eff_content, now, new_ver, now, mid, cur_ver),
+            )
+            if cur.rowcount != 1:
+                raise ConflictError(f"memory {mid} modified concurrently during update (version {cur_ver})")
+            updated = conn.execute("SELECT * FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            self._sync_memory_fts(conn, updated)
+            self._append_event(
+                conn,
+                actor,
+                "memory.updated",
+                "memory_item",
+                mid,
+                {"version": new_ver, "title": eff_title[:80]},
+            )
+            return self._row_to_memory(updated)
+
+    def set_memory_embedding(
+        self,
+        memory_id: str,
+        embedding: list[float],
+        *,
+        model: str = "",
+    ) -> None:
+        """Store a dense float embedding vector for a memory item."""
+        mid = str(memory_id or "").strip()
+        vec = [float(x) for x in embedding]
+        if not vec:
+            raise ValueError("embedding must be non-empty")
+        with self._tx() as conn:
+            row = conn.execute("SELECT id FROM memory_items WHERE id = ?", (mid,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown memory_id: {mid}")
+            conn.execute(
+                "UPDATE memory_items SET embedding_json = ?, embedding_model = ? WHERE id = ?",
+                (_json_dumps(vec), str(model or "").strip()[:120], mid),
+            )
+
+    def list_stale_memories(
+        self,
+        *,
+        threshold: float = 0.35,
+        now_ts: float | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """List active ``pull_only`` memories whose decayed ``effective_confidence`` is below ``threshold``."""
+        from .memory_v2 import effective_confidence
+
+        items = self.list_memories(
+            load_policy="pull_only",
+            include_archived=False,
+            include_superseded=False,
+            limit=500,
+        )
+        stale: list[dict] = []
+        for m in items:
+            if m["kind"] == "rule":
+                continue
+            eff = effective_confidence(
+                float(m["confidence"]),
+                m.get("verified_at") or m.get("updated_at"),
+                verify_count=int(m.get("verify_count") or 1),
+                kind=m["kind"],
+                load_policy=m["load_policy"],
+                now_ts=now_ts,
+            )
+            if eff < float(threshold):
+                copy = dict(m)
+                copy["effective_confidence"] = eff
+                stale.append(copy)
+        stale.sort(key=lambda x: (x["effective_confidence"], x["updated_at"]))
+        return stale[: max(1, int(limit))]
+
     def search_memories(
         self,
         query: str,
@@ -1577,7 +2731,12 @@ class WagtailCoreStore:
         include_archived: bool = False,
         include_superseded: bool = False,
         limit: int = 10,
+        hybrid: bool = True,
+        query_embedding: list[float] | None = None,
+        now_ts: float | None = None,
     ) -> list[dict]:
+        from .memory_v2 import hybrid_rank_memories
+
         q = (query or "").strip()
         if not q:
             return self.list_memories(
@@ -1608,7 +2767,7 @@ class WagtailCoreStore:
                         clauses.append("m.load_policy != 'archived'")
                     if not include_superseded:
                         clauses.append("m.superseded_by IS NULL")
-                    args.append(int(limit))
+                    args.append(max(int(limit) * 3, 25))
                     rows = self._conn.execute(
                         f"""
                         SELECT m.*
@@ -1645,12 +2804,58 @@ class WagtailCoreStore:
                 if not include_superseded:
                     clauses.append("superseded_by IS NULL")
                 where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-                args.append(int(limit))
+                args.append(max(int(limit) * 3, 25))
                 rows = self._conn.execute(
                     f"SELECT * FROM memory_items {where} ORDER BY updated_at DESC LIMIT ?",
                     args,
                 ).fetchall()
-            return [self._row_to_memory(r) for r in rows]
+
+            fts_items = [self._row_to_memory(r) for r in rows]
+            if not hybrid:
+                return fts_items[: int(limit)]
+
+            # Pull bounded candidate pool for semantic (embedding / n-gram) hybrid fusion
+            pool_clauses: list[str] = []
+            pool_args: list = []
+            if scope:
+                pool_clauses.append("scope = ?")
+                pool_args.append(scope)
+            if scope_id:
+                pool_clauses.append("scope_id = ?")
+                pool_args.append(scope_id)
+            if kind:
+                pool_clauses.append("kind = ?")
+                pool_args.append(kind)
+            if not include_archived:
+                pool_clauses.append("load_policy != 'archived'")
+            if not include_superseded:
+                pool_clauses.append("superseded_by IS NULL")
+            pool_where = f"WHERE {' AND '.join(pool_clauses)}" if pool_clauses else ""
+            pool_args.append(400)
+            pool_rows = self._conn.execute(
+                f"SELECT * FROM memory_items {pool_where} ORDER BY updated_at DESC LIMIT ?",
+                pool_args,
+            ).fetchall()
+
+            cand_items: list[dict] = []
+            embeddings_by_id: dict[str, list[float]] = {}
+            for pr in pool_rows:
+                cand_items.append(self._row_to_memory(pr))
+                raw_emb = pr["embedding_json"] if "embedding_json" in pr.keys() else ""
+                if raw_emb:
+                    vec = _json_loads(raw_emb, None)
+                    if isinstance(vec, list) and vec:
+                        embeddings_by_id[pr["id"]] = vec
+
+            return hybrid_rank_memories(
+                q,
+                fts_items,
+                cand_items,
+                embeddings_by_id=embeddings_by_id,
+                query_embedding=query_embedding,
+                now_ts=now_ts,
+                limit=int(limit),
+            )
 
     # ------------------------------------------------------------------
     # Prompt loading & Light Metadata Index
@@ -1938,13 +3143,17 @@ class WagtailCoreStore:
             ]
             (sessions_dir / f"{s['session_id']}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+        from .memory_v2 import format_memory_anchor
+
         mem_lines = ["# Active Memories", ""]
         for m in memories:
             mem_lines.extend(
                 [
                     f"## {m['title']} (`{m['id']}`)",
+                    format_memory_anchor(m["id"], m["version"]),
                     "",
                     f"- Kind: `{m['kind']}` | Policy: `{m['load_policy']}` | Scope: `{m['scope']}` (`{m['scope_id'] or '-'}`)",
+                    f"- Confidence: `{m['confidence']:.2f}` (effective `{m.get('effective_confidence', m['confidence']):.2f}`, verified `{m.get('verify_count', 1)}x` @ `{m.get('verified_at', m['updated_at'])}`)",
                     f"- Tags: `{', '.join(m['tags']) or '-'}` | Source: `{m['source']}` | Updated: `{m['updated_at']}`",
                     "",
                     m["content"],

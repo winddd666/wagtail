@@ -13,7 +13,9 @@ Features:
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import pathlib
@@ -22,7 +24,9 @@ import threading
 import time
 import uuid
 
+from .autonomous import format_tasks_panel
 from .brain import WagtailBrain
+from .event_bus import EventBus, event_from_watcher
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
 from .protocol import TMUX_INTERRUPT_KEYS, TMUX_TARGET_RE, load_token_file
@@ -75,6 +79,48 @@ class WagtailTelegramBot:
         self._ops_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wagtail-ops")
         self._ops_lock = threading.Lock()
         self._ops_inflight_ids: set[str] = set()
+        self.autonomous_scheduler = self.brain.make_autonomous_scheduler(
+            notify_fn=self._deliver_autonomous_notification,
+        )
+        self.event_bus = EventBus(scheduler=self.autonomous_scheduler)
+        from .weixin_channel_api import WeixinOutboxRelay
+
+        self.weixin_outbox_relay = WeixinOutboxRelay(
+            "local-enqueue",
+            queue_dir=self.brain.state_dir / "weixin_relay_outbox",
+        )
+        from .web_tools import transcribe_audio_file
+
+        self.asr_fn = transcribe_audio_file
+
+    def _deliver_autonomous_notification(
+        self,
+        channel: str,
+        text: str,
+        priority: str = "normal",
+        *,
+        pending_approval: dict | None = None,
+    ) -> None:
+        clean_chan = (channel or "telegram").strip().lower()
+        clean_text = (text or "").strip()
+        if not clean_text and not pending_approval:
+            return
+        prefix = "🚨 " if priority == "urgent" else ""
+        if clean_chan in ("weixin", "both", "all") and self.weixin_outbox_relay is not None and clean_text:
+            try:
+                self.weixin_outbox_relay.enqueue(f"{prefix}{clean_text}", priority=priority)
+            except Exception:
+                pass
+        if clean_chan not in ("telegram", "both", "all"):
+            return
+        if pending_approval is not None:
+            for cid in sorted(self.notify_chat_ids):
+                sid = self._session_id_for_chat(cid)
+                st = self.brain.sessions.load(sid)
+                st["pending_approval"] = pending_approval
+                self.brain.sessions.save(st)
+        batch_key = f"auto:{uuid.uuid4().hex[:12]}"
+        self._deliver_batch_to_chats(batch_key, f"{prefix}{text}", pending_approval=pending_approval)
 
     def _session_id_for_chat(self, chat_id: int) -> str:
         epoch = self._chat_session_epoch.get(chat_id, 0)
@@ -338,17 +384,154 @@ class WagtailTelegramBot:
         self.api.answer_callback_query(cb_id, "未知操作")
         return True
 
+    def send_media(
+        self,
+        chat_id: int,
+        file_path: str | pathlib.Path,
+        *,
+        caption: str = "",
+        as_photo: bool | None = None,
+    ) -> dict:
+        """Send an image (``sendPhoto``) or file (``sendDocument``) to a Telegram chat."""
+        from .weixin_transport import detect_image_mime
+
+        p = pathlib.Path(file_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"file not found: {p}")
+        is_img = bool(as_photo) if as_photo is not None else bool(detect_image_mime(p.read_bytes()[:32], p.name))
+        if is_img and hasattr(self.api, "send_photo"):
+            return self.api.send_photo(chat_id, p, caption=caption)
+        return self.api.send_document(chat_id, p, caption=caption)
+
+    def _extract_inbound_media(self, msg: dict) -> tuple[list[str], list[dict], list[str], list[str]]:
+        """Download inbound Telegram photo / document / voice / audio into inbox + inline image_urls."""
+        from .weixin_transport import detect_image_mime, safe_filename
+
+        image_urls: list[str] = []
+        saved_files: list[dict] = []
+        transcripts: list[str] = []
+        errors: list[str] = []
+
+        if not (hasattr(self.api, "get_file") and hasattr(self.api, "download_file")):
+            return image_urls, saved_files, transcripts, errors
+
+        inbox_dir = self.brain.state_dir / "tg_inbox"
+        max_inline_img = 2 * 1024 * 1024
+        max_total_inline = 4 * 1024 * 1024
+        inline_bytes = 0
+
+        def _persist(raw: bytes, name: str) -> dict:
+            inbox_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(inbox_dir, 0o700)
+            except OSError:
+                pass
+            clean_name = safe_filename(name)
+            dest = inbox_dir / f"{uuid.uuid4().hex[:10]}-{clean_name}"
+            fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            return {
+                "name": clean_name,
+                "path": str(dest),
+                "size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+
+        # 1. Photo array: pick largest variant <= 2 MiB (fallback smallest)
+        photos = msg.get("photo")
+        if isinstance(photos, list) and photos:
+            candidates = [p for p in photos if isinstance(p, dict) and p.get("file_id")]
+            under_cap = [p for p in candidates if int(p.get("file_size") or 0) <= max_inline_img]
+            chosen = max(under_cap or candidates, key=lambda p: int(p.get("file_size") or p.get("width") or 0))
+            try:
+                meta = self.api.get_file(str(chosen["file_id"]))
+                raw = self.api.download_file(str(meta.get("file_path") or ""), max_bytes=10 * 1024 * 1024)
+                mime = detect_image_mime(raw, str(meta.get("file_path") or "photo.jpg")) or "image/jpeg"
+                ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(mime, ".jpg")
+                rec = _persist(raw, f"photo{ext}")
+                saved_files.append(rec)
+                if len(raw) <= max_inline_img and inline_bytes + len(raw) <= max_total_inline:
+                    b64 = base64.b64encode(raw).decode("ascii")
+                    image_urls.append(f"data:{mime};base64,{b64}")
+                    inline_bytes += len(raw)
+            except Exception as exc:
+                errors.append(f"photo: {exc}")
+
+        # 2. Document
+        doc = msg.get("document")
+        if isinstance(doc, dict) and doc.get("file_id"):
+            try:
+                meta = self.api.get_file(str(doc["file_id"]))
+                raw = self.api.download_file(str(meta.get("file_path") or ""), max_bytes=10 * 1024 * 1024)
+                fname = str(doc.get("file_name") or pathlib.PurePosixPath(str(meta.get("file_path") or "file.bin")).name)
+                rec = _persist(raw, fname)
+                saved_files.append(rec)
+                mime = detect_image_mime(raw, fname)
+                if mime and len(raw) <= max_inline_img and inline_bytes + len(raw) <= max_total_inline:
+                    b64 = base64.b64encode(raw).decode("ascii")
+                    image_urls.append(f"data:{mime};base64,{b64}")
+                    inline_bytes += len(raw)
+            except Exception as exc:
+                errors.append(f"document: {exc}")
+
+        # 3. Voice / Audio -> persist & transcribe via ASR
+        audio_obj = msg.get("voice") or msg.get("audio")
+        if isinstance(audio_obj, dict) and audio_obj.get("file_id"):
+            try:
+                meta = self.api.get_file(str(audio_obj["file_id"]))
+                rel_fp = str(meta.get("file_path") or "voice.ogg")
+                raw = self.api.download_file(rel_fp, max_bytes=10 * 1024 * 1024)
+                fname = str(audio_obj.get("file_name") or pathlib.PurePosixPath(rel_fp).name or "voice.ogg")
+                rec = _persist(raw, fname)
+                saved_files.append(rec)
+                tr = self.asr_fn(pathlib.Path(rec["path"])) if callable(self.asr_fn) else None
+                if tr:
+                    transcripts.append(str(tr).strip())
+                else:
+                    errors.append("voice: 未配置 WAGTAIL_ASR_URL，音频已落盘但未转写")
+            except Exception as exc:
+                errors.append(f"voice: {exc}")
+
+        return image_urls, saved_files, transcripts, errors
+
     def _handle_message(self, msg: dict) -> bool:
         user_id = (msg.get("from") or {}).get("id")
         if user_id is None or int(user_id) not in self.allowed_user_ids:
             return False
         chat = msg.get("chat") or {}
         chat_id = chat.get("id")
-        text = (msg.get("text") or "").strip()
-        if chat_id is None or not text:
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        has_media = any(msg.get(k) for k in ("photo", "document", "voice", "audio"))
+        if chat_id is None or (not text and not has_media):
             return False
         chat_id = int(chat_id)
         sid = self._session_id_for_chat(chat_id)
+
+        image_urls: list[str] = []
+        if has_media:
+            image_urls, saved_files, transcripts, media_errors = self._extract_inbound_media(msg)
+            parts: list[str] = []
+            if text:
+                parts.append(text)
+            if transcripts:
+                parts.append("[语音转写] " + " ".join(transcripts))
+            non_inlined = [f for f in saved_files] if not image_urls else [
+                f for f in saved_files if not f["name"].startswith("photo.")
+            ]
+            if non_inlined:
+                lines = [
+                    f"- {f['name']} ({f['size']}B, sha256={f['sha256'][:12]}, path={f['path']})"
+                    for f in non_inlined
+                ]
+                parts.append("[Telegram 附件已落盘]\n" + "\n".join(lines))
+            if media_errors:
+                parts.append("[媒体处理提示: " + "; ".join(media_errors) + "]")
+            if not parts and image_urls:
+                parts.append(f"[用户发送了 {len(image_urls)} 张图片，请结合图片内容直接回复]")
+            text = "\n\n".join(parts).strip()
+            if not text:
+                return False
 
         if text in ("/watch", "/watches"):
             rules = self.brain.watcher.store.list_rules()
@@ -592,6 +775,10 @@ class WagtailTelegramBot:
             self._send_reply(chat_id, "\n".join(lines))
             return True
 
+        if text == "/tasks":
+            self._send_reply(chat_id, format_tasks_panel(self.brain.core))
+            return True
+
         if text == "/sessions":
             idx = self.brain.core.context_index()
             active = [s for s in idx["sessions"] if s["status"] == "active"]
@@ -696,7 +883,15 @@ class WagtailTelegramBot:
 
         self._get_bound_tmux(chat_id, sid)
         try:
-            reply = self.brain.turn(sid, text, allow_calendar=chat.get("type") == "private")
+            if image_urls:
+                reply = self.brain.turn(
+                    sid,
+                    text,
+                    allow_calendar=chat.get("type") == "private",
+                    image_urls=image_urls,
+                )
+            else:
+                reply = self.brain.turn(sid, text, allow_calendar=chat.get("type") == "private")
         except Exception as exc:
             stop_typing.set()
             _clear_placeholder()
@@ -1063,11 +1258,36 @@ class WagtailTelegramBot:
                     _bg_session_sync()
                 session_sync_dispatched = True
 
+        # Publish newly captured watcher events to unified EventBus for kind="trigger" tasks
+        trigger_dispatched = 0
+        rule_kind_cache: dict[str, str | None] = {}
+        for ev in [*(res.get("immediate") or []), *(res.get("queued") or [])]:
+            try:
+                rid = str(ev.get("rule_id") or "").strip()
+                if rid and rid not in rule_kind_cache:
+                    rule_obj = watcher.store.get_rule(rid)
+                    rule_kind_cache[rid] = str(rule_obj.get("kind") or "").strip() if isinstance(rule_obj, dict) else None
+                trig_res = self.event_bus.publish(
+                    event_from_watcher(ev, rule_kind=rule_kind_cache.get(rid), now_ts=eff_now_ts),
+                    now_ts=eff_now_ts,
+                )
+                trigger_dispatched += sum(1 for r in trig_res if r.get("outcome") in ("succeeded", "failed"))
+            except Exception as exc:
+                print(f"[telegram_bot] event_bus publish error: {exc}", file=sys.stderr, flush=True)
+
+        auto_results: list[dict] = []
+        try:
+            auto_results = self.autonomous_scheduler.tick(now_ts=now_ts)
+        except Exception as exc:
+            print(f"[telegram_bot] autonomous scheduler tick error: {exc}", file=sys.stderr, flush=True)
+
         return {
             "checked": res.get("checked", 0),
             "sent_immediate": sent_immediate,
             "ops_dispatched_async": ops_dispatched_async,
             "auto_dispatched": len(auto_dispatched),
+            "trigger_dispatched": trigger_dispatched,
+            "autonomous_tasks": len(auto_results),
             "session_sync_dispatched": session_sync_dispatched,
             "sent_brief": "morning" in sent_slots,
             "sent_slots": sent_slots,
@@ -1094,6 +1314,10 @@ class WagtailTelegramBot:
         )
         watcher_thread: threading.Thread | None = None
         if self.enable_watcher:
+            try:
+                self.autonomous_scheduler.recover()
+            except Exception as exc:
+                print(f"[telegram_bot] autonomous recover error: {exc}", file=sys.stderr, flush=True)
             self._watcher_stop.clear()
             watcher_thread = threading.Thread(target=self._watcher_loop, name="wagtail-watcher", daemon=True)
             watcher_thread.start()
@@ -1232,6 +1456,7 @@ def main(argv: list[str] | None = None) -> int:
         from .weixin_channel_api import (
             ChannelBridgeServer,
             WeixinChannelBridgeHandler,
+            WeixinOutboxRelay,
             make_brain_turn_handler,
             parse_bridge_listen,
         )
@@ -1248,12 +1473,18 @@ def main(argv: list[str] | None = None) -> int:
         if bool(tls_cert) != bool(tls_key):
             raise ValueError("Provide both --channel-bridge-tls-cert and --channel-bridge-tls-key")
         b_host, b_port = parse_bridge_listen(args.channel_bridge_listen, has_tls=bool(tls_cert and tls_key))
+        weixin_relay = WeixinOutboxRelay(
+            bridge_token,
+            queue_dir=brain.state_dir / "weixin_relay_outbox",
+        )
+        bot.weixin_outbox_relay = weixin_relay
         bridge_server = ChannelBridgeServer(
             WeixinChannelBridgeHandler(bridge_token, make_brain_turn_handler(brain)),
             host=b_host,
             port=b_port,
             tls_cert=tls_cert,
             tls_key=tls_key,
+            extra_post_handlers={"/api/v1/channel/outbox/pull": weixin_relay.handle_http_pull},
         )
         bridge_server.start()
         print(
