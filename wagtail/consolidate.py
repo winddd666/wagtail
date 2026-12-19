@@ -1,7 +1,7 @@
 """Idempotent nightly memory consolidation and Project rollup for ``WagtailCoreStore``.
 
 Key guarantees:
-1. 0-cost skip when ``latest_event_id == last_consolidation_event_id`` (unless ``force=True``).
+1. Skip when no work arrived since the last safe event checkpoint (unless ``force=True``).
 2. Deterministic exact-duplicate suppression on ``pull_only`` items (keeping newest).
 3. Schema-validated LLM synthesis (DeepSeek via ``model.chat`` or injected ``chat_fn``) that
    folds closed sessions into bounded ``Project.summary_md`` (<= 1500 chars) and supersedes
@@ -18,6 +18,7 @@ import pathlib
 import re
 import sys
 import time
+import uuid
 
 from .core_state import (
     WagtailCoreStore,
@@ -53,8 +54,9 @@ def _find_exact_duplicates(memories: list[dict]) -> list[tuple[str, str]]:
     """Return ``(old_id, keep_id)`` pairs for exact duplicates among ``pull_only`` items.
 
     Assumes ``memories`` are already ordered newest-first (as returned by ``list_memories``).
+    Preserve case, layout, and provenance; only tag order is immaterial.
     """
-    seen: dict[tuple[str, str, str, str, str], str] = {}
+    seen: dict[tuple[str, str, str, str, str, tuple[str, ...], str, float], str] = {}
     dups: list[tuple[str, str]] = []
     for m in memories:
         if m["load_policy"] != "pull_only" or m["kind"] == "rule" or m["superseded_by"]:
@@ -63,8 +65,11 @@ def _find_exact_duplicates(memories: list[dict]) -> list[tuple[str, str]]:
             m["kind"],
             m["scope"],
             m["scope_id"],
-            re.sub(r"\s+", " ", m["title"].strip().lower()),
-            re.sub(r"\s+", " ", m["content"].strip().lower()),
+            m["title"],
+            m["content"],
+            tuple(sorted(m["tags"])),
+            m["source"],
+            m["confidence"],
         )
         if key in seen:
             dups.append((m["id"], seen[key]))
@@ -130,6 +135,20 @@ def _build_consolidation_prompt(projects: list[dict], sessions: list[dict], memo
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
+
+
+def _safe_watermark(store, snapshot_seq: int, completion_seq: int, run_actor: str) -> int:
+    """Advance through our writes, not through unseen events from another writer."""
+    seen = snapshot_seq
+    while seen < completion_seq:
+        events = store.list_events(since_seq=seen, limit=100)
+        if not events:
+            break
+        for event in events:
+            if event["seq"] > completion_seq or event["actor"] != run_actor:
+                return seen
+            seen = event["seq"]
+    return seen
 
 
 def consolidate_store(
@@ -200,22 +219,27 @@ def consolidate_store(
             "cold_archive": cold_archive_res,
         }
 
+    run_actor = f"consolidate:{uuid.uuid4().hex}"
     memories = store.list_memories(load_policy="pull_only", include_archived=False, include_superseded=False, limit=500)
     dups = _find_exact_duplicates(memories)
+    duplicate_ids = {old_id for old_id, _ in dups}
+    # Both preview and live runs plan from the post-dedup view. Backfill
+    # older entries when duplicates leave room in the model's 500-item cap.
+    candidates = memories
+    if duplicate_ids and len(memories) == 500:
+        candidates = store.list_memories(
+            load_policy="pull_only", include_archived=False,
+            include_superseded=False, limit=500 + len(duplicate_ids),
+        )
+    active_pull = [m for m in candidates if m["id"] not in duplicate_ids][:500]
     superseded_ids: list[dict] = []
-    if not dry_run:
-        for old_id, keep_id in dups:
-            store.supersede_memory(old_id, keep_id, actor="consolidate")
-            superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
-    else:
-        for old_id, keep_id in dups:
-            superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
+    for old_id, keep_id in dups:
+        if not dry_run:
+            store.supersede_memory(old_id, keep_id, actor=run_actor)
+        superseded_ids.append({"old_id": old_id, "superseded_by": keep_id, "reason": "exact_duplicate"})
 
     projects = store.list_projects()
     sessions = store.list_sessions(limit=200)
-    active_pull = store.list_memories(
-        load_policy="pull_only", include_archived=False, include_superseded=False, limit=500
-    )
 
     llm_used = False
     llm_reason = "skipped"
@@ -258,7 +282,7 @@ def consolidate_store(
                 summary = summary[: MAX_PROJECT_SUMMARY_CHARS - 3].rstrip() + "..."
             updated_projects.append(slug)
             if not dry_run:
-                store.upsert_project(slug, summary_md=summary, actor="consolidate")
+                store.upsert_project(slug, summary_md=summary, actor=run_actor)
 
         for sup in parsed.get("supersede") or []:
             if not isinstance(sup, dict):
@@ -294,7 +318,7 @@ def consolidate_store(
                     content=r_content,
                     source="consolidate",
                     supersede_ids=[old_id],
-                    actor="consolidate",
+                    actor=run_actor,
                 )
 
         for aid in parsed.get("archive_ids") or []:
@@ -308,7 +332,7 @@ def consolidate_store(
                     mid,
                     user_explicit_confirm=True,
                     reason="nightly consolidation archive",
-                    actor="consolidate",
+                    actor=run_actor,
                 )
     elif not has_work:
         llm_reason = "no_candidate_items"
@@ -317,8 +341,8 @@ def consolidate_store(
 
     exported_path = None
     if not dry_run:
-        store.record_event(
-            "consolidate",
+        completion_seq = store.record_event(
+            run_actor,
             "consolidate.completed",
             "meta",
             "last_consolidation_event_id",
@@ -330,7 +354,7 @@ def consolidate_store(
                 "llm_used": llm_used,
             },
         )
-        new_watermark = store.latest_event_id()
+        new_watermark = _safe_watermark(store, latest_after_maint, completion_seq, run_actor)
         store.set_meta("last_consolidation_event_id", str(new_watermark))
         store.set_meta("last_consolidation_ts", utc_now())
         if export_dir is not None or store.state_dir is not None:
