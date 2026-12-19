@@ -1495,6 +1495,121 @@ class TestUnifiedWatcher(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_cluster_workers_silences_cancelled_and_short_shell_jobs_and_investigates_only_failures(self) -> None:
+        daytime = dt.datetime(2026, 12, 18, 12, 0, tzinfo=SH_TZ)
+        job_states = {
+            "job-cancel": {"status": "cancelled", "exit_code": -2, "reason": "requested", "label": "shell:python exp.py", "elapsed_s": 40.0},
+            "job-short": {"status": "succeeded", "exit_code": 0, "reason": "completed", "label": "shell:python test.py", "elapsed_s": 35.0},
+            "job-long-ok": {"status": "succeeded", "exit_code": 0, "reason": "completed", "label": "shell:python train.py", "elapsed_s": 600.0},
+            "job-fail": {"status": "failed", "exit_code": 1, "reason": "error", "label": "shell:python train.py", "elapsed_s": 25.0},
+        }
+
+        class _JobStatusHub:
+            def __init__(self, active: list[dict]):
+                self.active = list(active)
+                self.probed_ids: list[str] = []
+
+            def list_workers(self):
+                return [{"worker_id": "nju-beast", "online": True, "active_jobs": list(self.active)}]
+
+            def run_readonly_task(self, _wid: str, task_type: str, payload: dict, **_kw):
+                if task_type == "job_status":
+                    jid = payload["job_id"]
+                    self.probed_ids.append(jid)
+                    if jid in job_states:
+                        return {"status": "completed", "result": job_states[jid]}
+                return {"status": "failed"}
+
+        with tempfile.TemporaryDirectory() as td:
+            st = WatchStore(td)
+            # Use realistic dict-shaped active_jobs as emitted by worker/control_plane
+            hub = _JobStatusHub([
+                {"job_id": jid, "label": info["label"], "status": "running"}
+                for jid, info in job_states.items()
+            ])
+            w = UnifiedWatcher(st, hub=hub)  # type: ignore[arg-type]
+            try:
+                st.upsert_rule(
+                    rule_id="cluster-noise-test",
+                    kind="cluster_workers",
+                    name="Cluster Health",
+                    config={},
+                    interval_s=60,
+                    cooldown_s=0,
+                    priority="urgent",
+                    investigate_on_alert=True,
+                )
+                # Baseline with all 4 jobs active
+                w.poll_due(force=True, now_ts=1000.0, now_dt=daytime)
+
+                # All 4 jobs finish
+                hub.active = []
+                r2 = w.poll_due(force=True, now_ts=1100.0, now_dt=daytime)
+                ev_by_job = {e["payload"]["job_id"]: e for e in r2["immediate"]}
+
+                # Cancelled & short succeeded shell jobs are silenced completely
+                self.assertNotIn("job-cancel", ev_by_job)
+                self.assertNotIn("job-short", ev_by_job)
+                # Long succeeded job notifies WITHOUT triggering ops investigation
+                self.assertIn("job-long-ok", ev_by_job)
+                self.assertFalse(ev_by_job["job-long-ok"]["payload"]["investigate"])
+                # Failed job alerts AND triggers ops investigation
+                self.assertIn("job-fail", ev_by_job)
+                self.assertTrue(ev_by_job["job-fail"]["payload"]["investigate"])
+                self.assertEqual(sorted(hub.probed_ids), sorted(job_states.keys()))
+            finally:
+                st.close()
+
+    def test_proactive_watcher_delivery_is_recorded_in_chat_session_context(self) -> None:
+        import threading
+
+        class _MiniTG:
+            def __init__(self) -> None:
+                self.sent: list[tuple[int, str]] = []
+
+            def send_message(self, chat_id: int, text: str, **_kw):
+                self.sent.append((chat_id, text))
+                return {"message_id": len(self.sent)}
+
+        with tempfile.TemporaryDirectory() as td:
+            entered_llm = threading.Event()
+            release_llm = threading.Event()
+
+            def _slow_chat(_m, tools=None):
+                entered_llm.set()
+                release_llm.wait(timeout=3.0)
+                return {"role": "assistant", "content": "前台回复已完成"}
+
+            brain = WagtailBrain(
+                hub=_FakeHub([]),  # type: ignore[arg-type]
+                state_dir=td,
+                chat_fn=_slow_chat,
+            )
+            api = _MiniTG()
+            bot = WagtailTelegramBot(
+                api, brain, allowed_user_ids={1001}, notify_chat_ids={1001},
+                enable_watcher=False, polish_notifications=False,
+            )  # type: ignore[arg-type]
+            try:
+                # Start a foreground turn while a background watcher notice commits concurrently
+                t_fg = threading.Thread(target=lambda: brain.turn("tg-1001", "帮我看一下状态"))
+                t_fg.start()
+                self.assertTrue(entered_llm.wait(timeout=3.0))
+                ok = bot._deliver_batch_to_chats("alert:test-ctx-1", "🚨 节点 nju-beast 显存告警：98%")
+                self.assertTrue(ok)
+                release_llm.set()
+                t_fg.join(timeout=5.0)
+
+                st = brain.sessions.load("tg-1001")
+                turns = st.get("recent_turns") or []
+                joined = "\n".join(str(x.get("content") or "") for x in turns)
+                # Both the proactive notice AND the foreground user/assistant turn must survive!
+                self.assertIn("nju-beast 显存告警", joined)
+                self.assertIn("帮我看一下状态", joined)
+                self.assertIn("前台回复已完成", joined)
+            finally:
+                brain.close()
+
 
 if __name__ == "__main__":
     unittest.main()

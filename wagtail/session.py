@@ -6,7 +6,9 @@ import json
 import os
 import pathlib
 import re
+import threading
 import time
+from typing import Callable
 
 from tool_registry import Parameter, Tool
 
@@ -101,6 +103,25 @@ class SessionStore:
     def __init__(self, state_dir: str | pathlib.Path):
         self.base = pathlib.Path(state_dir) / "sessions"
         self.base.mkdir(parents=True, exist_ok=True)
+        self._locks_guard = threading.Lock()
+        self._session_locks: dict[str, threading.Lock] = {}
+
+    def _get_session_lock(self, session_id: str) -> threading.Lock:
+        key = self._safe_id(session_id)
+        with self._locks_guard:
+            lock = self._session_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[key] = lock
+            return lock
+
+    def mutate(self, session_id: str, mutator: Callable[[dict], None]) -> dict:
+        """Atomically load, mutate, and persist a session's state under a per-session lock."""
+        with self._get_session_lock(session_id):
+            state = self.load(session_id)
+            mutator(state)
+            self.save(state)
+            return state
 
     @staticmethod
     def _safe_id(session_id: str) -> str:

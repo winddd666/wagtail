@@ -519,21 +519,23 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
                 "请确认是否执行（ok / cancel）。"
             )
         if pending is not None:
-            state["pending_approval"] = pending
             self.sessions.append_raw_event(sid, "approval.pending", {"approval": pending})
-        else:
-            # Preserve any background pending_approval written concurrently while LLM was running
-            try:
-                latest_state = self.sessions.load(sid)
-                if isinstance(latest_state, dict) and latest_state.get("pending_approval") and not state.get("pending_approval"):
-                    state["pending_approval"] = latest_state["pending_approval"]
-            except Exception:
-                pass
 
-        state["recent_turns"].append({"role": "user", "content": user_text})
-        state["recent_turns"].append({"role": "assistant", "content": final_text})
-        self.sessions.compact_if_needed(state)
-        self.sessions.save(state)
+        def _commit_turn(cur_state: dict) -> None:
+            if pending is not None:
+                cur_state["pending_approval"] = pending
+            elif state.get("pending_approval") and not cur_state.get("pending_approval"):
+                cur_state["pending_approval"] = state["pending_approval"]
+            turns = cur_state.setdefault("recent_turns", [])
+            turns.append({"role": "user", "content": user_text})
+            turns.append({"role": "assistant", "content": final_text})
+            self.sessions.compact_if_needed(cur_state)
+
+        if hasattr(self.sessions, "mutate"):
+            self.sessions.mutate(sid, _commit_turn)
+        else:
+            _commit_turn(state)
+            self.sessions.save(state)
         return BrainReply(
             session_id=sid,
             text=final_text,
