@@ -17,7 +17,7 @@ import urllib.request
 from typing import Any
 
 from .protocol import load_token_file
-from .tg_api import TelegramAPI
+from .tg_api import TelegramAPI, TelegramAPIError
 from .tg_format import chunk_telegram_text, markdown_to_telegram_html
 
 
@@ -91,6 +91,8 @@ class CoreBridgeClient:
 class WagtailTelegramAdapter:
     """Thin Telegram frontend delegating turns and outbox delivery to wagtail-core."""
 
+    _MAX_OUTBOX_PROGRESS = 128  # Core exposes at most 50 pending rows per poll.
+
     def __init__(
         self,
         api: TelegramAPI,
@@ -107,13 +109,25 @@ class WagtailTelegramAdapter:
         self.outbox_poll_s = max(1.0, float(outbox_poll_s))
         self._offset = 0
         self._stop_event = threading.Event()
+        self._outbox_lock = threading.Lock()
+        self._outbox_progress: dict[str, tuple[list[str], dict[int, int]]] = {}
+
+    def _send_chunk(self, chat_id: int, chunk: str) -> None:
+        try:
+            html = markdown_to_telegram_html(chunk)
+        except Exception:
+            self.api.send_message(chat_id, chunk)
+            return
+        try:
+            self.api.send_message(chat_id, html, parse_mode="HTML")
+        except TelegramAPIError as exc:
+            if not exc.rejected_markup:
+                raise
+            self.api.send_message(chat_id, chunk)
 
     def _send_rendered(self, chat_id: int, text: str) -> None:
         for chunk in chunk_telegram_text(text):
-            try:
-                self.api.send_message(chat_id, markdown_to_telegram_html(chunk), parse_mode="HTML")
-            except Exception:
-                self.api.send_message(chat_id, chunk)
+            self._send_chunk(chat_id, chunk)
 
     def handle_update(self, update: dict[str, Any]) -> bool:
         msg = update.get("message")
@@ -143,28 +157,45 @@ class WagtailTelegramAdapter:
         return True
 
     def poll_outbox_once(self) -> int:
-        """Fetch pending outbox items from wagtail-core, deliver to owners, and ack delivered IDs."""
-        items = self.core.pull_outbox()
-        if not items:
-            return 0
-        delivered_ids: list[str] = []
-        for item in items:
-            ev_id = str(item.get("event_id") or "").strip()
-            text = str(item.get("text") or "").strip()
-            if not ev_id or not text:
-                continue
-            all_ok = True
-            for uid in sorted(self.allowed_user_ids):
-                try:
-                    self._send_rendered(uid, text)
-                except Exception as exc:
-                    all_ok = False
-                    print(f"[wagtail-tg-adapter] outbox delivery error uid={uid}: {exc}", file=sys.stderr)
-            if all_ok:
-                delivered_ids.append(ev_id)
-        if delivered_ids:
-            self.core.ack_outbox(delivered_ids)
-        return len(delivered_ids)
+        """Resume confirmed delivery in this process, then acknowledge the event."""
+        with self._outbox_lock:
+            delivered_ids: list[str] = []
+            recipients = sorted(self.allowed_user_ids)
+            for item in self.core.pull_outbox():
+                ev_id = str(item.get("event_id") or "").strip()
+                text = str(item.get("text") or "").strip()
+                if not ev_id:
+                    continue
+                progress = self._outbox_progress.pop(ev_id, None)
+                if progress is None:
+                    if not text:
+                        continue
+                    progress = (chunk_telegram_text(text), {})
+                # Core may rephrase the notification on each pull. Complete the
+                # original set of chunks rather than mixing versions.
+                self._outbox_progress[ev_id] = progress
+                if len(self._outbox_progress) > self._MAX_OUTBOX_PROGRESS:
+                    del self._outbox_progress[next(iter(self._outbox_progress))]
+                chunks, next_chunk = progress
+                for uid in recipients:
+                    try:
+                        for i in range(next_chunk.get(uid, 0), len(chunks)):
+                            self._send_chunk(uid, chunks[i])
+                            next_chunk[uid] = i + 1
+                    except Exception as exc:
+                        print(f"[wagtail-tg-adapter] outbox delivery error uid={uid}: {exc}", file=sys.stderr)
+                if all(next_chunk.get(uid, 0) == len(chunks) for uid in recipients):
+                    delivered_ids.append(ev_id)
+
+            if not delivered_ids:
+                return 0
+            acked = self.core.ack_outbox(delivered_ids)
+            if acked == len(delivered_ids):
+                for ev_id in delivered_ids:
+                    self._outbox_progress.pop(ev_id, None)
+            # A partial count does not identify which rows were acknowledged.
+            # Leave their progress cached and retry only rows still pending.
+            return acked
 
     def _outbox_loop(self) -> None:
         while not self._stop_event.is_set():
