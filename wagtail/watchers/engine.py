@@ -402,7 +402,7 @@ class UnifiedWatcher(GitHubWatchersMixin, SourceWatchersMixin, ExtraWatchersMixi
         slot_label = "午报" if slot == "midday" else "晚报"
         slot_time = self.midday_time if slot == "midday" else self.evening_time
 
-        queued = self.store.list_events(status="queued_digest", limit=50)
+        queued = self.store.list_unbundled_digest(limit=50)
         selected: list[dict[str, Any]] = []
         aihot_kept: list[dict[str, Any]] = []
         other_kept: list[dict[str, Any]] = []
@@ -451,7 +451,7 @@ class UnifiedWatcher(GitHubWatchersMixin, SourceWatchersMixin, ExtraWatchersMixi
         cur = now_dt.astimezone(tz) if now_dt is not None else dt.datetime.now(tz)
         weekday_cn = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[cur.weekday()]
         date_str = f"{cur.strftime('%Y-%m-%d')} {weekday_cn}"
-        queued = self.store.list_events(status="queued_digest", limit=50)
+        queued = self.store.list_unbundled_digest(limit=50)
         aihot_evs = [ev for ev in queued if (ev.get("payload") or {}).get("source_kind") == "aihot_items"]
         other_evs = [ev for ev in queued if (ev.get("payload") or {}).get("source_kind") != "aihot_items"]
         aihot_evs.sort(key=lambda e: -int((e.get("payload") or {}).get("score") or 0))

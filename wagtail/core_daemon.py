@@ -123,21 +123,7 @@ class WagtailCoreDaemon:
         if not isinstance(payload, dict) or not isinstance(payload.get("event_ids"), list):
             return 400, {"ok": False, "error": "event_ids must be a list"}
         ids = [str(x).strip() for x in payload["event_ids"] if str(x).strip()]
-        if ids:
-            # Also consume any underlying queued_digest event IDs bundled inside brief outbox entries
-            extra_ids: list[str] = []
-            id_set = set(ids)
-            for pending_ev in self.brain.watch_store.list_pending_immediate(limit=200):
-                ev_id = str(pending_ev.get("id") or pending_ev.get("event_id") or "")
-                if ev_id in id_set:
-                    ev_payload = pending_ev.get("payload")
-                    if isinstance(ev_payload, dict):
-                        for did in ev_payload.get("digest_event_ids") or []:
-                            did_s = str(did).strip()
-                            if did_s:
-                                extra_ids.append(did_s)
-            all_ids = list(dict.fromkeys([*ids, *extra_ids]))
-            self.brain.watch_store.mark_events_sent(all_ids)
+        self.brain.watch_store.acknowledge_outbox(ids)
         return 200, {"ok": True, "acked": len(ids)}
 
     _RETRY_META_KEY = "core_daemon:auto_dispatch_retry"
