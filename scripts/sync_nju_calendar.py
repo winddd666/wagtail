@@ -270,6 +270,10 @@ def _sync_locked(calendar, events, state_file):
             continue
         _, headers, _ = result
         state[name] = {"hash": fingerprint, "start": start, "etag": headers.get("ETag") or put_etag}
+        # Persist confirmed progress before another remote mutation. Otherwise
+        # an interrupted batch can lose ownership of a newly created event or
+        # retain the old fingerprint of an already updated event.
+        _save_state(state_file, state)
         updated += 1
 
     now = dt.datetime.now(UTC)
@@ -281,7 +285,10 @@ def _sync_locked(calendar, events, state_file):
                 continue
             if result[0] != 404:
                 removed += 1
-        state.pop(name, None)
+            state.pop(name, None)
+            _save_state(state_file, state)
+        else:
+            state.pop(name, None)
 
     _save_state(state_file, state)
     print(f"Feed events: {len(events)}. Upserted: {updated}. Skipped: {skipped}. Removed upcoming: {removed}.")

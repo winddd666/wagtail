@@ -199,3 +199,96 @@ class CalendarRecoveryTests(unittest.TestCase):
             importer.main()
         self.assertEqual(exit_.exception.code, 1)
         read_feed.assert_not_called()
+
+
+class Stopped(BaseException):
+    """Simulate process interruption outside ordinary exception handlers."""
+
+class MemoryCalendar:
+    def __init__(self):
+        self.rows = {}
+        self.stop_at = None
+        self.calls = []
+        self.version = 0
+
+    def list_events(self):
+        return {name: etag for name, (etag, _) in self.rows.items()}
+
+    def request(self, method, name, body=None, *, allowed, **headers):
+        self.calls.append((method, name))
+        if (method, name) == self.stop_at:
+            raise Stopped
+        if method == 'GET':
+            tag, payload = self.rows[name]
+            return 200, {'ETag': tag}, payload
+        if method == 'PUT':
+            old = self.rows.get(name)
+            if old is None:
+                assert headers.get('If-None-Match') == '*'
+            else:
+                assert headers.get('If-Match') == old[0]
+            self.version += 1
+            tag = '"version-%d"' % self.version
+            self.rows[name] = (tag, body)
+            return (201 if old is None else 204), {'ETag': tag}, b''
+        if method == 'DELETE':
+            assert headers.get('If-Match') == self.rows[name][0]
+            del self.rows[name]
+            return 204, {}, b''
+        raise AssertionError((method, name))
+
+class CalendarCheckpointGap(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.state = Path(self.tmp) / 'state.json'
+        self.calendar = MemoryCalendar()
+
+    def sync(self, **rows):
+        return importer.sync(self.calendar, {n + '.ics': (b, FUTURE) for n,b in rows.items()}, self.state)
+
+    def test_cancelled_class_does_not_survive_a_restart(self):
+        self.calendar.stop_at = ('PUT','continuing.ics')
+        with self.assertRaises(Stopped):
+            self.sync(cancelled=b'class later cancelled', continuing=b'class still scheduled')
+        self.assertIn('cancelled.ics', self.calendar.rows)
+        self.calendar.stop_at = None
+        self.sync(continuing=b'class still scheduled')
+        self.assertEqual(set(self.calendar.rows), {'continuing.ics'})
+
+    def test_updated_feed_can_revert_after_interruption(self):
+        self.sync(reverting=b'original')
+        self.calendar.stop_at = ('PUT','continuing.ics')
+        # Alarm merge is deliberately mocked: only checkpoint timing is tested.
+        with patch.object(importer, '_merge_existing_valarms', side_effect=lambda new, old: new):
+            with self.assertRaises(Stopped):
+                self.sync(reverting=b'changed', continuing=b'class still scheduled')
+            self.assertEqual(self.calendar.rows['reverting.ics'][1], b'changed')
+            self.calendar.stop_at = None
+            self.sync(reverting=b'original', continuing=b'class still scheduled')
+        self.assertEqual(self.calendar.rows['reverting.ics'][1], b'original')
+
+    def test_confirmed_delete_retires_ownership_before_next_write(self):
+        self.sync(a=b'cancelled', b=b'cancelled too', c=b'still scheduled')
+        self.calendar.stop_at = ('DELETE','b.ics')
+        with self.assertRaises(Stopped):
+            self.sync(c=b'still scheduled')
+        self.assertNotIn('a.ics', self.calendar.rows)
+        self.assertNotIn('a.ics', json.loads(self.state.read_text()))
+        self.assertIn('b.ics', json.loads(self.state.read_text()))
+
+    def test_checkpoint_failure_stops_before_next_remote_mutation(self):
+        self.calendar.rows['existing.ics'] = ('"existing"', b'existing')
+        previous = {'existing.ics': row(b'existing', '"existing"')}
+        self.state.write_text(json.dumps(previous))
+        with patch.object(importer.os, 'replace', side_effect=OSError('disk replace failed')):
+            with self.assertRaises(OSError):
+                self.sync(existing=b'existing', first=b'new', second=b'newer')
+        self.assertEqual(self.calendar.calls, [('PUT','first.ics')])
+        self.assertEqual(json.loads(self.state.read_text()), previous)
+
+    def test_untracked_remote_object_is_not_adopted_or_deleted(self):
+        self.calendar.rows['untracked.ics'] = ('"untracked"', b'untracked')
+        self.sync(continuing=b'known')
+        self.assertIn('untracked.ics', self.calendar.rows)
+        self.assertNotIn('untracked.ics', json.loads(self.state.read_text()))
+
