@@ -492,6 +492,10 @@ def filter_tools_by_granted_scopes(tools: list[Tool], granted_scopes: list[str] 
 # ── Autonomous Scheduler ────────────────────────────────────────────────────
 
 
+class _DispatchNotStarted(Exception):
+    """A known preflight refusal; no executor or notification was attempted."""
+
+
 class AutonomousScheduler:
     """In-process scheduler driving ``schedule`` and ``poll`` autonomous tasks."""
 
@@ -558,9 +562,9 @@ class AutonomousScheduler:
             budget = self._daily_budget()
             used = self.store.count_daily_brain_runs()
             if used >= budget:
-                return "", 0, f"daily_brain_budget_exceeded ({used}/{budget})"
+                raise _DispatchNotStarted(f"daily_brain_budget_exceeded ({used}/{budget})")
             if self.brain_turn_fn is None:
-                return "", 0, "brain_turn_fn not configured"
+                raise _DispatchNotStarted("brain_turn_fn not configured")
             prompt = (
                 f"[自主任务执行 task_id={task['task_id']}]\n"
                 f"标题：{task['title']}\n"
@@ -588,7 +592,7 @@ class AutonomousScheduler:
             budget = self._daily_budget()
             used = self.store.count_daily_brain_runs()
             if used >= budget:
-                return "", 0, f"daily_brain_budget_exceeded ({used}/{budget})"
+                raise _DispatchNotStarted(f"daily_brain_budget_exceeded ({used}/{budget})")
             res = dispatch_worker_agent_job(self.store, self.hub, task, now_ts=now_ts)
             summary = res.get("summary_md") or ""
             if summary:
@@ -634,6 +638,8 @@ class AutonomousScheduler:
         started = utc_now()
         try:
             out_md, calls, err = self._dispatch_executor(task, "schedule_due", {"scheduled_at": scheduled_at}, now_ts=now_ts)
+        except _DispatchNotStarted as exc:
+            out_md, calls, err = "", 0, str(exc)
         except Exception as exc:
             out_md, calls, err = "", 0, f"{type(exc).__name__}: {exc}"
 
@@ -739,8 +745,12 @@ class AutonomousScheduler:
 
         # Matched! Dispatch executor
         started = utc_now()
+        not_started = False
         try:
             out_md, calls, err = self._dispatch_executor(task, probe_res["reason"], probe_res["state"], now_ts=now_ts)
+        except _DispatchNotStarted as exc:
+            not_started = True
+            out_md, calls, err = "", 0, str(exc)
         except Exception as exc:
             out_md, calls, err = "", 0, f"{type(exc).__name__}: {exc}"
 
@@ -767,7 +777,14 @@ class AutonomousScheduler:
             next_run_at=None if done else (now_ts + interval_s),
             fire_count=new_fires,
             error_streak=int(task["error_streak"]) + 1 if err else 0,
-            last_probe_state=probe_res["state"],
+            # A preflight refusal must not consume an on-change observation.
+            # Retry against the old baseline if the changed output persists.
+            # Other executor failures can have had side effects: don't replay
+            # those solely on the basis of an error.
+            last_probe_state=(
+                task["last_probe_state"] if not_started and tmode.strip() == "on_change"
+                else probe_res["state"]
+            ),
             last_result_md=err or out_md,
             lease_owner="",
             lease_until=None,
@@ -844,6 +861,8 @@ class AutonomousScheduler:
                 started = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 try:
                     out_md, calls, err = self._dispatch_executor(claimed, reason, event, now_ts=ts)
+                except _DispatchNotStarted as exc:
+                    out_md, calls, err = "", 0, str(exc)
                 except Exception as exc:
                     out_md, calls, err = "", 0, f"{type(exc).__name__}: {exc}"
 
