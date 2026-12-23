@@ -11,9 +11,10 @@ use std::env;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Deserialize)]
 struct WorkerConfig {
@@ -294,8 +295,9 @@ fn execute_task(task: &Value, cfg: &WorkerConfig, store: &mut JobStore) -> (bool
 fn build_agent(poll_timeout_s: u64, ca_cert_path: Option<&str>) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(poll_timeout_s + 10))
-        .timeout_write(Duration::from_secs(10));
+        .timeout_read(Duration::from_secs(poll_timeout_s.saturating_add(10)))
+        .timeout_write(Duration::from_secs(10))
+        .timeout(Duration::from_secs(poll_timeout_s.saturating_add(20)));
     if let Some(path) = ca_cert_path {
         let file = File::open(path).map_err(|e| format!("failed to open ca_cert {path}: {e}"))?;
         let mut reader = BufReader::new(file);
@@ -397,15 +399,38 @@ fn main() {
     let mut registered = false;
     let mut fail_streak: usize = 0;
     let mut backoff_ms = 500u64;
-    let mut last_primary_probe = std::time::Instant::now();
+    let mut last_primary_probe = Instant::now();
     let mut seen_tasks: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(256);
 
+    let boot_instant = Instant::now();
+    let heartbeat_s = Arc::new(AtomicU64::new(0));
+    {
+        let hb = Arc::clone(&heartbeat_s);
+        let max_stall_s = cfg.poll_timeout_s.saturating_add(90).max(120);
+        let _ = thread::Builder::new()
+            .name("wagtail-edge-watchdog".into())
+            .spawn(move || loop {
+                thread::sleep(Duration::from_secs(15));
+                let now_s = boot_instant.elapsed().as_secs();
+                let last_s = hb.load(Ordering::Relaxed);
+                if now_s.saturating_sub(last_s) > max_stall_s {
+                    eprintln!(
+                        "watchdog: poll loop stalled for {}s (limit {}s), exiting for supervisor restart",
+                        now_s.saturating_sub(last_s),
+                        max_stall_s
+                    );
+                    process::exit(1);
+                }
+            });
+    }
+
     loop {
+        heartbeat_s.store(boot_instant.elapsed().as_secs(), Ordering::Relaxed);
         if hub_idx > 0
             && server_urls.len() > 1
             && last_primary_probe.elapsed() >= Duration::from_secs(60)
         {
-            last_primary_probe = std::time::Instant::now();
+            last_primary_probe = Instant::now();
             let probe_body = json!({
                 "worker_id": cli.worker_id,
                 "tier": "tier0",
@@ -485,6 +510,7 @@ fn main() {
                             seen_tasks.push_back(tid.to_string());
                         }
                         let (ok, data, err) = execute_task(task, &cfg, &mut store);
+                        heartbeat_s.store(boot_instant.elapsed().as_secs(), Ordering::Relaxed);
                         let res_body = json!({
                             "task_id": tid,
                             "ok": ok,
@@ -496,6 +522,7 @@ fn main() {
                             if delay_ms > 0 {
                                 thread::sleep(Duration::from_millis(delay_ms));
                             }
+                            heartbeat_s.store(boot_instant.elapsed().as_secs(), Ordering::Relaxed);
                             match post_json(&agent, &format!("{base_url}/api/v1/worker/result"), &token, &res_body) {
                                 Ok((200, _)) | Ok((404, _)) | Ok((401, _)) => break,
                                 _ => continue,

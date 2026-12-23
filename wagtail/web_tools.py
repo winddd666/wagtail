@@ -481,22 +481,30 @@ def transcribe_audio_file(
     asr_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    fallback_asr_url: str | None = None,
+    fallback_api_key: str | None = None,
+    fallback_model: str | None = None,
     timeout_s: float = 45.0,
     opener: urllib.request.OpenerDirector | None = None,
 ) -> str | None:
     """Transcribe a local audio file via an OpenAI-compatible or self-hosted ASR HTTP endpoint.
 
+    Supports optional primary -> fallback failover via ``WAGTAIL_ASR_FALLBACK_URL``
+    (and ``WAGTAIL_ASR_FALLBACK_API_KEY`` / ``WAGTAIL_ASR_FALLBACK_MODEL``).
     Returns ``None`` when ``WAGTAIL_ASR_URL`` (and ``asr_url``) is not configured.
     """
     eff_url = (asr_url or os.environ.get("WAGTAIL_ASR_URL") or "").strip()
-    if not eff_url:
+    fb_url = (fallback_asr_url if fallback_asr_url is not None else (os.environ.get("WAGTAIL_ASR_FALLBACK_URL") or "")).strip()
+    if not eff_url and not fb_url:
         return None
     p = pathlib.Path(audio_path)
     raw = p.read_bytes()
     if not raw:
         return ""
     eff_model = (model or os.environ.get("WAGTAIL_ASR_MODEL") or "whisper-1").strip()
-    eff_key = (api_key or os.environ.get("WAGTAIL_ASR_API_KEY") or "").strip()
+    eff_key = (api_key if api_key is not None else (os.environ.get("WAGTAIL_ASR_API_KEY") or "")).strip()
+    fb_model = (fallback_model or os.environ.get("WAGTAIL_ASR_FALLBACK_MODEL") or eff_model).strip()
+    fb_key = (fallback_api_key if fallback_api_key is not None else (os.environ.get("WAGTAIL_ASR_FALLBACK_API_KEY") or "")).strip()
     ext = p.suffix.lower()
     mime = {
         ".ogg": "audio/ogg",
@@ -507,24 +515,42 @@ def transcribe_audio_file(
         ".m4a": "audio/mp4",
         ".silk": "application/octet-stream",
     }.get(ext, "application/octet-stream")
-
-    body, content_type = encode_multipart_form_data(
-        {"model": eff_model},
-        [("file", p.name, raw, mime)],
-    )
-    headers = {"Content-Type": content_type, "User-Agent": DEFAULT_USER_AGENT}
-    if eff_key:
-        headers["Authorization"] = f"Bearer {eff_key}"
-    req = urllib.request.Request(eff_url, data=body, headers=headers, method="POST")
     eff_opener = opener or urllib.request.build_opener()
-    with eff_opener.open(req, timeout=float(timeout_s)) as resp:
-        resp_text = resp.read(256 * 1024).decode("utf-8", errors="replace").strip()
-    if not resp_text:
-        return ""
-    try:
-        parsed = json.loads(resp_text)
-        if isinstance(parsed, dict):
-            return str(parsed.get("text") or parsed.get("transcript") or parsed.get("result") or "").strip()
-    except json.JSONDecodeError:
-        pass
-    return resp_text
+
+    def _call_endpoint(target_url: str, target_key: str, target_model: str) -> str:
+        body, content_type = encode_multipart_form_data(
+            {"model": target_model},
+            [("file", p.name, raw, mime)],
+        )
+        headers = {"Content-Type": content_type, "User-Agent": DEFAULT_USER_AGENT}
+        if target_key:
+            headers["Authorization"] = f"Bearer {target_key}"
+        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
+        with eff_opener.open(req, timeout=float(timeout_s)) as resp:
+            resp_text = resp.read(256 * 1024).decode("utf-8", errors="replace").strip()
+        if not resp_text:
+            return ""
+        try:
+            parsed = json.loads(resp_text)
+            if isinstance(parsed, dict):
+                return str(parsed.get("text") or parsed.get("transcript") or parsed.get("result") or "").strip()
+        except json.JSONDecodeError:
+            pass
+        return resp_text
+
+    endpoints: list[tuple[str, str, str]] = []
+    if eff_url:
+        endpoints.append((eff_url, eff_key, eff_model))
+    if fb_url and fb_url != eff_url:
+        endpoints.append((fb_url, fb_key, fb_model))
+
+    last_exc: Exception | None = None
+    for idx, (u, k, m) in enumerate(endpoints):
+        try:
+            return _call_endpoint(u, k, m)
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            last_exc = exc
+            if idx + 1 >= len(endpoints):
+                raise
+    assert last_exc is not None
+    raise last_exc

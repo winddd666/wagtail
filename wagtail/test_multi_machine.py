@@ -838,6 +838,123 @@ class TlsAcceptIsolationTests(unittest.TestCase):
             finally:
                 w.close()
 
+    def test_python_worker_detailed_host_metrics_and_user_unit_fallback(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            w = PythonWorker(
+                server_url="http://127.0.0.1:18780",
+                worker_id="dev-py",
+                token="tok",
+                policy_mode="observe_only",
+                workspace_dir=td,
+                allow_insecure_http=True,
+            )
+            try:
+                ok_basic, basic, _ = w.execute_task({"type": "host_metrics", "params": {}})
+                self.assertTrue(ok_basic)
+                self.assertNotIn("disk_total", basic)
+
+                ok_det, det, _ = w.execute_task({"type": "host_metrics", "params": {"detailed": True}})
+                self.assertTrue(ok_det)
+                self.assertGreater(det["disk_total"], 0)
+                self.assertGreater(det["memory_total"], 0)
+                self.assertGreaterEqual(det["cores"], 1)
+                self.assertIsInstance(det["network"], dict)
+                self.assertEqual(det["services"], {})
+
+                def fake_query(valid_units, *, user=False):
+                    if not user:
+                        return {
+                            "wagtail-worker.service": {
+                                "Id": "wagtail-worker.service",
+                                "LoadState": "not-found",
+                                "ActiveState": "inactive",
+                            }
+                        }
+                    return {
+                        "wagtail-worker.service": {
+                            "Id": "wagtail-worker.service",
+                            "LoadState": "loaded",
+                            "ActiveState": "active",
+                            "SubState": "running",
+                        }
+                    }
+
+                with mock.patch("wagtail.protocol._query_systemctl_units", side_effect=fake_query) as m_q:
+                    ok_u, res_u, _ = w.execute_task(
+                        {"type": "host_metrics", "params": {"units": ["wagtail-worker", "-bad-flag"]}}
+                    )
+                    self.assertTrue(ok_u)
+                    self.assertEqual(
+                        res_u["services"]["wagtail-worker.service"]["ActiveState"],
+                        "active",
+                    )
+                    # Verify invalid flag-like unit name was stripped before querying systemctl
+                    first_call_units = m_q.call_args_list[0].args[0]
+                    self.assertEqual(first_call_units, ["wagtail-worker"])
+            finally:
+                w.close()
+
+    def test_control_plane_readonly_queue_ttl_cap_and_completed_task_gc(self):
+        cp = ControlPlaneState(
+            readonly_queue_ttl_s=1.0,
+            max_queued_readonly_per_worker=4,
+            task_retention_s=60.0,
+            max_completed_tasks=16,
+        )
+        tok = cp.enroll_worker("edge-avalanche")
+        cp.register_worker(
+            "edge-avalanche",
+            {
+                "tier": "tier0",
+                "policy_mode": "named_tasks",
+                "capabilities": ["host_metrics", "job_start"],
+                "named_tasks": ["echo_ok"],
+            },
+        )
+        self.assertTrue(tok)
+
+        # 1. Enqueue 6 read-only tasks while worker is offline -> capped at 4, oldest 2 expire immediately
+        ro_ids = []
+        for _ in range(6):
+            _, view = cp.request_task("edge-avalanche", "host_metrics", {"detailed": True}, require_approval=False)
+            ro_ids.append(view["task_id"])
+        self.assertEqual(len(cp.worker_queues["edge-avalanche"]), 4)
+        self.assertEqual(cp.get_task(ro_ids[0])["status"], "failed")
+        self.assertEqual(cp.get_task(ro_ids[0])["error"], "expired_in_queue")
+        self.assertTrue(cp.task_events[ro_ids[0]].is_set())
+
+        # 2. Age remaining 4 read-only tasks past TTL, while also staging an approved mutating task
+        for tid in ro_ids[2:]:
+            cp.tasks[tid]["created_at"] -= 5.0
+        _, apr_req = cp.request_task(
+            "edge-avalanche",
+            "job_start",
+            {"task_name": "echo_ok"},
+            require_approval=True,
+        )
+        _, apr_task = cp.approve(apr_req["approval_id"])
+        cp.tasks[apr_task["task_id"]]["created_at"] -= 5.0
+
+        # Reconnecting worker must NOT receive stale read-only tasks, ONLY the approved mutating task
+        dispatched = cp.poll_worker("edge-avalanche", {}, timeout_s=0.05)
+        self.assertEqual([t["task_id"] for t in dispatched], [apr_task["task_id"]])
+        for tid in ro_ids[2:]:
+            self.assertEqual(cp.get_task(tid)["error"], "expired_in_queue")
+        cp.submit_result("edge-avalanche", {"task_id": apr_task["task_id"], "ok": True, "data": {"job_id": "j1"}})
+
+        # 3. Complete 25 read-only tasks -> completed tasks pruned to max_completed_tasks (+1 protected approval task)
+        for _ in range(25):
+            _, t_view = cp.request_task("edge-avalanche", "host_metrics", {}, require_approval=False)
+            pulled = cp.poll_worker("edge-avalanche", {}, timeout_s=0.05)
+            self.assertEqual(len(pulled), 1)
+            cp.submit_result("edge-avalanche", {"task_id": t_view["task_id"], "ok": True, "data": {"rss_kb": 100}})
+        self.assertLessEqual(len(cp.tasks), 17)
+        self.assertLessEqual(len(cp.task_events), 17)
+        # Protected approval task remains queryable
+        self.assertIsNotNone(cp.get_task(apr_task["task_id"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,11 +107,19 @@ class ControlPlaneState:
         admin_token: str | None = None,
         state_dir: str | pathlib.Path | None = None,
         stale_after_s: float = 45.0,
+        readonly_queue_ttl_s: float = 60.0,
+        max_queued_readonly_per_worker: int = 64,
+        task_retention_s: float = 600.0,
+        max_completed_tasks: int = 512,
     ):
         self._lock = threading.Lock()
         self._audit_lock = threading.Lock()
         self.state_dir = pathlib.Path(state_dir) if state_dir else None
         self.stale_after_s = stale_after_s
+        self.readonly_queue_ttl_s = max(1.0, float(readonly_queue_ttl_s))
+        self.max_queued_readonly_per_worker = max(4, int(max_queued_readonly_per_worker))
+        self.task_retention_s = max(5.0, float(task_retention_s))
+        self.max_completed_tasks = max(16, int(max_completed_tasks))
         self.closed = False
 
         if admin_token is None and self.state_dir is not None:
@@ -392,6 +400,94 @@ class ControlPlaneState:
         self.audit_log("worker.registered", worker_id=worker_id, tier=snap["tier"], policy_mode=snap["policy_mode"])
         return snap
 
+    @staticmethod
+    def _is_ephemeral_readonly_task(task: dict) -> bool:
+        return (task.get("type") not in MUTATING_TASK_TYPES) and not task.get("approval_id")
+
+    def _expire_stale_queued_locked(
+        self,
+        worker_id: str,
+        now: float,
+        *,
+        incoming_readonly: bool = False,
+    ) -> int:
+        q = self.worker_queues.get(worker_id)
+        if not q:
+            return 0
+        kept: list[str] = []
+        expired = 0
+        for tid in q:
+            task = self.tasks.get(tid)
+            if task is None:
+                continue
+            if (
+                self._is_ephemeral_readonly_task(task)
+                and (now - float(task.get("created_at") or 0.0)) > self.readonly_queue_ttl_s
+            ):
+                task["status"] = "failed"
+                task["error"] = "expired_in_queue"
+                task["completed_at"] = now
+                ev = self.task_events.get(tid)
+                if ev is not None:
+                    ev.set()
+                expired += 1
+            else:
+                kept.append(tid)
+
+        cap = self.max_queued_readonly_per_worker - (1 if incoming_readonly else 0)
+        cap = max(0, cap)
+        readonly_tids = [
+            tid for tid in kept if (t := self.tasks.get(tid)) is not None and self._is_ephemeral_readonly_task(t)
+        ]
+        if len(readonly_tids) > cap:
+            drop_set = set(readonly_tids[: len(readonly_tids) - cap])
+            trimmed: list[str] = []
+            for tid in kept:
+                if tid in drop_set:
+                    task = self.tasks.get(tid)
+                    if task is not None:
+                        task["status"] = "failed"
+                        task["error"] = "expired_in_queue"
+                        task["completed_at"] = now
+                    ev = self.task_events.get(tid)
+                    if ev is not None:
+                        ev.set()
+                    expired += 1
+                else:
+                    trimmed.append(tid)
+            kept = trimmed
+
+        q[:] = kept
+        return expired
+
+    def _prune_completed_tasks_locked(self, now: float) -> int:
+        protected_tids = {
+            str(apr["task_id"])
+            for apr in self.approvals.values()
+            if apr.get("task_id")
+        }
+        pruned = 0
+        completed_candidates: list[tuple[float, str]] = []
+        for tid, task in list(self.tasks.items()):
+            if tid in protected_tids or task.get("status") not in ("completed", "failed"):
+                continue
+            comp_at = float(task.get("completed_at") or task.get("created_at") or 0.0)
+            if (now - comp_at) > self.task_retention_s:
+                self.tasks.pop(tid, None)
+                self.task_events.pop(tid, None)
+                pruned += 1
+            else:
+                completed_candidates.append((comp_at, tid))
+
+        if len(completed_candidates) > self.max_completed_tasks:
+            completed_candidates.sort()
+            overflow = len(completed_candidates) - self.max_completed_tasks
+            for _, tid in completed_candidates[:overflow]:
+                self.tasks.pop(tid, None)
+                self.task_events.pop(tid, None)
+                pruned += 1
+        return pruned
+
     def poll_worker(self, worker_id: str, body: dict, timeout_s: float) -> list[dict] | None:
         timeout = max(0.0, min(float(timeout_s), 30.0))
         deadline = time.monotonic() + timeout
@@ -406,11 +502,13 @@ class ControlPlaneState:
                 w["active_jobs"] = list(body["active_jobs"])
             cond = self.worker_conditions[worker_id]
             q = self.worker_queues[worker_id]
+            self._expire_stale_queued_locked(worker_id, time.time())
             while not q and not self.closed and not w.get("revoked"):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 cond.wait(timeout=remaining)
+                self._expire_stale_queued_locked(worker_id, time.time())
             w["last_seen"] = time.time()
             if self.closed:
                 return None
@@ -419,7 +517,9 @@ class ControlPlaneState:
             dispatched = []
             while q:
                 tid = q.pop(0)
-                task = self.tasks[tid]
+                task = self.tasks.get(tid)
+                if task is None:
+                    continue
                 task["status"] = "dispatched"
                 dispatched.append({
                     "task_id": tid,
@@ -503,6 +603,7 @@ class ControlPlaneState:
             task["completed_at"] = time.time()
             ev.set()
             view = self._task_view_locked(task)
+            self._prune_completed_tasks_locked(task["completed_at"])
             self._emit_sse_locked("task.done", {"task_id": task_id, "worker_id": worker_id, "type": task["type"], "status": task["status"]})
         self.audit_log("task.result", worker_id=worker_id, task_id=task_id, task_type=view["type"], status=view["status"])
         return view
@@ -603,6 +704,10 @@ class ControlPlaneState:
         task_id: str | None = None,
         approval_id: str | None = None,
     ) -> dict:
+        now = time.time()
+        is_ro = (task_type not in MUTATING_TASK_TYPES) and not approval_id
+        self._expire_stale_queued_locked(worker_id, now, incoming_readonly=is_ro)
+        self._prune_completed_tasks_locked(now)
         tid = task_id or ("task-" + uuid.uuid4().hex[:12])
         task = {
             "task_id": tid,
@@ -612,7 +717,7 @@ class ControlPlaneState:
             "status": "queued",
             "result": None,
             "error": "",
-            "created_at": time.time(),
+            "created_at": now,
             "completed_at": None,
             "approval_id": approval_id,
         }
@@ -673,7 +778,8 @@ class ControlPlaneState:
         if wait_s > 0:
             ev.wait(timeout=min(float(wait_s), 30.0))
         with self._lock:
-            return self._task_view_locked(self.tasks[task_id])
+            cur = self.tasks.get(task_id)
+            return self._task_view_locked(cur) if cur is not None else self._task_view_locked(task)
 
 
 class _ControlPlaneHTTPServer(ThreadingHTTPServer):

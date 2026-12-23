@@ -85,7 +85,7 @@ Phase 2 (**M2.0–M2.3**) evolves Wagtail from a reactive multi-machine tool run
    - Added `pyproject.toml`, dependency groups (CalDAV / sync / dev), and GitHub Actions CI (Python 3.11/3.12 unittest, Ruff lint, Rust `cargo test` & musl static build).
    - Unified code, Rust crate/binary, systemd units, state directory (`/opt/nano-jarvis` → `/opt/wagtail`), and SQLite filenames (`jarvis_core.db` → `wagtail_core.db`) with idempotent migration & rollback (`scripts/migrate_to_wagtail.sh`).
 2. **Decouple `wagtail-tg-bot` God Process & Split Monolithic Modules (`PR #17`)**:
-   - Split single-process `wagtail-tg-bot` into `wagtail-core` (Brain + State + Watcher + Channel Bridge) and thin channel adapters (`wagtail-tg-adapter` / WeChat), and modularized `brain/`, `watchers/`, and `worker/`.
+   - Split monolithic `brain/`, `watchers/`, and `worker/` packages, and extracted standalone `wagtail-core` (Brain + State + Watcher + Autonomous/EventBus + Channel Bridge) and thin channel adapters (`wagtail-tg-adapter` / remote `wagtail-weixin`). *(Note: On the 1 GB RAM `dmit-hk` control plane, `wagtail-tg-bot.service` serves as the single-process resident host with embedded `:18782` HTTPS Channel Bridge for remote WeChat edge daemons to save ~25 MB Python RSS while preserving full native Telegram HITL/media/tmux UX.)*
 3. **Progressive Tool & Skill Exposure (`PR #18`)**:
    - Replaced flat tool schemas in Brain prompts with progressive `CORE_TOOL_NAMES` + `TOOL_PACKS` + `skill_load` auto-mounting (zero-orphan invariant tested).
 4. **LLM Schedule Alignment**:

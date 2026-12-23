@@ -17,6 +17,7 @@ import uuid
 from typing import Any
 
 from .brain import WagtailBrain
+from .event_bus import EventBus, event_from_watcher
 from .hub_tools import DEFAULT_CLUSTER_DIR, HubClient
 from .llm import LLMProfile, resolve_llm_profile
 from .protocol import load_token_file
@@ -67,6 +68,10 @@ class WagtailCoreDaemon:
             bridge_token,
             queue_dir=self.brain.state_dir / "weixin_relay_outbox",
         )
+        self.autonomous_scheduler = self.brain.make_autonomous_scheduler(
+            notify_fn=self._deliver_autonomous_notification,
+        )
+        self.event_bus = EventBus(scheduler=self.autonomous_scheduler)
         self._server = ChannelBridgeServer(
             self._bridge_handler,
             host=listen_host,
@@ -113,6 +118,84 @@ class WagtailCoreDaemon:
             )
         return 200, {"ok": True, "items": items}
 
+    def _record_outbound_notice_to_owners(self, batch_key: str, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean or not self.owner_session_ids or not hasattr(self.brain, "sessions"):
+            return
+        snippet = clean[:2000] + ("..." if len(clean) > 2000 else "")
+
+        def _append_notice(st: dict) -> None:
+            turns = list(st.get("recent_turns") or [])
+            turns.append({"role": "assistant", "content": f"[后台监控/通知推送] {snippet}"})
+            if len(turns) > 24:
+                turns = turns[-24:]
+            st["recent_turns"] = turns
+
+        for sid in self.owner_session_ids:
+            try:
+                if hasattr(self.brain.sessions, "mutate"):
+                    self.brain.sessions.mutate(sid, _append_notice)
+                else:
+                    st = self.brain.sessions.load(sid)
+                    _append_notice(st)
+                    self.brain.sessions.save(st)
+                if hasattr(self.brain.sessions, "append_raw_event"):
+                    self.brain.sessions.append_raw_event(
+                        sid,
+                        "assistant",
+                        {"content": snippet, "source": "proactive_notice", "batch_key": batch_key},
+                    )
+            except Exception:
+                continue
+
+    def _deliver_autonomous_notification(
+        self,
+        channel: str,
+        text: str,
+        priority: str = "normal",
+        *,
+        pending_approval: dict | None = None,
+    ) -> None:
+        clean_chan = (channel or "telegram").strip().lower()
+        clean_text = (text or "").strip()
+        if not clean_text and not pending_approval:
+            return
+        prefix = "🚨 " if priority == "urgent" else ""
+        if clean_chan in ("weixin", "both", "all") and clean_text:
+            try:
+                self.weixin_outbox_relay.enqueue(f"{prefix}{clean_text}", priority=priority)
+            except Exception:
+                pass
+        if clean_chan not in ("telegram", "both", "all"):
+            return
+        if pending_approval is not None:
+            for sid in self.owner_session_ids:
+                try:
+                    def _stage_pending(st: dict) -> None:
+                        if not st.get("pending_approval"):
+                            st["pending_approval"] = pending_approval
+
+                    if hasattr(self.brain.sessions, "mutate"):
+                        self.brain.sessions.mutate(sid, _stage_pending)
+                    else:
+                        st = self.brain.sessions.load(sid)
+                        _stage_pending(st)
+                        self.brain.sessions.save(st)
+                except Exception:
+                    continue
+        dedup = f"auto:{uuid.uuid4().hex[:12]}"
+        eff_prio = priority if priority in ("urgent", "normal", "low") else "normal"
+        self.brain.watch_store.record_event(
+            rule_id="autonomous:notify",
+            dedup_key=dedup,
+            priority=eff_prio,
+            title="Autonomous Task Notification",
+            summary=f"{prefix}{clean_text or '待确认操作'}",
+            url=None,
+            payload={"source": "autonomous", "pending_approval": pending_approval},
+            delivery_status="pending_immediate",
+        )
+
     def _handle_outbox_ack(self, authorization_header: str | None, raw_body: bytes) -> tuple[int, dict[str, Any]]:
         if not self._bridge_handler.verify_bearer(authorization_header):
             return 401, {"ok": False, "error": "unauthorized"}
@@ -126,10 +209,14 @@ class WagtailCoreDaemon:
         if ids:
             # Also consume any underlying queued_digest event IDs bundled inside brief outbox entries
             extra_ids: list[str] = []
+            acked_notices: list[tuple[str, str]] = []
             id_set = set(ids)
             for pending_ev in self.brain.watch_store.list_pending_immediate(limit=200):
                 ev_id = str(pending_ev.get("id") or pending_ev.get("event_id") or "")
                 if ev_id in id_set:
+                    summary_txt = str(pending_ev.get("summary") or pending_ev.get("title") or "").strip()
+                    if summary_txt:
+                        acked_notices.append((f"outbox:{ev_id}", summary_txt))
                     ev_payload = pending_ev.get("payload")
                     if isinstance(ev_payload, dict):
                         for did in ev_payload.get("digest_event_ids") or []:
@@ -138,6 +225,8 @@ class WagtailCoreDaemon:
                                 extra_ids.append(did_s)
             all_ids = list(dict.fromkeys([*ids, *extra_ids]))
             self.brain.watch_store.mark_events_sent(all_ids)
+            for b_key, notice_txt in acked_notices:
+                self._record_outbound_notice_to_owners(b_key, notice_txt)
         return 200, {"ok": True, "acked": len(ids)}
 
     _RETRY_META_KEY = "core_daemon:auto_dispatch_retry"
@@ -367,11 +456,50 @@ class WagtailCoreDaemon:
                     )
                     self.brain.watcher.mark_brief_sent(slot, date_str)
                     brief_slots.append(slot)
+                    if self.polish_notifications:
+                        try:
+                            wx_brief = self.brain.polish_notification(brief_text, kind=slot) or brief_text
+                        except Exception:
+                            wx_brief = brief_text
+                    else:
+                        wx_brief = brief_text
+                    try:
+                        self.weixin_outbox_relay.enqueue(wx_brief, priority="normal")
+                    except Exception:
+                        pass
+
+            eff_now_ts = now_dt.timestamp() if now_dt is not None and hasattr(now_dt, "timestamp") else time.time()
+            trigger_dispatched = 0
+            rule_kind_cache: dict[str, str | None] = {}
+            for ev in new_events:
+                try:
+                    rid = str(ev.get("rule_id") or "").strip()
+                    if rid and rid not in rule_kind_cache:
+                        rule_obj = self.brain.watcher.store.get_rule(rid)
+                        rule_kind_cache[rid] = (
+                            str(rule_obj.get("kind") or "").strip() if isinstance(rule_obj, dict) else None
+                        )
+                    trig_res = self.event_bus.publish(
+                        event_from_watcher(ev, rule_kind=rule_kind_cache.get(rid), now_ts=eff_now_ts),
+                        now_ts=eff_now_ts,
+                    )
+                    trigger_dispatched += sum(1 for r in trig_res if r.get("outcome") in ("succeeded", "failed"))
+                except Exception as exc:
+                    print(f"[wagtail-core] event_bus publish error: {exc}", file=sys.stderr)
+
+            auto_results: list[dict[str, Any]] = []
+            try:
+                auto_results = self.autonomous_scheduler.tick(now_ts=eff_now_ts)
+            except Exception as exc:
+                print(f"[wagtail-core] autonomous scheduler tick error: {exc}", file=sys.stderr)
+
             return {
                 "checked": int(poll_res.get("checked") or 0),
                 "immediate_queued": len(poll_res.get("immediate") or []),
                 "dispatched": len(dispatches),
                 "brief_slots": brief_slots,
+                "trigger_dispatched": trigger_dispatched,
+                "autonomous_tasks": len(auto_results),
             }
 
     def _watcher_loop(self) -> None:
@@ -385,6 +513,11 @@ class WagtailCoreDaemon:
     def start(self) -> None:
         self._stop_event.clear()
         self._server.start()
+        if self.enable_watcher:
+            try:
+                self.autonomous_scheduler.recover()
+            except Exception as exc:
+                print(f"[wagtail-core] autonomous recover error: {exc}", file=sys.stderr)
         if self.enable_watcher and (self._watcher_thread is None or not self._watcher_thread.is_alive()):
             self._watcher_thread = threading.Thread(
                 target=self._watcher_loop,
