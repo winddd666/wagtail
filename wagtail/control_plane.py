@@ -430,6 +430,10 @@ class ControlPlaneState:
                 ev = self.task_events.get(tid)
                 if ev is not None:
                     ev.set()
+                self._emit_sse_locked(
+                    "task.done",
+                    {"task_id": tid, "worker_id": worker_id, "type": task["type"], "status": "failed"},
+                )
                 expired += 1
             else:
                 kept.append(tid)
@@ -449,6 +453,10 @@ class ControlPlaneState:
                         task["status"] = "failed"
                         task["error"] = "expired_in_queue"
                         task["completed_at"] = now
+                        self._emit_sse_locked(
+                            "task.done",
+                            {"task_id": tid, "worker_id": worker_id, "type": task["type"], "status": "failed"},
+                        )
                     ev = self.task_events.get(tid)
                     if ev is not None:
                         ev.set()
@@ -467,7 +475,7 @@ class ControlPlaneState:
             if apr.get("task_id")
         }
         pruned = 0
-        completed_candidates: list[tuple[float, str]] = []
+        readonly_completed: list[tuple[float, str]] = []
         for tid, task in list(self.tasks.items()):
             if tid in protected_tids or task.get("status") not in ("completed", "failed"):
                 continue
@@ -476,13 +484,13 @@ class ControlPlaneState:
                 self.tasks.pop(tid, None)
                 self.task_events.pop(tid, None)
                 pruned += 1
-            else:
-                completed_candidates.append((comp_at, tid))
+            elif self._is_ephemeral_readonly_task(task):
+                readonly_completed.append((comp_at, tid))
 
-        if len(completed_candidates) > self.max_completed_tasks:
-            completed_candidates.sort()
-            overflow = len(completed_candidates) - self.max_completed_tasks
-            for _, tid in completed_candidates[:overflow]:
+        if len(readonly_completed) > self.max_completed_tasks:
+            readonly_completed.sort()
+            overflow = len(readonly_completed) - self.max_completed_tasks
+            for _, tid in readonly_completed[:overflow]:
                 self.tasks.pop(tid, None)
                 self.task_events.pop(tid, None)
                 pruned += 1

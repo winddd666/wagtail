@@ -451,6 +451,7 @@ fn main() {
                 fail_streak = 0;
                 backoff_ms = 500;
             }
+            heartbeat_s.store(boot_instant.elapsed().as_secs(), Ordering::Relaxed);
         }
         let base_url = &server_urls[hub_idx];
         if !registered {
@@ -468,6 +469,7 @@ fn main() {
                     registered = true;
                     fail_streak = 0;
                     backoff_ms = 500;
+                    heartbeat_s.store(boot_instant.elapsed().as_secs(), Ordering::Relaxed);
                 }
                 Ok((401, _)) => {
                     eprintln!("worker unauthorized (401) at {base_url}, exiting");
@@ -495,6 +497,7 @@ fn main() {
         });
         match post_json(&agent, &format!("{base_url}/api/v1/worker/poll"), &token, &poll_body) {
             Ok((200, val)) => {
+                heartbeat_s.store(boot_instant.elapsed().as_secs(), Ordering::Relaxed);
                 fail_streak = 0;
                 backoff_ms = 500;
                 if let Some(tasks) = val.get("tasks").and_then(|t| t.as_array()) {

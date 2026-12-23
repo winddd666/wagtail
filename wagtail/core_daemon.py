@@ -161,12 +161,15 @@ class WagtailCoreDaemon:
         if not clean_text and not pending_approval:
             return
         prefix = "🚨 " if priority == "urgent" else ""
-        if clean_chan in ("weixin", "both", "all") and clean_text:
+        wants_wx = clean_chan in ("weixin", "both", "all")
+        wants_tg = clean_chan in ("telegram", "both", "all")
+        if wants_wx and clean_text:
             try:
                 self.weixin_outbox_relay.enqueue(f"{prefix}{clean_text}", priority=priority)
             except Exception:
-                pass
-        if clean_chan not in ("telegram", "both", "all"):
+                if not wants_tg:
+                    raise
+        if not wants_tg:
             return
         if pending_approval is not None:
             for sid in self.owner_session_ids:

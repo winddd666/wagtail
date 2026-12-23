@@ -516,6 +516,28 @@ class CoreDecouplingTests(unittest.TestCase):
 
                 turns = brain.sessions.load("tg-1001").get("recent_turns") or []
                 self.assertTrue(any("磁盘占用达到 91%" in str(t.get("content", "")) for t in turns))
+
+                # Sole-channel Weixin reminder MUST NOT be consumed as succeeded/completed if relay.enqueue fails
+                now_ts = 1_798_040_000.0
+                task = brain.core.create_autonomous_task(
+                    kind="schedule",
+                    title="One-shot Weixin nudge",
+                    goal_prompt="开会提醒",
+                    executor="direct_nudge",
+                    schedule_spec={"mode": "once", "run_at": now_ts - 1.0},
+                    next_run_at=now_ts - 1.0,
+                    notify_channel="weixin",
+                )
+                with mock.patch.object(
+                    daemon.weixin_outbox_relay,
+                    "enqueue",
+                    side_effect=OSError("disk full"),
+                ):
+                    runs = daemon.autonomous_scheduler.tick(now_ts=now_ts)
+                self.assertEqual(len(runs), 1)
+                self.assertNotEqual(runs[0].get("outcome"), "succeeded")
+                reloaded = brain.core.get_autonomous_task(task["task_id"])
+                self.assertNotEqual(reloaded["status"], "completed")
             finally:
                 daemon.close()
 
