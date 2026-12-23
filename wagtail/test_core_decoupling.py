@@ -484,6 +484,63 @@ class CoreDecouplingTests(unittest.TestCase):
             finally:
                 daemon.close()
 
+    def test_core_daemon_autonomous_dual_channel_notify_and_outbound_context(self):
+        bridge_token = "test-bridge-secret-token"
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = WagtailBrain(
+                hub=_FakeHub(),
+                state_dir=tmp,
+                chat_fn=lambda msgs, tools=None: {"role": "assistant", "content": "ok"},
+            )
+            daemon = WagtailCoreDaemon(
+                brain,
+                bridge_token=bridge_token,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                enable_watcher=False,
+                polish_notifications=False,
+                owner_session_ids=["tg-1001"],
+            )
+            daemon.start()
+            try:
+                daemon._deliver_autonomous_notification("both", "磁盘占用达到 91%", priority="urgent")
+                wx_items = daemon.weixin_outbox_relay.pull(limit=5)
+                self.assertEqual(len(wx_items), 1)
+                self.assertIn("磁盘占用达到 91%", wx_items[0]["text"])
+
+                api = _FakeTelegramAPI()
+                client = CoreBridgeClient(daemon.base_url, bridge_token)
+                adapter = WagtailTelegramAdapter(api, client, allowed_user_ids={1001})
+                self.assertEqual(adapter.poll_outbox_once(), 1)
+                self.assertIn("磁盘占用达到 91%", api.sent[0][1])
+
+                turns = brain.sessions.load("tg-1001").get("recent_turns") or []
+                self.assertTrue(any("磁盘占用达到 91%" in str(t.get("content", "")) for t in turns))
+
+                # Sole-channel Weixin reminder MUST NOT be consumed as succeeded/completed if relay.enqueue fails
+                now_ts = 1_798_040_000.0
+                task = brain.core.create_autonomous_task(
+                    kind="schedule",
+                    title="One-shot Weixin nudge",
+                    goal_prompt="开会提醒",
+                    executor="direct_nudge",
+                    schedule_spec={"mode": "once", "run_at": now_ts - 1.0},
+                    next_run_at=now_ts - 1.0,
+                    notify_channel="weixin",
+                )
+                with mock.patch.object(
+                    daemon.weixin_outbox_relay,
+                    "enqueue",
+                    side_effect=OSError("disk full"),
+                ):
+                    runs = daemon.autonomous_scheduler.tick(now_ts=now_ts)
+                self.assertEqual(len(runs), 1)
+                self.assertNotEqual(runs[0].get("outcome"), "succeeded")
+                reloaded = brain.core.get_autonomous_task(task["task_id"])
+                self.assertNotEqual(reloaded["status"], "completed")
+            finally:
+                daemon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

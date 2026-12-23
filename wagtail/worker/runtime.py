@@ -163,7 +163,17 @@ class PythonWorker(FsShellWorkerMixin, TmuxWorkerMixin, TranscriptWorkerMixin):
         params = task.get("params") or {}
         try:
             if ttype == "host_metrics":
-                return True, read_host_metrics(include_gpu=(self.tier == "tier2")), ""
+                raw_units = params.get("units")
+                units = [str(u) for u in raw_units[:32] if isinstance(u, str)] if isinstance(raw_units, list) else None
+                return (
+                    True,
+                    read_host_metrics(
+                        include_gpu=(self.tier == "tier2"),
+                        detailed=bool(params.get("detailed", False)),
+                        units=units,
+                    ),
+                    "",
+                )
 
             if ttype == "read_file":
                 return (

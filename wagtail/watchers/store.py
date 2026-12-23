@@ -364,20 +364,24 @@ class WatchStore:
             rows.close()
             return selected
 
-    def acknowledge_outbox(self, event_ids: list[str]) -> None:
+    def acknowledge_outbox(self, event_ids: list[str]) -> list[tuple[str, str]]:
         """Acknowledge exact pending IDs and their digest members atomically."""
+        notices: list[tuple[str, str]] = []
         if not event_ids:
-            return
+            return notices
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             now_iso = _iso_utc()
             for eid in dict.fromkeys(event_ids):
                 row = self._conn.execute(
-                    "SELECT rule_id, payload_json FROM watch_events "
+                    "SELECT rule_id, payload_json, title, summary FROM watch_events "
                     "WHERE id=? AND delivery_status='pending_immediate'", (eid,),
                 ).fetchone()
                 if row is None:
                     continue
+                summary = str(row["summary"] or row["title"] or "").strip()
+                if summary:
+                    notices.append((eid, summary))
                 self._conn.execute(
                     "UPDATE watch_events SET delivery_status='sent', sent_at=? WHERE id=?",
                     (now_iso, eid),
@@ -387,6 +391,7 @@ class WatchStore:
                     "WHERE id=? AND delivery_status='queued_digest'",
                     ((now_iso, member) for member in self._brief_digest_ids(row)),
                 )
+        return notices
 
     def mark_events_sent(self, event_ids: list[str]) -> None:
         if not event_ids:

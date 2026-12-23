@@ -29,6 +29,13 @@ class BriefOutboxTests(unittest.TestCase):
             watch_store=self.store, watcher=UnifiedWatcher(self.store),
         )
         daemon._tick_lock = threading.Lock()
+        daemon.polish_notifications = False
+        daemon.weixin_outbox_relay = Mock()
+        daemon.autonomous_scheduler = Mock()
+        daemon.autonomous_scheduler.tick.return_value = []
+        daemon.event_bus = Mock()
+        daemon.event_bus.publish.return_value = []
+        daemon.owner_session_ids = []
         daemon._run_auto_dispatches = Mock(return_value=[])
         daemon._bridge_handler = Mock()
         daemon._bridge_handler.verify_bearer.return_value = True
@@ -88,6 +95,21 @@ class BriefOutboxTests(unittest.TestCase):
         self.assertEqual(brief["payload"]["digest_event_ids"], [digest_id])
         self.assertEqual(self.ack(brief["id"]), (200, {"ok": True, "acked": 1}))
         self.assertEqual(self.ack(brief["id"]), (200, {"ok": True, "acked": 1}))
+        self.assertEqual(self.store.list_events(status="queued_digest"), [])
+        self.assertEqual(len(self.store.list_pending_immediate(limit=210)), 205)
+
+    def test_ack_returns_exact_notice_for_recording_even_beyond_scan_cap(self):
+        for i in range(205):
+            self.record(f"queued-{i}", status="pending_immediate")
+        digest_id = self.record("news")
+        self.assertEqual(self.tick(9, 5), ["morning"])
+        brief = next(x for x in self.store.list_pending_immediate(limit=210)
+                     if x["rule_id"] == "brief:morning")
+        self.daemon._record_outbound_notice_to_owners = Mock()
+        self.ack(brief["id"])
+        self.ack(brief["id"])
+        self.daemon._record_outbound_notice_to_owners.assert_called_once_with(
+            f'outbox:{brief["id"]}', brief["summary"])
         self.assertEqual(self.store.list_events(status="queued_digest"), [])
         self.assertEqual(len(self.store.list_pending_immediate(limit=210)), 205)
 
