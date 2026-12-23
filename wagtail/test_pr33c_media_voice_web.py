@@ -223,6 +223,59 @@ class TestWebToolsAndASR(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_transcribe_audio_file_primary_failure_falls_back_to_secondary(self) -> None:
+        audio = self.root / "clip_fb.ogg"
+        audio.write_bytes(b"OggS-fallback-voice")
+        seen_auth: list[str] = []
+
+        class _Primary502Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                self.send_response(502)
+                self.end_headers()
+
+        class _FallbackOKHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                seen_auth.append(str(self.headers.get("Authorization") or ""))
+                body = json.dumps({"text": "云端备路转写成功"}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv_bad = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Primary502Handler)
+        srv_ok = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FallbackOKHandler)
+        threading.Thread(target=srv_bad.serve_forever, daemon=True).start()
+        threading.Thread(target=srv_ok.serve_forever, daemon=True).start()
+        try:
+            text = transcribe_audio_file(
+                audio,
+                asr_url=f"http://127.0.0.1:{srv_bad.server_address[1]}/v1/audio/transcriptions",
+                api_key="primary-key",
+                fallback_asr_url=f"http://127.0.0.1:{srv_ok.server_address[1]}/v1/audio/transcriptions",
+                fallback_api_key="fallback-key",
+                timeout_s=3.0,
+            )
+            self.assertEqual(text, "云端备路转写成功")
+            self.assertEqual(seen_auth, ["Bearer fallback-key"])
+        finally:
+            srv_bad.shutdown()
+            srv_bad.server_close()
+            srv_ok.shutdown()
+            srv_ok.server_close()
+
 
 class TestTelegramAndWeixinBidirectionalMediaVoice(unittest.TestCase):
     def setUp(self) -> None:

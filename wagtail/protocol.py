@@ -8,6 +8,7 @@ import pathlib
 import re
 import secrets
 import subprocess
+import time
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 PROTOCOL_VERSION = "v1"
@@ -538,6 +539,9 @@ def validate_task_payload(task_type: str, params: dict | None) -> dict:
     return clean
 
 
+_UNIT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._-]{0,127}")
+
+
 def _read_self_rss_kb() -> int | None:
     try:
         for line in pathlib.Path("/proc/self/status").read_text(encoding="utf-8", errors="replace").splitlines():
@@ -550,17 +554,173 @@ def _read_self_rss_kb() -> int | None:
     return None
 
 
-def _read_meminfo_kb() -> tuple[int | None, int | None]:
-    total = avail = None
+def _read_meminfo_full_kb() -> tuple[int | None, int | None, int | None, int | None]:
+    total = avail = swap_total = swap_free = None
     try:
         for line in pathlib.Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("MemTotal:"):
                 total = int(line.split()[1])
             elif line.startswith("MemAvailable:"):
                 avail = int(line.split()[1])
+            elif line.startswith("SwapTotal:"):
+                swap_total = int(line.split()[1])
+            elif line.startswith("SwapFree:"):
+                swap_free = int(line.split()[1])
     except (OSError, ValueError, IndexError):
         pass
+    return total, avail, swap_total, swap_free
+
+
+def _read_meminfo_kb() -> tuple[int | None, int | None]:
+    total, avail, _, _ = _read_meminfo_full_kb()
     return total, avail
+
+
+def _read_cpu_totals() -> tuple[int, int]:
+    try:
+        first = pathlib.Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        vals = [int(x) for x in first.split()[1:9]]
+        if len(vals) >= 5:
+            return sum(vals), vals[3] + vals[4]
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0, 0
+
+
+def _read_disk_root() -> tuple[int, int, int]:
+    try:
+        st = os.statvfs("/")
+        frsize = st.f_frsize if st.f_frsize > 0 else st.f_bsize
+        total = int(st.f_blocks) * int(frsize)
+        free_root = int(st.f_bfree) * int(frsize)
+        avail = int(st.f_bavail) * int(frsize)
+        used = max(0, total - free_root)
+        return total, used, avail
+    except OSError:
+        return 0, 0, 0
+
+
+def _read_network_counters() -> dict[str, dict[str, int]]:
+    net: dict[str, dict[str, int]] = {}
+    try:
+        lines = pathlib.Path("/proc/net/dev").read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[2:]:
+            if ":" not in line:
+                continue
+            iface, rest = line.split(":", 1)
+            name = iface.strip()
+            if not name or name == "lo":
+                continue
+            vals = rest.split()
+            if len(vals) >= 9:
+                net[name] = {"rx": int(vals[0]), "tx": int(vals[8])}
+    except (OSError, ValueError):
+        pass
+    return net
+
+
+def _query_systemctl_units(valid_units: list[str], *, user: bool = False) -> dict[str, dict[str, str]]:
+    if not valid_units:
+        return {}
+    cmd = ["systemctl"]
+    if user:
+        cmd.append("--user")
+    cmd.extend([
+        "show",
+        "--no-pager",
+        "--property=Id,LoadState,ActiveState,SubState,UnitFileState,MemoryCurrent",
+        "--",
+        *valid_units,
+    ])
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+    services: dict[str, dict[str, str]] = {}
+    for block in proc.stdout.strip().split("\n\n"):
+        obj: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                obj[k] = v
+        uid = obj.get("Id")
+        if uid:
+            services[uid] = obj
+    return services
+
+
+def _read_services_status(units: list[str] | None) -> dict[str, dict[str, str]]:
+    valid = [u for u in (units or []) if isinstance(u, str) and _UNIT_NAME_RE.fullmatch(u)][:32]
+    if not valid:
+        return {}
+    services = _query_systemctl_units(valid, user=False)
+    if not services:
+        return _query_systemctl_units(valid, user=True)
+    missing = [uid for uid, info in services.items() if info.get("LoadState") == "not-found"]
+    if missing:
+        user_services = _query_systemctl_units(missing, user=True)
+        for uid, uinfo in user_services.items():
+            if uinfo.get("LoadState") and uinfo.get("LoadState") != "not-found":
+                services[uid] = uinfo
+    return services
+
+
+def _version_tuple(s: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", s or ""))
+
+
+def _read_installed_kernel(running_kernel: str) -> tuple[str | None, bool | None]:
+    try:
+        proc = subprocess.run(
+            ["dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Package}\n", "linux-image*"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            latest: str | None = None
+            for line in proc.stdout.splitlines():
+                if line.startswith("ii "):
+                    pkg = line[3:].strip()
+                    if pkg.startswith("linux-image-"):
+                        ver = pkg[len("linux-image-"):]
+                        if ver and ver[0].isdigit():
+                            if latest is None or _version_tuple(ver) > _version_tuple(latest):
+                                latest = ver
+            if latest is not None:
+                return latest, _version_tuple(latest) > _version_tuple(running_kernel)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # Fallback for Arch/RPM systems via /lib/modules
+    try:
+        mod_root = pathlib.Path("/lib/modules")
+        if mod_root.is_dir():
+            candidates = [
+                p.name
+                for p in mod_root.iterdir()
+                if p.is_dir() and p.name and p.name[0].isdigit() and ((p / "modules.dep").is_file() or (p / "kernel").is_dir())
+            ]
+            if candidates:
+                latest_mod = max(candidates, key=_version_tuple)
+                running_present = (mod_root / running_kernel).is_dir() if running_kernel else True
+                pending = (not running_present) or (_version_tuple(latest_mod) > _version_tuple(running_kernel))
+                return latest_mod, pending
+    except OSError:
+        pass
+    return None, None
 
 
 def _read_gpu_metrics() -> list[dict] | None:
@@ -594,7 +754,12 @@ def _read_gpu_metrics() -> list[dict] | None:
         return None
 
 
-def read_host_metrics(include_gpu: bool = False) -> dict:
+def read_host_metrics(
+    include_gpu: bool = False,
+    *,
+    detailed: bool = False,
+    units: list[str] | None = None,
+) -> dict:
     load1 = load5 = load15 = None
     try:
         parts = pathlib.Path("/proc/loadavg").read_text(encoding="utf-8").split()
@@ -607,8 +772,8 @@ def read_host_metrics(include_gpu: bool = False) -> dict:
         uptime_s = float(pathlib.Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
     except (OSError, ValueError, IndexError):
         pass
-    mem_total_kb, mem_avail_kb = _read_meminfo_kb()
-    metrics = {
+    mem_total_kb, mem_avail_kb, swap_total_kb, swap_free_kb = _read_meminfo_full_kb()
+    metrics: dict = {
         "rss_kb": _read_self_rss_kb(),
         "load1": load1,
         "load5": load5,
@@ -617,6 +782,44 @@ def read_host_metrics(include_gpu: bool = False) -> dict:
         "mem_avail_kb": mem_avail_kb,
         "uptime_s": uptime_s,
     }
+    clean_units = [u for u in (units or []) if isinstance(u, str) and _UNIT_NAME_RE.fullmatch(u)][:32]
+    if detailed or clean_units:
+        cpu_total, cpu_idle = _read_cpu_totals()
+        disk_total, disk_used, disk_free = _read_disk_root()
+        mem_total_b = (mem_total_kb or 0) * 1024
+        mem_avail_b = (mem_avail_kb or 0) * 1024
+        swap_total_b = (swap_total_kb or 0) * 1024
+        swap_free_b = (swap_free_kb or 0) * 1024
+        try:
+            boot_id = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            boot_id = ""
+        try:
+            kernel = pathlib.Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8").strip()
+        except OSError:
+            kernel = ""
+        installed_kernel, reboot_pending = _read_installed_kernel(kernel) if clean_units else (None, None)
+        metrics.update({
+            "timestamp": time.time(),
+            "boot_id": boot_id,
+            "uptime": uptime_s,
+            "cpu_total": cpu_total,
+            "cpu_idle": cpu_idle,
+            "cores": os.cpu_count() or 1,
+            "load": [load1 or 0.0, load5 or 0.0, load15 or 0.0],
+            "memory_total": mem_total_b,
+            "memory_used": max(0, mem_total_b - mem_avail_b),
+            "swap_total": swap_total_b,
+            "swap_used": max(0, swap_total_b - swap_free_b),
+            "disk_total": disk_total,
+            "disk_used": disk_used,
+            "disk_free": disk_free,
+            "network": _read_network_counters(),
+            "services": _read_services_status(clean_units),
+            "kernel": kernel,
+            "installed_kernel": installed_kernel,
+            "reboot_pending": reboot_pending,
+        })
     if include_gpu:
         metrics["gpus"] = _read_gpu_metrics()
     return metrics
