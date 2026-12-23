@@ -286,8 +286,8 @@ class WatchStore:
         eid = "wevt-" + uuid.uuid4().hex[:10]
         now_iso = _iso_utc()
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        with self._lock:
-            try:
+        try:
+            with self._lock, self._conn:
                 self._conn.execute(
                     """
                     INSERT INTO watch_events
@@ -296,22 +296,21 @@ class WatchStore:
                     """,
                     (eid, rule_id, dedup_key, priority, title, summary, url, payload_json, delivery_status, now_iso),
                 )
-                self._conn.commit()
-            except sqlite3.IntegrityError:
-                return None
-            return {
-                "id": eid,
-                "rule_id": rule_id,
-                "dedup_key": dedup_key,
-                "priority": priority,
-                "title": title,
-                "summary": summary,
-                "url": url,
-                "payload": payload,
-                "delivery_status": delivery_status,
-                "created_at": now_iso,
-                "sent_at": None,
-            }
+        except sqlite3.IntegrityError:
+            return None
+        return {
+            "id": eid,
+            "rule_id": rule_id,
+            "dedup_key": dedup_key,
+            "priority": priority,
+            "title": title,
+            "summary": summary,
+            "url": url,
+            "payload": payload,
+            "delivery_status": delivery_status,
+            "created_at": now_iso,
+            "sent_at": None,
+        }
 
     def list_events(self, *, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         q = "SELECT * FROM watch_events"
@@ -323,22 +322,76 @@ class WatchStore:
         params.append(max(1, min(100, int(limit))))
         with self._lock:
             rows = self._conn.execute(q, params).fetchall()
-            return [
-                {
-                    "id": r["id"],
-                    "rule_id": r["rule_id"],
-                    "dedup_key": r["dedup_key"],
-                    "priority": r["priority"],
-                    "title": r["title"],
-                    "summary": r["summary"],
-                    "url": r["url"],
-                    "payload": json.loads(r["payload_json"]) if r["payload_json"] else {},
-                    "delivery_status": r["delivery_status"],
-                    "created_at": r["created_at"],
-                    "sent_at": r["sent_at"],
-                }
-                for r in rows
-            ]
+            return [self._row_to_event(row) for row in rows]
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
+        event = dict(row)
+        event["payload"] = json.loads(event.pop("payload_json") or "{}")
+        return event
+
+    @staticmethod
+    def _brief_digest_ids(row: sqlite3.Row) -> list[str]:
+        if row["rule_id"] not in ("brief:morning", "brief:midday", "brief:evening"):
+            return []
+        payload = json.loads(row["payload_json"] or "{}")
+        ids = payload.get("digest_event_ids") if isinstance(payload, dict) else None
+        return [value for value in ids if isinstance(value, str)] if isinstance(ids, list) else []
+
+    def list_unbundled_digest(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Read queued items not already owned by an unacknowledged brief."""
+        limit = max(1, min(100, int(limit)))
+        with self._lock, self._conn:
+            # Both reads must see the same snapshot: ACK can close a brief
+            # concurrently, and its members must not be selected independently.
+            self._conn.execute("BEGIN")
+            bundles = self._conn.execute(
+                "SELECT rule_id, payload_json FROM watch_events "
+                "WHERE delivery_status='pending_immediate' "
+                "AND rule_id IN ('brief:morning', 'brief:midday', 'brief:evening')"
+            )
+            bundled = {eid for row in bundles for eid in self._brief_digest_ids(row)}
+            rows = self._conn.execute(
+                "SELECT * FROM watch_events WHERE delivery_status='queued_digest' "
+                "ORDER BY created_at DESC, rowid DESC"
+            )
+            selected = []
+            for row in rows:
+                if row["id"] not in bundled:
+                    selected.append(self._row_to_event(row))
+                    if len(selected) >= limit:
+                        break
+            rows.close()
+            return selected
+
+    def acknowledge_outbox(self, event_ids: list[str]) -> list[tuple[str, str]]:
+        """Acknowledge exact pending IDs and their digest members atomically."""
+        notices: list[tuple[str, str]] = []
+        if not event_ids:
+            return notices
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            now_iso = _iso_utc()
+            for eid in dict.fromkeys(event_ids):
+                row = self._conn.execute(
+                    "SELECT rule_id, payload_json, title, summary FROM watch_events "
+                    "WHERE id=? AND delivery_status='pending_immediate'", (eid,),
+                ).fetchone()
+                if row is None:
+                    continue
+                summary = str(row["summary"] or row["title"] or "").strip()
+                if summary:
+                    notices.append((eid, summary))
+                self._conn.execute(
+                    "UPDATE watch_events SET delivery_status='sent', sent_at=? WHERE id=?",
+                    (now_iso, eid),
+                )
+                self._conn.executemany(
+                    "UPDATE watch_events SET delivery_status='sent', sent_at=? "
+                    "WHERE id=? AND delivery_status='queued_digest'",
+                    ((now_iso, member) for member in self._brief_digest_ids(row)),
+                )
+        return notices
 
     def mark_events_sent(self, event_ids: list[str]) -> None:
         if not event_ids:
@@ -360,22 +413,7 @@ class WatchStore:
                 "ORDER BY created_at ASC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "rule_id": r["rule_id"],
-                "dedup_key": r["dedup_key"],
-                "priority": r["priority"],
-                "title": r["title"],
-                "summary": r["summary"],
-                "url": r["url"],
-                "payload": json.loads(r["payload_json"]) if r["payload_json"] else {},
-                "delivery_status": r["delivery_status"],
-                "created_at": r["created_at"],
-                "sent_at": r["sent_at"],
-            }
-            for r in rows
-        ]
+        return [self._row_to_event(row) for row in rows]
 
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         with self._lock:
