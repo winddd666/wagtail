@@ -242,8 +242,10 @@ class TestWeixinMultimodalAndExpansion(unittest.TestCase):
 
             # Dual-channel notification relay: central enqueue -> edge pull -> drain_outbox
             relay.enqueue("自主任务已完成：构建全绿", priority="normal")
-            pulled = daemon._pull_central_outbox()
-            self.assertEqual(pulled, 1)
+            # First poll stages; the next receipt moves it into the runnable outbox.
+            self.assertEqual(daemon._pull_central_outbox(), 0)
+            self.assertEqual(transport.drain_outbox(), 0)
+            self.assertEqual(daemon._pull_central_outbox(), 1)
             delivered = transport.drain_outbox()
             self.assertEqual(delivered, 1)
             self.assertTrue(any("自主任务已完成" in t for _, _, t in wx_client.sent_texts))

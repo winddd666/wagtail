@@ -62,6 +62,7 @@ DEFAULT_MAX_MSG_CHARS = 3500
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 DEFAULT_CONTEXT_TTL_S = 24 * 3600
 DEFAULT_PUSH_BUDGET = 5
+_RELAY_ID_RE = re.compile(r"[0-9]{16}-[0-9a-f]{8}")
 
 
 class ILinkError(RuntimeError):
@@ -723,6 +724,50 @@ class WeixinStateStore:
             target = outbox / fname
             _atomic_write_json(target, payload, mode=0o600)
         return target
+
+    def pending_relay_ids(self) -> list[str]:
+        """Only complete, atomically staged files may be acknowledged."""
+        with self._lock:
+            directory = self.dir / ".relay-staging"
+            if not directory.is_dir():
+                return []
+            return sorted(p.stem for p in directory.glob("*.json")
+                          if p.is_file() and _RELAY_ID_RE.fullmatch(p.stem))
+
+    def stage_relay_item(self, item: dict) -> bool:
+        relay_id = item.get("relay_id")
+        if not isinstance(relay_id, str) or not _RELAY_ID_RE.fullmatch(relay_id):
+            raise ValueError("invalid relay item ID")
+        text = str(item.get("text") or "").strip()
+        file_path = str(item.get("file_path") or "").strip()
+        image_path = str(item.get("image_path") or "").strip()
+        if not text and not file_path and not image_path:
+            raise ValueError("empty relay item")
+        payload = {"to": str(item.get("to") or "").strip(), "text": text,
+                   "file_path": file_path, "image_path": image_path,
+                   "created_at": item.get("created_at", time.time())}
+        with self._lock:
+            path = self.dir / ".relay-staging" / (relay_id + ".json")
+            if path.is_file():
+                return False
+            _atomic_write_json(path, payload, mode=0o600)
+            return True
+
+    def promote_relay_item(self, relay_id: str) -> bool:
+        """Move a confirmed handoff to the existing delivery queue exactly once."""
+        if not _RELAY_ID_RE.fullmatch(relay_id):
+            raise ValueError("invalid relay item ID")
+        with self._lock:
+            source = self.dir / ".relay-staging" / (relay_id + ".json")
+            if not source.is_file():
+                return False
+            outbox = self.dir / "outbox"
+            outbox.mkdir(parents=True, exist_ok=True)
+            stamp = int(relay_id.split("-", 1)[0]) * 1_000_000
+            dest = outbox / f"{stamp:020d}-relay-{relay_id}.json"
+            # The drainer can see only the completed rename, never staged items.
+            os.replace(source, dest)
+            return True
 
     @contextmanager
     def acquire_single_owner_lock(self):
@@ -1503,11 +1548,10 @@ class RemoteBrainHTTPBackend:
             raise RuntimeError(f"remote brain unreachable: {str(exc).replace(self._token, '<REDACTED>')}") from None
         return str(data.get("reply") or data.get("text") or "(空回复)")
 
-    def pull_outbox(self, *, limit: int = 10) -> list[dict]:
-        """Pull queued proactive notifications from the central ChannelBridgeServer."""
+    def _request_outbox(self, payload: dict) -> dict | None:
         req = urllib.request.Request(
             f"{self.endpoint_url}/api/v1/channel/outbox/pull",
-            data=json.dumps({"channel": "weixin", "limit": int(limit)}).encode("utf-8"),
+            data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self._token}",
@@ -1518,9 +1562,60 @@ class RemoteBrainHTTPBackend:
             with self._opener.open(req, timeout=min(self.timeout_s, 15.0)) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-            return []
-        items = data.get("items") if isinstance(data, dict) else None
+            return None
+        return data if isinstance(data, dict) and data.get("ok") is True else None
+
+    def pull_outbox(self, *, limit: int = 10) -> list[dict]:
+        """Legacy destructive pull, kept for existing callers."""
+        data = self._request_outbox({"channel": "weixin", "limit": int(limit)})
+        items = data.get("items") if data else None
         return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+    def transfer_outbox(self, state: WeixinStateStore, *, limit: int = 10) -> int:
+        """Restart-safe central-to-local transfer when both endpoints support v1.
+
+        A staged item becomes deliverable only after the core confirms its
+        acknowledgement. A lost response leaves staging intact for retry.
+        """
+        staged = state.pending_relay_ids()[:100]
+        data = self._request_outbox({"channel": "weixin", "limit": int(limit),
+                                     "handoff_version": 1, "ack_ids": staged})
+        if data is None:
+            return 0
+        items = data.get("items")
+        if not isinstance(items, list):
+            return 0
+        enqueued = 0
+        if data.get("handoff_version") == 1:
+            acked = data.get("acked_ids")
+            if not isinstance(acked, list) or any(not isinstance(i, str) for i in acked):
+                return 0
+            confirmed = set(acked)
+            for relay_id in staged:
+                if relay_id in confirmed:
+                    enqueued += int(state.promote_relay_item(relay_id))
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                relay_id = item.get("relay_id")
+                if isinstance(relay_id, str) and relay_id in confirmed:
+                    continue
+                state.stage_relay_item(item)
+            return enqueued
+
+        # Older cores consume on pull; preserve their existing behavior but
+        # never promote outstanding v1 staging on an unversioned response.
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            file_path = str(item.get("file_path") or "").strip()
+            image_path = str(item.get("image_path") or "").strip()
+            if text or file_path or image_path:
+                state.enqueue_outbox(text, to_user_id=str(item.get("to") or "").strip(),
+                                     file_path=file_path, image_path=image_path)
+                enqueued += 1
+        return enqueued
 
 
 # ---------------------------------------------------------------------------

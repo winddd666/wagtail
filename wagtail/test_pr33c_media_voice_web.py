@@ -480,7 +480,13 @@ class TestTelegramAndWeixinBidirectionalMediaVoice(unittest.TestCase):
             out_pdf = self.root / "summary.txt"
             out_pdf.write_text("summary content", encoding="utf-8")
             relay.enqueue("这是刚生成的图和文件", image_path=str(out_img), file_path=str(out_pdf))
+            # Handoff v1 stages the caption and both attachments before
+            # acknowledging; the first poll must not expose a runnable item.
+            self.assertEqual(daemon._pull_central_outbox(), 0)
+            self.assertEqual(relay.pending_count(), 1)
+            self.assertEqual(transport.drain_outbox(), 0)
             self.assertEqual(daemon._pull_central_outbox(), 1)
+            self.assertEqual(relay.pending_count(), 0)
             self.assertEqual(transport.drain_outbox(), 1)
 
             sent_types = [it["type"] for it in client.items]

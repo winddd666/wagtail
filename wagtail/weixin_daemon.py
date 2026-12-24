@@ -385,6 +385,9 @@ class WeixinDaemon:
             return True
 
     def _pull_central_outbox(self) -> int:
+        transfer = getattr(self.backend, "transfer_outbox", None)
+        if callable(transfer):
+            return transfer(self.transport.state, limit=10)
         pull_fn = getattr(self.backend, "pull_outbox", None)
         if not callable(pull_fn):
             return 0

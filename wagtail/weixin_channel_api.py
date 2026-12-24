@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover
 
 MAX_CHANNEL_TURN_BODY_BYTES = 6 * 1024 * 1024
 MAX_IMAGE_ATTACHMENTS = 4
+_RELAY_ID_RE = re.compile(r"[0-9]{16}-[0-9a-f]{8}")
 MAX_IMAGE_DATA_URI_CHARS = 3_000_000
 ALLOWED_CHANNELS = frozenset({"weixin", "telegram", "qq"})
 _IMAGE_DATA_URI_RE = re.compile(r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$")
@@ -397,7 +398,7 @@ class WeixinOutboxRelay:
         with self._lock:
             if len(self._items) >= self._max_items:
                 self._items.pop(0)
-            self._items.append(item)
+            self._items.append({**item, "relay_id": f"{int(now * 1000):016d}-{uuid.uuid4().hex[:8]}"})
         return item
 
     def pull(self, *, limit: int = 10) -> list[dict]:
@@ -422,7 +423,43 @@ class WeixinOutboxRelay:
         with self._lock:
             pulled = self._items[:cap]
             self._items = self._items[cap:]
-        return pulled
+        return [{key: value for key, value in item.items() if key != "relay_id"} for item in pulled]
+
+    def handoff(self, ack_ids: list[str], *, limit: int = 10) -> tuple[list[dict], int]:
+        """Confirm staged IDs then peek without consuming new items.
+
+        The normal single-owner edge may retry after losing a response.
+        An already absent ID is therefore also acknowledged.
+        """
+        cap = max(1, min(50, int(limit)))
+        acked = set(ack_ids)
+        if self._queue_dir is not None:
+            def _peek(qdir: pathlib.Path) -> tuple[list[dict], int]:
+                files = sorted(p for p in qdir.iterdir()
+                               if p.is_file() and p.suffix == ".json"
+                               and _RELAY_ID_RE.fullmatch(p.stem))
+                remaining = []
+                for p in files:
+                    if p.stem in acked:
+                        p.unlink(missing_ok=True)
+                    else:
+                        remaining.append(p)
+                items = []
+                for p in remaining:
+                    if len(items) >= cap:
+                        break
+                    try:
+                        obj = json.loads(p.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    if isinstance(obj, dict):
+                        items.append({**obj, "relay_id": p.stem})
+                return items, len(remaining)
+            return self._with_dir_lock(_peek)
+
+        with self._lock:
+            self._items = [item for item in self._items if item["relay_id"] not in acked]
+            return [dict(item) for item in self._items[:cap]], len(self._items)
 
     def pending_count(self) -> int:
         if self._queue_dir is not None:
@@ -438,6 +475,7 @@ class WeixinOutboxRelay:
         if not self.verify_bearer(authorization_header):
             return 401, {"ok": False, "error": "unauthorized"}
         limit = 10
+        parsed = {}
         if raw_body:
             try:
                 parsed = json.loads(raw_body.decode("utf-8"))
@@ -445,6 +483,15 @@ class WeixinOutboxRelay:
                     limit = int(parsed["limit"])
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
                 return 400, {"ok": False, "error": "invalid pull request body"}
+        if isinstance(parsed, dict) and parsed.get("handoff_version") == 1:
+            ids = parsed.get("ack_ids", [])
+            if not isinstance(ids, list) or len(ids) > 100 or any(
+                not isinstance(i, str) or not _RELAY_ID_RE.fullmatch(i) for i in ids
+            ):
+                return 400, {"ok": False, "error": "invalid handoff acknowledgement"}
+            items, remaining = self.handoff(ids, limit=limit)
+            return 200, {"ok": True, "handoff_version": 1, "acked_ids": list(dict.fromkeys(ids)),
+                         "items": items, "remaining": remaining}
         items = self.pull(limit=limit)
         return 200, {"ok": True, "items": items, "remaining": self.pending_count()}
 
