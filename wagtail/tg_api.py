@@ -12,6 +12,19 @@ from .web_tools import encode_multipart_form_data
 TG_API_BASE = "https://api.telegram.org"
 
 
+class TelegramAPIError(RuntimeError):
+    """A rejection reported by Telegram, distinct from a transport failure."""
+
+    def __init__(self, message: str, *, status: int | None, description: str):
+        super().__init__(message)
+        self.status = status
+        self.description = description
+
+    @property
+    def rejected_markup(self) -> bool:
+        return self.status == 400 and "can't parse entities" in self.description.lower()
+
+
 class TelegramAPI:
     """Minimal stdlib Telegram Bot API client with token-redacted errors."""
 
@@ -41,7 +54,11 @@ class TelegramAPI:
                 err_body = exc.read().decode("utf-8", errors="ignore")[:240]
             except OSError:
                 pass
-            raise RuntimeError(f"Telegram API {method} HTTP {exc.code}: {err_body}") from None
+            raise TelegramAPIError(
+                f"Telegram API {method} HTTP {exc.code}: {err_body}",
+                status=exc.code,
+                description=err_body,
+            ) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             # Never leak self._token in error message
             msg = str(exc).replace(self._token, "<REDACTED>")
@@ -49,7 +66,12 @@ class TelegramAPI:
 
         if not isinstance(data, dict) or not data.get("ok"):
             desc = str(data.get("description") if isinstance(data, dict) else data)[:240]
-            raise RuntimeError(f"Telegram API {method} failed: {desc}")
+            status = data.get("error_code") if isinstance(data, dict) else None
+            raise TelegramAPIError(
+                f"Telegram API {method} failed: {desc}",
+                status=status if isinstance(status, int) else None,
+                description=desc,
+            )
         return data
 
     def get_me(self) -> dict:
