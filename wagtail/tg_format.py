@@ -76,6 +76,7 @@ def _convert_markdown_tables(text: str, stash_fn) -> str:
     n = len(lines)
     while i < n:
         if i + 1 < n and "|" in lines[i] and _TABLE_SEP_RE.match(lines[i + 1]):
+            start = i
             headers = _split_table_row(lines[i])
             i += 2
             rows: list[list[str]] = []
@@ -84,6 +85,9 @@ def _convert_markdown_tables(text: str, stash_fn) -> str:
                 i += 1
             if headers and rows:
                 out.append(_format_table_block(headers, rows, stash_fn))
+            else:
+                # A header-only block (including at a message boundary) is still text.
+                out.extend(lines[start:i])
             continue
         out.append(lines[i])
         i += 1
