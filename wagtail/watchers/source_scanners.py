@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import urllib.parse
+import uuid
 import xml.etree.ElementTree as ET
 from typing import Any
 
@@ -251,10 +252,21 @@ class SourceWatchersMixin:
             "lines": lines[:300] if diff_lines else [],
         }
         if prev is None or not prev.get("sha256"):
+            # A newly configured rule starts a fresh observation history.
+            new_state["observation_id"] = uuid.uuid4().hex
             return new_state, []
 
         if prev.get("sha256") == digest:
             return prev, []
+
+        # Deduplicate a *transition*, not the destination forever. A
+        # deterministic ID derived from the last persisted observation
+        # also survives a crash between event insert and baseline commit.
+        predecessor = prev.get("observation_id") or f"legacy:{rule['id']}:{prev['sha256']}"
+        observation_id = hashlib.sha256(
+            f"{predecessor}:{digest}".encode("utf-8")
+        ).hexdigest()[:32]
+        new_state["observation_id"] = observation_id
 
         added: list[str] = []
         if diff_lines and isinstance(prev.get("lines"), list):
@@ -268,7 +280,7 @@ class SourceWatchersMixin:
             summary = f"哈希 {prev.get('sha256')}→{digest}（{len(clean_text)} 字符）：{excerpt}"
 
         event = {
-            "dedup_key": f"web:{digest}",
+            "dedup_key": f"web:v2:{observation_id}",
             "title": f"[{rule['name']}] 网页正文变动",
             "summary": summary[:400],
             "url": url,
