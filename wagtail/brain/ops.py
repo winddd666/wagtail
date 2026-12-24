@@ -31,14 +31,20 @@ class BrainOpsMixin:
     """Model resolution, notification polish, reviewer, and read-only ops triage."""
 
     def _resolve_chat_fn(self, tier: str = "resident"):
-        if tier == "smart" and self.smart_chat_fn is not None:
-            return self.smart_chat_fn
-        if tier != "smart" and self.chat_fn is not None:
-            return self.chat_fn
-
-        # Respect injected resident chat_fn when no independent smart tier is explicitly configured
-        if tier == "smart" and self.chat_fn is not None and not self._has_independent_smart_tier():
-            return self.chat_fn
+        # An injected callback is an override; a cached fallback is not.
+        # Always recheck the schedule before reusing a generated fallback.
+        resident_override = (
+            self.chat_fn if self.chat_fn is not self._static_resident_chat_fn else None
+        )
+        smart_override = (
+            self.smart_chat_fn if self.smart_chat_fn is not self._static_smart_chat_fn else None
+        )
+        if tier == "smart" and smart_override is not None:
+            return smart_override
+        if tier != "smart" and resident_override is not None:
+            return resident_override
+        if tier == "smart" and resident_override is not None and not self._has_independent_smart_tier():
+            return resident_override
 
         sched_model = _pkg_resolve_scheduled_model("smart" if tier == "smart" else "resident")
         if sched_model:
@@ -64,17 +70,19 @@ class BrainOpsMixin:
                 return client.chat
 
         if tier == "smart":
+            if self.smart_chat_fn is not None:
+                return self.smart_chat_fn
             prof = self.smart_llm_profile or _pkg_resolve_llm_profile("smart")
             if prof is not None:
                 self.smart_llm_profile = prof
-                self.smart_chat_fn = OpenAICompatClient(prof).chat
+                self._static_smart_chat_fn = self.smart_chat_fn = OpenAICompatClient(prof).chat
                 return self.smart_chat_fn
-            if self.chat_fn is not None:
-                return self.chat_fn
+        if self.chat_fn is not None:
+            return self.chat_fn
         prof = self.llm_profile or _pkg_resolve_llm_profile("resident")
         if prof is not None:
             self.llm_profile = prof
-            self.chat_fn = OpenAICompatClient(prof).chat
+            self._static_resident_chat_fn = self.chat_fn = OpenAICompatClient(prof).chat
             return self.chat_fn
         resolve_deepseek_key()
         return default_chat

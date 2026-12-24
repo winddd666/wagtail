@@ -94,6 +94,10 @@ class WagtailBrain(BrainOpsMixin, BrainApprovalsMixin):
         self.progressive_tools = bool(progressive_tools)
         self.chat_fn = chat_fn
         self.smart_chat_fn = smart_chat_fn
+        # Keep internally constructed fallback callables distinguishable from
+        # explicit overrides, even though existing callers use the same attributes.
+        self._static_resident_chat_fn = None
+        self._static_smart_chat_fn = None
         self._scheduled_client_cache: dict[tuple[str, str, str], OpenAICompatClient] = {}
         self.max_calls = max_calls
         self.tool_output_chars = tool_output_chars
