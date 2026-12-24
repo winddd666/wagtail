@@ -2121,21 +2121,49 @@ class WagtailCoreStore:
         *,
         clear_dialogue: bool = True,
         actor: str = "cold_archive",
-    ) -> dict:
-        """Record cold ``archive_uri`` on an episode and optionally clear hot ``dialogue_md``."""
+        expected_snapshot: dict | None = None,
+        session_statuses: tuple[str, ...] = ("closed", "archived"),
+    ) -> dict | None:
+        """Record a persisted archive, optionally conditional on the exported dialogue.
+
+        Return None if a guarded snapshot is stale or no longer eligible.
+        Use a conditional write, rather than reading before acquiring the
+        SQLite writer lock, so other store instances cannot slip between
+        validation and clearing.
+        """
         eid = str(episode_id or "").strip()
         uri = str(archive_uri or "").strip()[:500]
         if not uri:
             raise ValueError("archive_uri must be non-empty")
         with self._tx() as conn:
-            row = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
-            if row is None:
-                raise KeyError(f"unknown session episode: {eid}")
-            new_dialogue = "" if clear_dialogue else row["dialogue_md"]
-            conn.execute(
-                "UPDATE session_episodes SET archive_uri = ?, dialogue_md = ? WHERE episode_id = ?",
-                (uri, new_dialogue, eid),
+            params = (uri, bool(clear_dialogue), eid)
+            condition = ""
+            if expected_snapshot is not None:
+                statuses = tuple(s for s in session_statuses if s in VALID_SESSION_STATUSES)
+                if not statuses:
+                    return None
+                placeholders = ",".join("?" for _ in statuses)
+                condition = f"""
+                  AND archive_uri = '' AND dialogue_md = ?
+                  AND session_id = ? AND created_at = ?
+                  AND EXISTS (
+                      SELECT 1 FROM logical_sessions s
+                      WHERE s.session_id = session_episodes.session_id
+                        AND s.status IN ({placeholders})
+                  )
+                """
+                params += (expected_snapshot["dialogue_md"], expected_snapshot["session_id"],
+                           expected_snapshot["created_at"], *statuses)
+            changed = conn.execute(
+                "UPDATE session_episodes SET archive_uri = ?, "
+                "dialogue_md = CASE WHEN ? THEN '' ELSE dialogue_md END "
+                "WHERE episode_id = ?" + condition,
+                params,
             )
+            if not changed.rowcount:
+                if expected_snapshot is not None:
+                    return None
+                raise KeyError(f"unknown session episode: {eid}")
             updated = conn.execute("SELECT * FROM session_episodes WHERE episode_id = ?", (eid,)).fetchone()
             self._sync_episode_fts(conn, updated)
             self._append_event(
@@ -2144,7 +2172,7 @@ class WagtailCoreStore:
                 "episode.archived",
                 "session_episode",
                 eid,
-                {"session_id": row["session_id"], "archive_uri": uri, "cleared_dialogue": bool(clear_dialogue)},
+                {"session_id": updated["session_id"], "archive_uri": uri, "cleared_dialogue": bool(clear_dialogue)},
             )
             return self._row_to_episode(updated, include_dialogue=False)
 
